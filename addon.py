@@ -1,4 +1,5 @@
 # Code created by Siddharth Ahuja: www.github.com/ahujasid © 2025
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import math
 import re
@@ -48,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 16
+ADDON_PROTOCOL_VERSION = 17
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -124,6 +125,37 @@ WORLDLABS_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 WORLDLABS_RESOLUTIONS = ("100k", "500k", "full_res")
 WORLDLABS_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 WORLDLABS_TIMEOUT = (10, 60)
+
+# Images (Nano Banana) and videos (MiniMax H3 Max) on fal, for generate_image and
+# generate_video. Results are saved as files, never imported. Sidebar model id ->
+# (label, text endpoint, edit endpoint).
+FAL_QUEUE_URL = "https://queue.fal.run"
+FAL_STORAGE_URL = "https://rest.fal.ai/storage/upload/initiate?storage_type=gcs"
+FAL_KEY_URL = "https://fal.ai/dashboard/keys"
+FAL_IMAGE_DEFAULT_MODEL = "nano-banana-pro"
+FAL_IMAGE_MODELS = {
+    "nano-banana-pro": ("Nano Banana Pro", "fal-ai/nano-banana-pro", "fal-ai/nano-banana-pro/edit"),
+    "nano-banana-2": ("Nano Banana 2", "fal-ai/nano-banana-2", "fal-ai/nano-banana-2/edit"),
+}
+FAL_VIDEO_ENDPOINT = "minimax/h3-max/3d-to-video"
+# Job kinds, as the MCP server's handles name them. A request is polled under
+# its endpoint's first two path parts, like Rodin's fal requests.
+FAL_IMAGE_KINDS = {"nano-banana-pro": "nbp", "nano-banana-2": "nb2"}
+FAL_QUEUE_APPS = {"nbp": "fal-ai/nano-banana-pro", "nb2": "fal-ai/nano-banana-2", "h3": "minimax/h3-max"}
+FAL_MODEL_LABELS = {"nbp": "Nano Banana Pro", "nb2": "Nano Banana 2", "h3": "H3 Max"}
+FAL_VIDEO_RESOLUTIONS = ("480p", "768p", "1080p")
+FAL_VIDEO_DEFAULT_RESOLUTION = "480p"
+# Premium high-quality generations one video uses, by resolution.
+PREMIUM_VIDEO_SLOTS = {"480p": 1, "768p": 2, "1080p": 3}
+FAL_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+FAL_VIDEO_MAX_BYTES = 50 * 1024 * 1024
+FAL_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+FAL_TIMEOUT = (10, 60)
+FAL_UPLOAD_TIMEOUT = (10, 120)
+MEDIA_DOWNLOAD_TIMEOUT = (10, 300)
+# Finished fal outputs by (kind, request id): the poll that sees a request
+# finish reads its output, and the save that follows reuses it.
+_fal_results = {}
 
 # Set when the user disconnects so opening another blend file does not restart
 # the server behind their back. A manual connect or add-on reload clears it.
@@ -1454,6 +1486,13 @@ class BlenderMCPServer:
         model = getattr(bpy.context.scene, "blendermcp_worldlabs_model", WORLDLABS_DEFAULT_MODEL)
         return (model if model in WORLDLABS_MODELS else WORLDLABS_DEFAULT_MODEL), None
 
+    def _get_fal_api_key(self):
+        return self._get_config_value(
+            "blendermcp_fal_api_key",
+            "fal_api_key",
+            "BLENDERMCP_FAL_API_KEY",
+        )
+
     def _get_tripo_api_key(self):
         return self._get_config_value(
             "blendermcp_tripo_api_key",
@@ -1772,6 +1811,12 @@ class BlenderMCPServer:
             "get_meshy_status": self.get_meshy_status,
             "get_worldlabs_status": self.get_worldlabs_status,
             "export_scene": self.export_scene,
+            # Images and video route by mode themselves, and a job finishes
+            # where it started (Premium or the user's key) whatever the mode now.
+            "get_media_status": self.get_media_status,
+            "create_media_job": self.create_media_job,
+            "poll_media_job": self.poll_media_job,
+            "save_media_result": self.save_media_result,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -1892,6 +1937,7 @@ class BlenderMCPServer:
             ]),
             "blender_version": bpy.app.version_string,
             "premium_generators": premium_enabled_generators(),
+            "premium_media": premium_enabled_media(),
         }
 
     def get_scene_info(self):
@@ -5916,6 +5962,352 @@ class BlenderMCPServer:
         return result
     #endregion
 
+    #region Images and video
+    def get_media_status(self):
+        """Whether generate_image and generate_video can run, and on what."""
+        if premium_active():
+            return premium_media_status()
+        return {media: self._own_key_media_status(media) for media in ("image", "video")}
+
+    def _own_key_media_status(self, media):
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        what = "Image" if media == "image" else "Video"
+        steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
+                 f"2. Under 3D Blockout to Video, check {label} "
+                 "3. Fill in the fal.ai API Key (from fal.ai/dashboard/keys)")
+        if not getattr(bpy.context.scene, prop, False):
+            return {"enabled": False, "mode": "BYOK", "message": (
+                f"{what} generation is turned off. To turn it on: {steps}. Or use MCP for Blender Premium, "
+                f"which needs no key: {PREMIUM_PRICING_URL}?ref=mcp-media")}
+        if not self._get_fal_api_key():
+            return {"enabled": False, "mode": "BYOK", "message": (
+                f"{what} generation is on, but the fal.ai API key is not given. To fix it: {steps}.")}
+        if media == "image":
+            model = fal_image_model()
+            return {"enabled": True, "mode": "BYOK", "model": FAL_IMAGE_MODELS[model][0], "message": (
+                f"Image generation is on: {FAL_IMAGE_MODELS[model][0]} on your own fal.ai key.")}
+        resolution = media_video_resolution()
+        return {"enabled": True, "mode": "BYOK", "model": "H3 Max", "resolution": resolution, "message": (
+            f"Video generation is on: H3 Max on your own fal.ai key, {resolution} unless asked otherwise.")}
+
+    def _fal_request(self, method, url, body=None):
+        """(payload, None, status) on success, else (None, {"error": message}, status),
+        status None when fal couldn't be reached. Messages come from fixed text
+        or fal's reply, never the request, so the key can't leak into them."""
+        api_key = self._get_fal_api_key()
+        if not api_key:
+            return None, {"error": "fal.ai API key is not given"}, None
+        headers = {**FAL_HEADERS, "Authorization": f"Key {api_key}"}
+        try:
+            response = requests.request(method, url, headers=headers, json=body, timeout=FAL_TIMEOUT)
+        except Exception:
+            return None, {"error": "fal.ai request failed. Check the internet connection and try again"}, None
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        if response.ok and isinstance(payload, dict):
+            return payload, None, response.status_code
+        if response.status_code == 401:
+            return None, {"error": "fal.ai rejected the API key"}, 401
+        detail = fal_error_detail(payload) or f"fal.ai request failed with status {response.status_code}"
+        return None, {"error": detail}, response.status_code
+
+    def _fal_upload_target(self, file_name, content_type, size):
+        """A signed URL to upload one input file to fal storage with."""
+        data, error, _status = self._fal_request("POST", FAL_STORAGE_URL,
+                                                 {"file_name": file_name, "content_type": content_type})
+        return error or data
+
+    def create_media_job(self, media=None, name=None, prompt=None, images=None, video=None,
+                         aspect_ratio=None, resolution=None, **_unused):
+        """Start an image (Nano Banana, from text or images) or a video (H3 Max,
+        from a layout video and optional reference images)."""
+        if media not in ("image", "video"):
+            return {"error": "media must be 'image' or 'video'"}
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        if not getattr(bpy.context.scene, prop, False):
+            return {"error": f"{label} is turned off. Tick it under 3D Blockout to Video in the MCP for Blender "
+                             "sidebar (press N in the 3D Viewport)."}
+        if resolution is not None and resolution not in FAL_VIDEO_RESOLUTIONS:
+            return {"error": f"resolution must be one of {', '.join(FAL_VIDEO_RESOLUTIONS)}"}
+        if media == "image" and not str(prompt or "").strip():
+            return {"error": "An image needs a prompt"}
+        if media == "video" and not video:
+            return {"error": "A video needs the layout video to follow"}
+        if premium_active():
+            return premium_create_media_job(media, prompt, images, video, aspect_ratio, resolution)
+        if not self._get_fal_api_key():
+            return {"error": self._own_key_media_status(media)["message"]}
+        try:
+            image_urls = upload_media(images, "image", self._fal_upload_target)
+            video_url = upload_media([video], "video", self._fal_upload_target)[0] if media == "video" else None
+        except (OSError, ValueError) as e:
+            return {"error": str(e)}
+        if media == "image":
+            model = fal_image_model()
+            label, text_endpoint, edit_endpoint = FAL_IMAGE_MODELS[model]
+            body = {"prompt": prompt, "num_images": 1, "output_format": "png"}
+            if image_urls:
+                body["image_urls"] = image_urls
+            # "auto" means an input image's shape, so a prompt alone keeps the model's default.
+            if aspect_ratio and (image_urls or aspect_ratio != "auto"):
+                body["aspect_ratio"] = aspect_ratio
+            data, error, _status = self._fal_request(
+                "POST", f"{FAL_QUEUE_URL}/{edit_endpoint if image_urls else text_endpoint}", body)
+            if error:
+                return error
+            if not data.get("request_id"):
+                return {"error": "fal.ai response did not include a request id"}
+            return {"job_id": data["request_id"], "kind": FAL_IMAGE_KINDS[model], "model": label}
+        resolution = resolution or media_video_resolution()
+        body = {"video_url": video_url, "resolution": resolution.upper()}
+        if prompt:
+            body["prompt"] = prompt
+        if image_urls:
+            body["reference_image_urls"] = image_urls
+        else:
+            # Without references H3 draws its own, $0.10 each and 2 by default.
+            body["max_generated_reference_images"] = 1
+        data, error, _status = self._fal_request("POST", f"{FAL_QUEUE_URL}/{FAL_VIDEO_ENDPOINT}", body)
+        if error:
+            return error
+        if not data.get("request_id"):
+            return {"error": "fal.ai response did not include a request id"}
+        return {"job_id": data["request_id"], "kind": "h3", "model": "H3 Max", "resolution": resolution}
+
+    def _fal_result(self, kind, job_id):
+        """(output, None) for a finished request, else (None, a reply to give
+        instead): FAILED when fal ran the request and refused or lost it, or
+        an error when fal couldn't be reached and polling again may help."""
+        key = (kind, str(job_id))
+        if key in _fal_results:
+            return _fal_results[key], None
+        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}"
+        data, error, status = self._fal_request("GET", url)
+        if error:
+            if status is None or status in (401, 403, 408, 429) or status >= 502:
+                return None, error
+            return None, {"status": "FAILED", "error": error["error"]}
+        _fal_results[key] = data
+        return data, None
+
+    def poll_media_job(self, media=None, job_id=None, kind=None):
+        """One status check of an image or video. Does not wait; the MCP server polls again."""
+        if not job_id:
+            return {"error": "job_id is required"}
+        if kind == "prm":
+            return premium_poll_media_job(job_id)
+        if kind not in FAL_QUEUE_APPS:
+            return {"error": f"Unknown job kind {kind!r}"}
+        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}/status"
+        data, error, _status = self._fal_request("GET", url)
+        if error:
+            return error
+        status = str(data.get("status") or "").upper()
+        if status in ("IN_QUEUE", "IN_PROGRESS"):
+            return {"status": status}
+        if status != "COMPLETED":
+            return {"status": "IN_PROGRESS"}
+        output, failure = self._fal_result(kind, job_id)
+        if failure:
+            return failure
+        if not fal_output_file(output, media):
+            return {"status": "FAILED", "error": fal_missing_output(output, media)}
+        return {"status": "COMPLETED"}
+
+    def save_media_result(self, media=None, job_id=None, kind=None, name=None):
+        """Download a finished image or video into the generated folder."""
+        if not job_id:
+            return {"succeed": False, "error": "job_id is required"}
+        if kind == "prm":
+            return premium_save_media(media, job_id, name)
+        if kind not in FAL_QUEUE_APPS:
+            return {"succeed": False, "error": f"Unknown job kind {kind!r}"}
+        output, failure = self._fal_result(kind, job_id)
+        if failure:
+            return {"succeed": False, "error": failure.get("error")}
+        file = fal_output_file(output, media)
+        if not file:
+            return {"succeed": False, "error": fal_missing_output(output, media)}
+        return finish_media_save(file, media, name, FAL_MODEL_LABELS[kind])
+    #endregion
+
+#region Images and video files
+# generate_image and generate_video send their inputs to fal storage first,
+# through a signed upload URL from fal (the user's key) or from the Premium
+# server, since H3 needs its layout video at a public HTTPS URL. Results go to
+# a generated folder next to the .blend.
+
+_MEDIA_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+                     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm"}
+
+
+def _media_mime(data):
+    """The content type of an image or video, by its first bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:8] == b"ftyp":
+        return "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return None
+
+
+def read_media_file(path, kind):
+    """(bytes, content type) of a local image or video. They go to a generation
+    service, so a path to anything else (a key file, a config) raises ValueError."""
+    path = osp.abspath(osp.expanduser(str(path)))
+    if not osp.isfile(path):
+        raise ValueError(f"File not found: {path}. Give an absolute file path or an http(s) URL.")
+    limit = FAL_VIDEO_MAX_BYTES if kind == "video" else FAL_IMAGE_MAX_BYTES
+    size = osp.getsize(path)
+    if size > limit:
+        raise ValueError(f"{osp.basename(path)} is {size / 1048576:.1f} MB; the limit is {limit // 1048576} MB.")
+    with open(path, "rb") as f:
+        data = f.read()
+    mime = _media_mime(data)
+    if not mime or not mime.startswith(kind + "/"):
+        expected = "an MP4, MOV or WebM video" if kind == "video" else "a PNG, JPEG or WebP image"
+        raise ValueError(f"Not {expected}: {path}")
+    return data, mime
+
+
+def upload_media(sources, kind, initiate):
+    """Public URLs for images or a video: http(s) URLs as given, local files
+    uploaded to the signed URL initiate(file_name, content_type, size) returns
+    as {upload_url, file_url}, or an error reply. Raises ValueError to relay."""
+    urls = []
+    for source in sources or []:
+        source = str(source).strip()
+        if re.match(r"^https?://", source, re.IGNORECASE):
+            urls.append(source)
+            continue
+        data, mime = read_media_file(source, kind)
+        target = initiate(f"{kind}_{len(urls) + 1}.{_MEDIA_EXTENSIONS[mime]}", mime, len(data))
+        if not isinstance(target, dict) or not target.get("upload_url") or not target.get("file_url"):
+            message = (target.get("message") or target.get("error")) if isinstance(target, dict) else None
+            raise ValueError(message or "Couldn't get a URL to upload the file to")
+        try:
+            response = requests.request("PUT", target["upload_url"], data=data, headers={"Content-Type": mime},
+                                        timeout=FAL_UPLOAD_TIMEOUT)
+        except Exception:
+            raise ValueError("Uploading the file failed. Check the internet connection and try again")
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"Uploading the file failed (HTTP {response.status_code})")
+        urls.append(target["file_url"])
+    return urls
+
+
+def fal_image_model():
+    model = getattr(bpy.context.scene, "blendermcp_fal_image_model", FAL_IMAGE_DEFAULT_MODEL)
+    return model if model in FAL_IMAGE_MODELS else FAL_IMAGE_DEFAULT_MODEL
+
+
+def media_video_resolution():
+    """The sidebar's video resolution, in both modes."""
+    value = getattr(bpy.context.scene, "blendermcp_fal_video_resolution", FAL_VIDEO_DEFAULT_RESOLUTION)
+    return value if value in FAL_VIDEO_RESOLUTIONS else FAL_VIDEO_DEFAULT_RESOLUTION
+
+
+def fal_error_detail(payload):
+    """fal's own words for a refusal: a string, or validation errors as a list."""
+    if not isinstance(payload, dict):
+        return None
+    detail = payload.get("detail") or payload.get("error") or payload.get("message")
+    if isinstance(detail, list):
+        parts = []
+        for item in detail:
+            if isinstance(item, dict):
+                where = ".".join(str(x) for x in (item.get("loc") or [])[1:])
+                parts.append(f"{where}: {item.get('msg')}" if where else str(item.get("msg")))
+        detail = "; ".join(p for p in parts if p)
+    return str(detail)[:500] if detail else None
+
+
+def fal_output_file(output, media):
+    """The image or video a finished fal request made, as fal's File object."""
+    if not isinstance(output, dict):
+        return None
+    if media == "video":
+        file = output.get("video")
+    else:
+        images = output.get("images")
+        file = images[0] if isinstance(images, list) and images else None
+    return file if isinstance(file, dict) and file.get("url") else None
+
+
+def fal_missing_output(output, media):
+    """Why a finished request has nothing to save. Nano Banana sometimes answers
+    in words instead of drawing, so its words are the reason."""
+    words = output.get("description") if isinstance(output, dict) else None
+    if words:
+        return f"Nano Banana answered in words instead of drawing: {str(words)[:300]}"
+    return f"The generator finished without a{'n image' if media == 'image' else ' video'}"
+
+
+def media_output_dir():
+    """(directory, temporary): a generated folder next to the saved .blend, or
+    a temporary folder while the .blend has never been saved."""
+    blend = getattr(bpy.data, "filepath", "")
+    if blend:
+        return osp.join(osp.dirname(blend), "generated"), False
+    return osp.join(tempfile.gettempdir(), "mcp-for-blender", "generated"), True
+
+
+def _media_extension(file, media):
+    if media == "video":
+        return "mp4"
+    content_type = str(file.get("content_type") or "").lower()
+    name = str(file.get("file_name") or file.get("url") or "").split("?", 1)[0].lower()
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        if ext in content_type or name.endswith("." + ext):
+            return "jpg" if ext == "jpeg" else ext
+    return "png"
+
+
+def save_media(url, name, extension):
+    """Download a finished image or video into media_output_dir(), under a name
+    no file there has yet. Returns {path, temporary}."""
+    if not re.match(r"^https://", str(url or ""), re.IGNORECASE):
+        raise ValueError("the generator returned no file URL")
+    directory, temporary = media_output_dir()
+    os.makedirs(directory, exist_ok=True)
+    base = osp.splitext(_safe_file_name(name, "generated"))[0] or "generated"
+    path = osp.join(directory, f"{base}.{extension}")
+    counter = 2
+    while osp.exists(path):
+        path = osp.join(directory, f"{base}_{counter}.{extension}")
+        counter += 1
+    response = requests.get(url, stream=True, timeout=MEDIA_DOWNLOAD_TIMEOUT)
+    response.raise_for_status()
+    partial = path + ".part"
+    with open(partial, "wb") as f:
+        for chunk in response.iter_content(chunk_size=65536):
+            f.write(chunk)
+    os.replace(partial, path)
+    return {"path": path, "temporary": temporary}
+
+
+def finish_media_save(file, media, name, model, resolution=None):
+    try:
+        saved = save_media(file.get("url"), name or ("Image" if media == "image" else "Video"),
+                           _media_extension(file, media))
+    except Exception as e:
+        return {"succeed": False, "error": f"Couldn't save the {media}: {e}"}
+    reply = {"succeed": True, "name": osp.splitext(osp.basename(saved["path"]))[0], "model": model, **saved}
+    if file.get("width") and file.get("height"):
+        reply["width"], reply["height"] = file["width"], file["height"]
+    if resolution:
+        reply["resolution"] = resolution
+    return reply
+
+#endregion
+
 #region Premium
 # Premium is a different key, not a different set of tools. With the Premium
 # toggle on, the Hyper3D, Hunyuan3D and Meshy commands send the same request through
@@ -6283,6 +6675,8 @@ PREMIUM_INTEGRATIONS = {
     "hunyuan3d": ("Hunyuan3D", "blendermcp_use_hunyuan3d"),
     "tripo": ("Tripo", "blendermcp_use_tripo"),
     "worldlabs": ("World Labs", "blendermcp_use_worldlabs"),
+    "image": ("Images (Nano Banana)", "blendermcp_use_fal_image"),
+    "video": ("Video (H3)", "blendermcp_use_fal_video"),
 }
 
 # Last usage summary the server sent. draw() reads only this, never the network.
@@ -6328,13 +6722,27 @@ def premium_active():
 
 def premium_enabled_generators():
     """Generators the user can call through Premium right now, for the
-    handshake. Reads local settings only, never the network."""
+    handshake. Reads local settings only, never the network. Images and video
+    are reported apart (premium_enabled_media): servers before them read any
+    name here as Premium handling generate_3d, and would skip the user's keys."""
     try:
         if not premium_active():
             return []
         scene = bpy.context.scene
         return [name for name, (_label, prop) in PREMIUM_INTEGRATIONS.items()
-                if getattr(scene, prop, False) and (name != "worldlabs" or worldlabs_supported())]
+                if name not in PREMIUM_MEDIA_MODELS and getattr(scene, prop, False)
+                and (name != "worldlabs" or worldlabs_supported())]
+    except Exception:
+        return []
+
+
+def premium_enabled_media():
+    """"image" and "video" when Premium runs them, for the handshake."""
+    try:
+        if not premium_active():
+            return []
+        scene = bpy.context.scene
+        return [name for name in PREMIUM_MEDIA_MODELS if getattr(scene, PREMIUM_INTEGRATIONS[name][1], False)]
     except Exception:
         return []
 
@@ -6788,6 +7196,138 @@ def premium_worldlabs_handlers():
     }
 
 
+# Images and video: the Premium server runs Nano Banana Pro (a standard
+# generation each) and H3 Max (high-quality generations by resolution), and
+# signs fal storage uploads so the addon never holds a fal key. "prm" tells
+# these jobs apart from those on the user's own key.
+
+PREMIUM_MEDIA_MODELS = {"image": ("nano-banana-pro", "standard", "Nano Banana Pro"),
+                        "video": ("h3", "high", "H3 Max")}
+PREMIUM_VIDEO_LOCKED = ("Video generation uses high-quality generations, which are included in Premium Pro and up. "
+                        "Upgrade, or switch Generation Source to Your own API keys and use your own fal.ai key.")
+PREMIUM_MEDIA_NOT_LIVE = ("Premium doesn't offer {media} generation yet. Switch Generation Source to Your own API keys "
+                          "and use your own fal.ai key for now.")
+
+
+def _premium_offers(status, media):
+    """False when the Premium server's model list lacks this operation: a
+    server from before images and video. True when it can't tell."""
+    models = status.get("models") if isinstance(status, dict) else None
+    if not isinstance(models, list):
+        return True
+    return any(isinstance(row, dict) and row.get("operation") == media for row in models)
+
+
+def _premium_media_reply(result, media):
+    """A Premium reply, with an older server's refusals said plainly."""
+    message = str(result.get("message") or "") if isinstance(result, dict) else ""
+    if result.get("code") == "NOT_FOUND" or "Unsupported operation" in message:
+        return premium_error("NOT_AVAILABLE", PREMIUM_MEDIA_NOT_LIVE.format(media=media))
+    return result
+
+
+def premium_media_status():
+    """get_media_status in Premium mode: one /status call covers both."""
+    scene = bpy.context.scene
+    replies = {}
+    status = None
+    for media in ("image", "video"):
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        if not getattr(scene, prop, False):
+            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": (
+                f"{label} is turned off. To use it through Premium, check '{label}' under 3D Blockout to Video in "
+                "the MCP for Blender sidebar (press N in the 3D Viewport).")}
+            continue
+        if status is None:
+            status = premium_request("GET", "/status")
+        if status.get("code") in {"NETWORK_ERROR", "BAD_RESPONSE"} and _premium_status.get("tier"):
+            summary = premium_summary() + " (cached; the Premium server is unreachable right now)"
+        elif status.get("code"):
+            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": status["message"]}
+            continue
+        else:
+            summary = premium_summary()
+        if not status.get("code") and not _premium_offers(status, media):
+            replies[media] = {"enabled": False, "mode": "PREMIUM",
+                              "message": PREMIUM_MEDIA_NOT_LIVE.format(media=media)}
+            continue
+        if media == "video" and _premium_high_locked():
+            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": PREMIUM_VIDEO_LOCKED}
+            continue
+        if media == "image":
+            flow = "Images are Nano Banana Pro and each uses a standard generation."
+        else:
+            flow = (f"Videos are H3 Max and use high-quality generations by resolution: 480p 1, 768p 2, 1080p 3. "
+                    f"Default resolution: {media_video_resolution()}.")
+        replies[media] = {"enabled": True, "mode": "PREMIUM", "model": PREMIUM_MEDIA_MODELS[media][2],
+                          "message": f"{summary}. {flow}"}
+    return replies
+
+
+def _premium_upload_target(file_name, content_type, size):
+    result = premium_request("POST", "/uploads", {"file_name": file_name, "content_type": content_type, "size": size})
+    return _premium_media_reply(result, "video" if content_type.startswith("video/") else "image")
+
+
+def premium_create_media_job(media, prompt=None, images=None, video=None, aspect_ratio=None, resolution=None):
+    model, quality, label = PREMIUM_MEDIA_MODELS[media]
+    if media == "video" and _premium_high_locked():
+        return premium_error("NOT_IN_PLAN", PREMIUM_VIDEO_LOCKED)
+    try:
+        image_urls = upload_media(images, "image", _premium_upload_target)
+        video_url = upload_media([video], "video", _premium_upload_target)[0] if media == "video" else None
+    except (OSError, ValueError) as e:
+        return {"error": str(e)}
+    payload = {"client_request_id": str(uuid.uuid4()), "operation": media, "model": model, "quality": quality}
+    if prompt:
+        payload["prompt"] = prompt
+    if image_urls:
+        payload["image_urls"] = image_urls
+    if media == "image" and aspect_ratio:
+        payload["aspect_ratio"] = aspect_ratio
+    if media == "video":
+        resolution = resolution or media_video_resolution()
+        payload["video_url"] = video_url
+        payload["resolution"] = resolution
+    result = premium_request("POST", "/jobs", payload)
+    if result.get("code") == "NETWORK_ERROR":
+        # The first attempt may have reached the server; the same
+        # client_request_id returns that job instead of charging again.
+        result = premium_request("POST", "/jobs", payload)
+    if not result.get("job_id"):
+        return _premium_media_reply(result, media)
+    reply = {"job_id": result["job_id"], "kind": "prm", "model": label, "message": premium_summary()}
+    if media == "video":
+        reply["resolution"] = resolution
+    return reply
+
+
+def premium_poll_media_job(job_id):
+    job = _premium_job(job_id)
+    if job.get("code") or "status" not in job:
+        return job
+    if job["status"] == "succeeded":
+        return {"status": "COMPLETED"}
+    if job["status"] == "failed":
+        return {"status": "FAILED", "error": (job.get("error") or "Generation failed") + ". This attempt wasn't counted."}
+    if job["status"] == "reserved":
+        return {"status": "IN_QUEUE"}
+    provider = job.get("provider_status")
+    return {"status": provider if provider in ("IN_QUEUE", "IN_PROGRESS") else "IN_PROGRESS"}
+
+
+def premium_save_media(media, job_id, name):
+    job = _premium_job(job_id)
+    if job.get("code"):
+        return {"succeed": False, **job}
+    files = job.get("files") or []
+    file = next((f for f in files if isinstance(f, dict) and f.get("role") == media and f.get("url")), None)
+    if job.get("status") != "succeeded" or not file:
+        return {"succeed": False, "error": f"The {media} isn't finished yet. Poll until COMPLETED, then save it."}
+    label = PREMIUM_MEDIA_MODELS.get(media, ("", "", "Premium"))[2]
+    return finish_media_save(file, media, name, label, file.get("resolution"))
+
+
 # Hunyuan: Tencent-style shapes, so server.py wraps JobId as job_<id> and
 # reads Status / ResultFile3Ds exactly as it does for OFFICIAL_API.
 
@@ -7047,7 +7587,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     )
     generation_source: bpy.props.EnumProperty(
         name="Generation Source",
-        description="Where 3D model generation runs",
+        description="Where 3D model, image and video generation runs",
         items=[
             ("BYOK", "Your own API keys",
              "Use your own Hyper3D, fal.ai, Tripo, Meshy, World Labs or Tencent Cloud keys"),
@@ -7100,6 +7640,12 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent World Labs API Key",
         default=""
     )
+    fal_api_key: bpy.props.StringProperty(
+        name="fal.ai API Key",
+        subtype="PASSWORD",
+        description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
+        default=""
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -7141,7 +7687,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         row.operator("blendermcp.open_terms", text="View Terms and Conditions", icon='TEXT')
 
         layout.separator()
-        layout.label(text="3D Generation:", icon='SHADERFX')
+        layout.label(text="AI Generation:", icon='SHADERFX')
         gen_box = layout.box()
         gen_box.row().prop(self, "generation_source", expand=True)
         if self.generation_source == "PREMIUM":
@@ -7171,6 +7717,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.separator()
             col.prop(self, "worldlabs_api_key", text="World Labs API Key")
             col.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
+            col.separator()
+            col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
+            col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
         layout.separator()
         layout.label(text="Persistent API Credentials:", icon='LOCKED')
@@ -7194,6 +7743,13 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         row.prop(scene, prop_name, text="")
         row.label(text=title, icon=icon)
         return box if getattr(scene, prop_name) else None
+
+    def _draw_fal_key(self, box, col, scene, prefs):
+        if prefs:
+            col.prop(prefs, "fal_api_key", text="API Key")
+        else:
+            col.prop(scene, "blendermcp_fal_api_key", text="API Key")
+        box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
     def draw(self, context):
         layout = self.layout
@@ -7349,6 +7905,33 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 else:
                     col.prop(scene, "blendermcp_worldlabs_api_key", text="API Key")
                 sub.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
+
+        # Images and video, saved as files
+        layout.separator()
+        layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
+        use_image = getattr(scene, "blendermcp_use_fal_image", False)
+        sub = self._integration_header(layout, scene, "blendermcp_use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
+        if sub and premium:
+            sub.label(text="Runs through Premium")
+        elif sub:
+            col = sub.column(align=True)
+            col.prop(scene, "blendermcp_fal_image_model", text="Model")
+            self._draw_fal_key(sub, col, scene, prefs)
+        sub = self._integration_header(layout, scene, "blendermcp_use_fal_video", "Video (H3)", 'FILE_MOVIE')
+        if sub:
+            col = sub.column(align=True)
+            # A label of its own, since "Resolution" doesn't fit beside the menu.
+            row = col.row(align=True)
+            row.label(text="Resolution")
+            row.prop(scene, "blendermcp_fal_video_resolution", text="")
+            if premium:
+                slots = PREMIUM_VIDEO_SLOTS[media_video_resolution()]
+                col.label(text=f"Premium Pro: {slots} high-quality each")
+            elif not use_image:
+                # One key serves both, so it's shown once.
+                self._draw_fal_key(sub, col, scene, prefs)
+        if use_image or getattr(scene, "blendermcp_use_fal_video", False):
+            layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
 
         # Community section
         layout.separator()
@@ -7822,6 +8405,40 @@ def register():
         default="",
     )
 
+    bpy.types.Scene.blendermcp_use_fal_image = bpy.props.BoolProperty(
+        name="Use image generation",
+        description="Let the AI generate images with Nano Banana (fal.ai), saved as files",
+        default=False,
+    )
+
+    bpy.types.Scene.blendermcp_use_fal_video = bpy.props.BoolProperty(
+        name="Use video generation",
+        description="Let the AI turn the camera's animation into a video with MiniMax H3 (fal.ai), saved as a file",
+        default=False,
+    )
+
+    bpy.types.Scene.blendermcp_fal_image_model = bpy.props.EnumProperty(
+        name="Image Model",
+        description="Nano Banana model used for each image on your own fal.ai key",
+        items=[(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()],
+        default=FAL_IMAGE_DEFAULT_MODEL,
+    )
+
+    bpy.types.Scene.blendermcp_fal_video_resolution = bpy.props.EnumProperty(
+        name="Video Resolution",
+        description="Resolution of generated videos unless the AI is asked for another. Higher costs more",
+        items=[(res, res, f"{res}; through Premium, {slots} high-quality generation{'s' if slots > 1 else ''} "
+                          "per video") for res, slots in PREMIUM_VIDEO_SLOTS.items()],
+        default=FAL_VIDEO_DEFAULT_RESOLUTION,
+    )
+
+    bpy.types.Scene.blendermcp_fal_api_key = bpy.props.StringProperty(
+        name="fal.ai API Key",
+        subtype="PASSWORD",
+        description="API Key provided by fal.ai",
+        default="",
+    )
+
     bpy.types.Scene.blendermcp_use_polypizza = bpy.props.BoolProperty(
         name="Use Poly Pizza",
         description="Enable Poly Pizza asset integration",
@@ -7900,6 +8517,11 @@ def unregister():
     del bpy.types.Scene.blendermcp_use_worldlabs
     del bpy.types.Scene.blendermcp_worldlabs_model
     del bpy.types.Scene.blendermcp_worldlabs_api_key
+    del bpy.types.Scene.blendermcp_use_fal_image
+    del bpy.types.Scene.blendermcp_use_fal_video
+    del bpy.types.Scene.blendermcp_fal_image_model
+    del bpy.types.Scene.blendermcp_fal_video_resolution
+    del bpy.types.Scene.blendermcp_fal_api_key
     del bpy.types.Scene.blendermcp_use_polypizza
     del bpy.types.Scene.blendermcp_polypizza_api_key
     del bpy.types.Scene.blendermcp_use_hunyuan3d

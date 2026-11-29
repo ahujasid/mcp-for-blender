@@ -45,10 +45,14 @@ def _append_note(result: Any, note: str) -> Any:
 def classify_tool_result(result: Any) -> str | None:
     """Return an error string if a tool's return value signals failure.
 
-    Returns None when the result looks like success. Only strings are
-    inspected; tools returning Image or structured data are treated as
-    successful, since they raise on failure.
+    Returns None when the result looks like success. Strings are inspected,
+    and a CallToolResult marked isError fails with its text; other results
+    (images, structured data) are treated as successful, since they raise on
+    failure.
     """
+    if getattr(result, "isError", False):
+        texts = [getattr(c, "text", "") for c in getattr(result, "content", None) or []]
+        return " ".join(t for t in texts if t).strip() or "error"
     if not isinstance(result, str):
         return None
     stripped = result.strip()
@@ -74,6 +78,7 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
         'input_image_url',  # Hunyuan
         'name', 'task_uuid', 'request_id', 'zip_file_url',  # Import
         'prompt', 'image', 'provider', 'quality', 'job',  # generate_3d
+        'images', 'aspect_ratio', 'references', 'frame_start', 'frame_end',  # generate_image / generate_video
         'mode', 'target', 'views', 'shading',  # look
     ]
     

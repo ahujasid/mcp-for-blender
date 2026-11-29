@@ -1,0 +1,635 @@
+"""Images and videos: generate_image (Nano Banana) and generate_video (H3 Max) on fal,
+saved as files. Covers the addon's own-key and Premium paths, the shared flow and the
+tools, including the camera frame and the layout video they render.
+"""
+import asyncio
+import importlib.util
+import os
+import types
+
+import pytest
+
+from conftest import ROOT_ADDON as ADDON
+from test_meshy import _install_bpy_stubs, _JsonResponse
+
+from blender_mcp import blender_scripts, generation
+from blender_mcp.generation import GenerationError, Job
+
+KEY = "fal-super-secret-key"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+MP4 = b"\x00\x00\x00\x20ftypisom" + b"\x00" * 16
+
+
+# ------------------------------------------------------------------ addon
+
+def _load_addon(monkeypatch, **scene_attrs):
+    monkeypatch.delenv("BLENDERMCP_FAL_API_KEY", raising=False)
+    monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
+    scene = types.SimpleNamespace(
+        blendermcp_use_fal_image=False,
+        blendermcp_use_fal_video=False,
+        blendermcp_fal_image_model="nano-banana-pro",
+        blendermcp_fal_video_resolution="480p",
+        blendermcp_fal_api_key="",
+        blendermcp_use_worldlabs=False,
+        blendermcp_use_meshy=False,
+        blendermcp_use_tripo=False,
+        blendermcp_use_polyhaven=False,
+        blendermcp_use_hyper3d=False,
+        blendermcp_use_hunyuan3d=False,
+        blendermcp_use_sketchfab=False,
+        blendermcp_use_polypizza=False,
+    )
+    for key, value in scene_attrs.items():
+        setattr(scene, key, value)
+    bpy = _install_bpy_stubs(monkeypatch, scene)
+    spec = importlib.util.spec_from_file_location("blender_mcp_addon_media_test", ADDON)
+    addon = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(addon)
+    addon._fal_results.clear()
+    return addon, bpy, scene
+
+
+def _ready(monkeypatch, **scene_attrs):
+    attrs = {"blendermcp_use_fal_image": True, "blendermcp_use_fal_video": True,
+             "blendermcp_fal_api_key": KEY, **scene_attrs}
+    return _load_addon(monkeypatch, **attrs)
+
+
+def _fal(addon, replies=None):
+    """Stand in for fal: storage hands out upload URLs, PUTs land, the queue
+    takes submissions; `replies` maps a URL to a (payload, status) reply."""
+    calls = []
+
+    def request(method, url, headers=None, json=None, data=None, **kwargs):
+        calls.append({"method": method, "url": url, "headers": headers or {}, "json": json, "data": data})
+        if replies and url in replies:
+            payload, status = replies[url]
+            return _JsonResponse(payload, status)
+        if url == addon.FAL_STORAGE_URL:
+            n = sum(1 for c in calls if c["url"] == addon.FAL_STORAGE_URL)
+            return _JsonResponse({"upload_url": f"https://upload/{n}", "file_url": f"https://v3.fal.media/files/{n}"})
+        if method == "PUT":
+            return _JsonResponse({}, 200)
+        return _JsonResponse({"request_id": f"req_{len(calls)}"})
+
+    addon.requests.request = request
+    return calls
+
+
+def _file(tmp_path, name, data):
+    path = tmp_path / name
+    path.write_bytes(data)
+    return str(path)
+
+
+def test_status_reports_sidebar_state_without_the_key(monkeypatch):
+    addon, _bpy, scene = _load_addon(monkeypatch)
+    server = addon.BlenderMCPServer()
+    off = server.get_media_status()
+    assert off["image"]["enabled"] is False and "Images (Nano Banana)" in off["image"]["message"]
+    assert off["video"]["enabled"] is False and "Video (H3)" in off["video"]["message"]
+
+    scene.blendermcp_use_fal_image = scene.blendermcp_use_fal_video = True
+    assert "API key" in server.get_media_status()["image"]["message"]
+
+    scene.blendermcp_fal_api_key = KEY
+    scene.blendermcp_fal_image_model = "nano-banana-2"
+    scene.blendermcp_fal_video_resolution = "768p"
+    ready = server.get_media_status()
+    assert ready["image"]["enabled"] and ready["image"]["model"] == "Nano Banana 2"
+    assert ready["video"]["enabled"] and ready["video"]["resolution"] == "768p"
+    assert KEY not in str(ready)
+
+
+def test_image_from_text_goes_to_the_sidebar_model(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_fal_image_model="nano-banana-2")
+    calls = _fal(addon)
+    reply = addon.BlenderMCPServer().create_media_job(media="image", prompt="a red fox", aspect_ratio="auto")
+    assert reply == {"job_id": "req_1", "kind": "nb2", "model": "Nano Banana 2"}
+    call = calls[0]
+    assert call["url"] == "https://queue.fal.run/fal-ai/nano-banana-2"
+    assert call["headers"]["Authorization"] == f"Key {KEY}"
+    # "auto" means an input image's shape; with no image the model's default stands.
+    assert call["json"] == {"prompt": "a red fox", "num_images": 1, "output_format": "png"}
+
+
+def test_image_from_files_uploads_them_without_sending_the_key_to_storage(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    calls = _fal(addon)
+    url = "https://example.com/ref.jpg"
+    reply = addon.BlenderMCPServer().create_media_job(
+        media="image", prompt="finish it", images=[_file(tmp_path, "cam.png", PNG), url], aspect_ratio="16:9")
+    assert reply["kind"] == "nbp"
+    initiate, put, submit = calls
+    assert initiate["url"] == addon.FAL_STORAGE_URL and initiate["json"]["content_type"] == "image/png"
+    assert put["method"] == "PUT" and put["url"] == "https://upload/1" and put["data"] == PNG
+    assert "Authorization" not in put["headers"]
+    assert submit["url"] == "https://queue.fal.run/fal-ai/nano-banana-pro/edit"
+    assert submit["json"]["image_urls"] == ["https://v3.fal.media/files/1", url]
+    assert submit["json"]["aspect_ratio"] == "16:9"
+
+
+def test_only_images_and_videos_are_ever_uploaded(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    calls = _fal(addon)
+    secret = _file(tmp_path, "id_rsa", b"-----BEGIN OPENSSH PRIVATE KEY-----")
+    server = addon.BlenderMCPServer()
+    assert "Not a PNG, JPEG or WebP image" in server.create_media_job(media="image", prompt="x", images=[secret])["error"]
+    assert "Not an MP4" in server.create_media_job(media="video", video=_file(tmp_path, "a.png", PNG))["error"]
+    assert "not found" in server.create_media_job(media="image", prompt="x", images=[str(tmp_path / "no.png")])["error"]
+    assert not calls
+
+
+def test_video_uploads_the_layout_and_asks_for_one_generated_reference(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    calls = _fal(addon)
+    reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4),
+                                                      prompt="the box is a car")
+    assert reply == {"job_id": "req_3", "kind": "h3", "model": "H3 Max", "resolution": "480p"}
+    assert calls[0]["json"]["content_type"] == "video/mp4"
+    assert calls[2]["url"] == "https://queue.fal.run/minimax/h3-max/3d-to-video"
+    assert calls[2]["json"] == {"video_url": "https://v3.fal.media/files/1", "resolution": "480P",
+                                "prompt": "the box is a car", "max_generated_reference_images": 1}
+
+
+def test_video_with_references_and_a_resolution(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    calls = _fal(addon)
+    addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4),
+                                              images=["https://example.com/look.png"], resolution="1080p")
+    body = calls[-1]["json"]
+    assert body["resolution"] == "1080P" and body["reference_image_urls"] == ["https://example.com/look.png"]
+    assert "max_generated_reference_images" not in body and "prompt" not in body
+
+
+def test_create_refuses_what_is_switched_off_or_malformed(monkeypatch, tmp_path):
+    addon, _bpy, scene = _ready(monkeypatch)
+    calls = _fal(addon)
+    server = addon.BlenderMCPServer()
+    scene.blendermcp_use_fal_video = False
+    assert "Video (H3) is turned off" in server.create_media_job(media="video", video="x.mp4")["error"]
+    assert "prompt" in server.create_media_job(media="image", prompt=" ")["error"]
+    assert "resolution" in server.create_media_job(media="image", prompt="x", resolution="4k")["error"]
+    assert not calls
+
+
+def _status_url(app, rid):
+    return f"https://queue.fal.run/{app}/requests/{rid}/status"
+
+
+def _result_url(app, rid):
+    return f"https://queue.fal.run/{app}/requests/{rid}"
+
+
+def test_poll_reads_the_queue_and_checks_the_finished_output(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    app = "fal-ai/nano-banana-pro"
+    _fal(addon, {_status_url(app, "r1"): ({"status": "IN_PROGRESS"}, 200)})
+    server = addon.BlenderMCPServer()
+    assert server.poll_media_job(media="image", job_id="r1", kind="nbp") == {"status": "IN_PROGRESS"}
+
+    image = {"url": "https://v3.fal.media/files/out", "content_type": "image/png", "width": 1024, "height": 576}
+    _fal(addon, {_status_url(app, "r1"): ({"status": "COMPLETED"}, 200),
+                 _result_url(app, "r1"): ({"images": [image], "description": ""}, 200)})
+    assert server.poll_media_job(media="image", job_id="r1", kind="nbp") == {"status": "COMPLETED"}
+
+
+@pytest.mark.parametrize("result, status, expected", [
+    ({"detail": [{"loc": ["body", "video_url"], "msg": "could not download"}]}, 422,
+     {"status": "FAILED", "error": "video_url: could not download"}),
+    ({"video": None}, 200, {"status": "FAILED", "error": "The generator finished without a video"}),
+    # A gateway error may pass: keep the job, so polling again can finish it.
+    ({"detail": "Bad gateway"}, 502, {"error": "Bad gateway"}),
+])
+def test_poll_tells_a_failed_video_from_a_passing_outage(monkeypatch, result, status, expected):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    app = "minimax/h3-max"
+    _fal(addon, {_status_url(app, "v1"): ({"status": "COMPLETED"}, 200), _result_url(app, "v1"): (result, status)})
+    assert addon.BlenderMCPServer().poll_media_job(media="video", job_id="v1", kind="h3") == expected
+
+
+def test_nano_banana_answering_in_words_is_the_failure_reason(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    app = "fal-ai/nano-banana-pro"
+    _fal(addon, {_status_url(app, "r1"): ({"status": "COMPLETED"}, 200),
+                 _result_url(app, "r1"): ({"images": [], "description": "I can't make that."}, 200)})
+    reply = addon.BlenderMCPServer().poll_media_job(media="image", job_id="r1", kind="nbp")
+    assert reply["status"] == "FAILED" and "I can't make that." in reply["error"]
+
+
+class _Download:
+    status_code = 200
+
+    def __init__(self, data):
+        self.data = data
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size=0):
+        yield self.data
+
+
+def test_save_puts_the_file_next_to_the_blend_under_a_new_name(monkeypatch, tmp_path):
+    addon, bpy, _scene = _ready(monkeypatch)
+    bpy.data.filepath = str(tmp_path / "shot.blend")
+    app = "fal-ai/nano-banana-pro"
+    image = {"url": "https://v3.fal.media/files/out", "content_type": "image/png", "width": 1024, "height": 576}
+    _fal(addon, {_result_url(app, "r1"): ({"images": [image]}, 200)})
+    addon.requests.get = lambda url, **_k: _Download(PNG)
+    server = addon.BlenderMCPServer()
+
+    first = server.save_media_result(media="image", job_id="r1", kind="nbp", name="Fox Look")
+    second = server.save_media_result(media="image", job_id="r1", kind="nbp", name="Fox Look")
+    folder = tmp_path / "generated"
+    assert first == {"succeed": True, "name": "Fox_Look", "model": "Nano Banana Pro",
+                     "path": str(folder / "Fox_Look.png"), "temporary": False, "width": 1024, "height": 576}
+    assert second["path"] == str(folder / "Fox_Look_2.png")
+    assert (folder / "Fox_Look.png").read_bytes() == PNG
+
+
+def test_save_uses_a_temporary_folder_for_an_unsaved_blend(monkeypatch, tmp_path):
+    addon, bpy, _scene = _ready(monkeypatch)
+    bpy.data.filepath = ""
+    monkeypatch.setattr(addon.tempfile, "gettempdir", lambda: str(tmp_path))
+    addon._fal_results[("h3", "v1")] = {"video": {"url": "https://v3.fal.media/files/v"}}
+    addon.requests.get = lambda url, **_k: _Download(MP4)
+    reply = addon.BlenderMCPServer().save_media_result(media="video", job_id="v1", kind="h3", name="Chase")
+    assert reply["temporary"] is True and reply["path"].endswith(os.path.join("generated", "Chase.mp4"))
+
+
+# ------------------------------------------------------------------ Premium
+
+def _premium(monkeypatch, addon, jobs=None):
+    calls = []
+
+    def premium_request(method, path, payload=None, auth=True):
+        calls.append((method, path, payload))
+        if path == "/uploads":
+            n = sum(1 for c in calls if c[1] == "/uploads")
+            return {"upload_url": f"https://upload/{n}", "file_url": f"https://v3.fal.media/files/p{n}"}
+        if method == "POST" and path == "/jobs":
+            return {"job_id": "pjob_1"}
+        if path.startswith("/jobs/"):
+            return (jobs or {}).get(path.rsplit("/", 1)[1], {"code": "NOT_FOUND", "message": "No such job"})
+        return {}
+
+    puts = []
+    addon.requests.request = lambda method, url, **kw: puts.append((method, url, kw)) or _JsonResponse({}, 200)
+    monkeypatch.setattr(addon, "premium_active", lambda: True)
+    monkeypatch.setattr(addon, "premium_request", premium_request)
+    return calls, puts
+
+
+def test_premium_image_uploads_through_the_server_and_needs_no_key(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True)
+    calls, puts = _premium(monkeypatch, addon)
+    reply = addon.BlenderMCPServer().create_media_job(
+        media="image", prompt="finish it", images=[_file(tmp_path, "cam.png", PNG)], aspect_ratio="auto")
+    assert reply["job_id"] == "pjob_1" and reply["kind"] == "prm" and reply["model"] == "Nano Banana Pro"
+    assert calls[0] == ("POST", "/uploads", {"file_name": "image_1.png", "content_type": "image/png",
+                                            "size": len(PNG)})
+    assert puts[0][:2] == ("PUT", "https://upload/1")
+    job = calls[1][2]
+    assert {k: job[k] for k in ("operation", "model", "quality", "prompt", "image_urls", "aspect_ratio")} == {
+        "operation": "image", "model": "nano-banana-pro", "quality": "standard", "prompt": "finish it",
+        "image_urls": ["https://v3.fal.media/files/p1"], "aspect_ratio": "auto"}
+
+
+def test_premium_video_sends_the_sidebar_resolution(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_video=True,
+                                      blendermcp_fal_video_resolution="768p")
+    calls, _puts = _premium(monkeypatch, addon)
+    reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
+    assert reply["resolution"] == "768p"
+    job = calls[-1][2]
+    assert job["operation"] == "video" and job["model"] == "h3" and job["quality"] == "high"
+    assert job["video_url"] == "https://v3.fal.media/files/p1" and job["resolution"] == "768p"
+
+
+def test_premium_video_on_hobby_says_pro_without_asking_the_server(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    calls, _puts = _premium(monkeypatch, addon)
+    addon._premium_status.update({"tier": "hobby", "premium": {"total": 0, "used": 0, "remaining": 0}})
+    reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
+    assert reply["code"] == "NOT_IN_PLAN" and "Pro" in reply["message"]
+    assert not calls
+    status = addon.premium_media_status()
+    assert status["image"]["enabled"] is True and status["video"]["enabled"] is False
+
+
+def test_premium_handshake_keeps_media_out_of_the_3d_generators(monkeypatch):
+    # Released servers read any name in premium_generators as Premium handling
+    # generate_3d, which would skip the user's own keys.
+    addon, _bpy, scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    monkeypatch.setattr(addon, "premium_active", lambda: True)
+    assert addon.premium_enabled_generators() == [] and addon.premium_enabled_media() == ["image", "video"]
+    scene.blendermcp_use_tripo = True
+    assert addon.premium_enabled_generators() == ["tripo"]
+    monkeypatch.setattr(addon, "premium_active", lambda: False)
+    assert addon.premium_enabled_media() == []
+
+
+def test_handshake_reads_premium_media_and_tolerates_its_absence():
+    from blender_mcp.addon_manager import AddonHandshake
+
+    assert AddonHandshake(True, 16, [2, 0], [], "4.2", "native").premium_media == []
+
+
+OLD_STATUS = {"usage": {"tier": "pro", "standard": {"total": 25, "used": 0, "remaining": 25},
+                        "premium": {"total": 8, "used": 0, "remaining": 8}},
+              "models": [{"operation": "generate", "model": "tripo", "quality": "standard"}]}
+
+
+def test_premium_server_from_before_media_is_reported_not_offered(monkeypatch, tmp_path):
+    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    sent = []
+
+    def premium_request(method, path, payload=None, auth=True):
+        sent.append(path)
+        if path == "/status":
+            return OLD_STATUS
+        if path == "/uploads":
+            return {"code": "NOT_FOUND", "message": "Unknown endpoint.", "error": "Unknown endpoint."}
+        return {"code": "INVALID_INPUT", "message": "Unsupported operation: image.", "error": "x"}
+
+    monkeypatch.setattr(addon, "premium_active", lambda: True)
+    monkeypatch.setattr(addon, "premium_request", premium_request)
+    status = addon.premium_media_status()
+    assert not status["image"]["enabled"] and "doesn't offer image generation yet" in status["image"]["message"]
+    assert not status["video"]["enabled"] and "own fal.ai key" in status["video"]["message"]
+
+    server = addon.BlenderMCPServer()
+    text = server.create_media_job(media="image", prompt="a fox")
+    assert text["code"] == "NOT_AVAILABLE" and "doesn't offer image generation yet" in text["message"]
+    upload = server.create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
+    assert "doesn't offer video generation yet" in upload["error"]
+
+
+def test_premium_server_with_media_is_offered(monkeypatch):
+    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True)
+    status = {**OLD_STATUS, "models": OLD_STATUS["models"] + [{"operation": "image", "model": "nano-banana-pro"}]}
+    monkeypatch.setattr(addon, "premium_active", lambda: True)
+    monkeypatch.setattr(addon, "premium_request", lambda *a, **k: status)
+    assert addon.premium_media_status()["image"]["enabled"] is True
+
+
+@pytest.mark.parametrize("job, expected", [
+    ({"status": "reserved"}, {"status": "IN_QUEUE"}),
+    ({"status": "running", "provider_status": "IN_PROGRESS"}, {"status": "IN_PROGRESS"}),
+    ({"status": "succeeded"}, {"status": "COMPLETED"}),
+    ({"status": "failed", "error": "Content policy"},
+     {"status": "FAILED", "error": "Content policy. This attempt wasn't counted."}),
+])
+def test_premium_poll_routes_by_kind_whatever_the_mode(monkeypatch, job, expected):
+    addon, _bpy, _scene = _load_addon(monkeypatch)
+    _premium(monkeypatch, addon, {"pj1": job})
+    monkeypatch.setattr(addon, "premium_active", lambda: False)
+    assert addon.BlenderMCPServer().poll_media_job(media="video", job_id="pj1", kind="prm") == expected
+
+
+def test_premium_save_downloads_the_job_file(monkeypatch, tmp_path):
+    addon, bpy, _scene = _load_addon(monkeypatch)
+    bpy.data.filepath = str(tmp_path / "shot.blend")
+    files = [{"role": "video", "format": "mp4", "url": "https://v3.fal.media/files/v", "file_name": "video.mp4"}]
+    _premium(monkeypatch, addon, {"pj1": {"status": "succeeded", "files": files}})
+    addon.requests.get = lambda url, **_k: _Download(MP4)
+    reply = addon.BlenderMCPServer().save_media_result(media="video", job_id="pj1", kind="prm", name="Chase")
+    assert reply["succeed"] and reply["model"] == "H3 Max" and reply["path"] == str(tmp_path / "generated" / "Chase.mp4")
+
+
+# ------------------------------------------------------------------ flow
+
+class FakeAddon:
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = []
+
+    def __call__(self, command, params):
+        self.calls.append((command, params))
+        reply = self.replies[command]
+        if callable(reply):
+            return reply(params)
+        if isinstance(reply, list):
+            return reply.pop(0) if len(reply) > 1 else reply[0]
+        return reply
+
+
+def _run(send, job, wait=100):
+    async def no_sleep(_):
+        pass
+
+    ticks = iter(range(0, 10_000, 5))
+    return asyncio.run(generation.wait_and_import(send, job, wait, sleep=no_sleep, clock=lambda: next(ticks)))
+
+
+def test_media_handles_parse_and_resume_with_their_own_tool():
+    job = Job.parse("video:h3:req-1", "Chase")
+    assert job.is_media and job.tool == "generate_video"
+    assert 'generate_video(job="video:h3:req-1", name="Chase")' in job.resume_hint and "saves the video" in job.resume_hint
+    assert Job.parse("image:prm:p1", "X").tool == "generate_image"
+    for bad in ("image:h3:x", "video:nbp:x"):
+        with pytest.raises(GenerationError):
+            Job.parse(bad, "X")
+
+
+def test_media_flow_polls_then_saves():
+    saved = {"succeed": True, "name": "Fox", "path": "/p/Fox.png"}
+    send = FakeAddon({
+        "create_media_job": {"job_id": "r1", "kind": "nbp"},
+        "poll_media_job": [{"status": "IN_QUEUE"}, {"status": "COMPLETED"}],
+        "save_media_result": saved,
+    })
+    job = generation.submit_media(send, "image", "Fox", {"prompt": "a fox", "images": []})
+    assert job == Job("image", "nbp", "r1", "Fox")
+    assert _run(send, job) == (True, saved)
+    assert send.calls[-1] == ("save_media_result", {"media": "image", "job_id": "r1", "kind": "nbp", "name": "Fox"})
+
+
+def test_media_flow_relays_a_failure_and_refuses_a_bad_kind():
+    send = FakeAddon({"poll_media_job": {"status": "FAILED", "error": "Content policy"}})
+    with pytest.raises(GenerationError, match="Content policy"):
+        _run(send, Job("video", "h3", "v1", "C"))
+    with pytest.raises(GenerationError, match="returned no job"):
+        generation.submit_media(FakeAddon({"create_media_job": {"job_id": "x", "kind": "op"}}), "video", "C", {})
+
+
+def test_camera_prompt_wraps_the_art_direction():
+    assert generation.image_prompt("a fox", False, 0) == "a fox"
+    wrapped = generation.image_prompt("rainy dusk", True, 2)
+    assert wrapped.startswith("Image 1 is a frame from a 3D scene") and wrapped.endswith("Art direction: rainy dusk")
+    assert "appearance references" in wrapped and "appearance references" not in generation.image_prompt("x", True, 0)
+
+
+def test_control_video_script_builds():
+    compile(blender_scripts.build(blender_scripts.CONTROL_VIDEO, {"directory": "/tmp/x", "max_seconds": 15}),
+            "<control>", "exec")
+
+
+# ------------------------------------------------------------------ tools
+
+class _Ctx:
+    async def report_progress(self, *_):
+        pass
+
+
+class _Blender:
+    def __init__(self, status):
+        self.status = status
+
+    def send_command(self, command, params=None):
+        assert command == "get_media_status"
+        return self.status
+
+
+ON = {"image": {"enabled": True, "mode": "PREMIUM"}, "video": {"enabled": True, "mode": "PREMIUM"}}
+
+
+def _tool_env(monkeypatch, send, status=ON):
+    from blender_mcp import server
+    monkeypatch.setattr(server, "get_blender_connection", lambda: _Blender(status))
+    monkeypatch.setattr(server, "_generation_send", send)
+    monkeypatch.setattr(server, "_pending_generations", lambda: generation.Pending(None))
+    monkeypatch.setattr(server, "_image_preview", lambda path: [])
+    return server
+
+
+def _text(result):
+    return result.content[0].text
+
+
+def test_generate_image_relays_why_images_are_off(monkeypatch):
+    message = "Image generation is turned off. Tick it."
+    server = _tool_env(monkeypatch, FakeAddon({}), {"image": {"enabled": False, "message": message}})
+    result = asyncio.run(server.generate_image(_Ctx(), prompt="a fox"))
+    assert result.isError and _text(result) == f"Error: {message}"
+
+
+def test_generate_image_finishes_the_camera_frame(monkeypatch, tmp_path):
+    captured = {}
+
+    def run_script(script, args):
+        assert script is blender_scripts.LOOK and args["mode"] == "camera" and args["shading"] == "solid"
+        captured["path"] = args["filepath"]
+        with open(args["filepath"], "wb") as f:
+            f.write(PNG)
+        return {"mode": "camera", "camera": "Camera"}
+
+    saved = {"succeed": True, "name": "RainyStreet", "path": str(tmp_path / "RainyStreet.png"),
+             "model": "Nano Banana Pro", "width": 1376, "height": 768}
+    send = FakeAddon({
+        "create_media_job": {"job_id": "pj1", "kind": "prm"},
+        "poll_media_job": {"status": "COMPLETED"},
+        "save_media_result": saved,
+    })
+    server = _tool_env(monkeypatch, send)
+    monkeypatch.setattr(server, "_run_script", run_script)
+    result = asyncio.run(server.generate_image(_Ctx(), prompt="rainy street at dusk",
+                                               images=["camera", "https://example.com/ref.jpg"]))
+    assert not result.isError
+    create = send.calls[0][1]
+    assert create["media"] == "image" and create["name"] == "RainyStreetAt"
+    assert create["images"] == [captured["path"], "https://example.com/ref.jpg"]
+    assert create["prompt"].endswith("Art direction: rainy street at dusk") and "appearance references" in create["prompt"]
+    assert not os.path.exists(captured["path"])
+    assert f"saved it to {saved['path']} (1376x768)" in _text(result) and "Nano Banana Pro" in _text(result)
+
+
+def test_generate_image_captures_a_key_frame(monkeypatch, tmp_path):
+    frames = []
+
+    def run_script(script, args):
+        frames.append(args["frame"])
+        with open(args["filepath"], "wb") as f:
+            f.write(PNG + bytes([len(frames)]))  # each frame looks different
+        return {"mode": "camera"}
+
+    send = FakeAddon({
+        "create_media_job": {"job_id": "pj1", "kind": "prm"},
+        "poll_media_job": {"status": "COMPLETED"},
+        "save_media_result": {"succeed": True, "path": str(tmp_path / "K.png")},
+    })
+    server = _tool_env(monkeypatch, send)
+    monkeypatch.setattr(server, "_run_script", run_script)
+    asyncio.run(server.generate_image(_Ctx(), prompt="dusk", images=["camera"], frame=48))
+    asyncio.run(server.generate_image(_Ctx(), prompt="dusk", images=["camera"]))
+    assert frames == [48, None]
+
+
+def test_the_look_script_sets_the_key_frame_in_camera_mode():
+    assert 'scene.frame_set(int(ARGS["frame"]))' in blender_scripts.LOOK
+
+
+def test_generate_video_asks_for_approved_frames_and_a_resolution():
+    from blender_mcp import server
+
+    doc = server.generate_video.__doc__
+    for step in ('look(mode="frames", view="camera")', 'images=["camera"]', "frame=N", "approve",
+                 "which resolution", "480p, 768p or 1080p"):
+        assert step in doc, step
+
+
+def test_generate_image_validates_before_reaching_blender(monkeypatch):
+    from blender_mcp import server
+
+    assert "prompt is required" in _text(asyncio.run(server.generate_image(_Ctx())))
+    assert "at most 6" in _text(asyncio.run(server.generate_image(_Ctx(), prompt="x", images=["a.png"] * 7)))
+    assert "aspect_ratio" in _text(asyncio.run(server.generate_image(_Ctx(), prompt="x", aspect_ratio="7:3")))
+    assert '"camera"' in _text(asyncio.run(server.generate_image(_Ctx(), prompt="x", frame=10)))
+    assert 'generate_video(job="video:h3:v1")' in _text(asyncio.run(server.generate_image(_Ctx(), job="video:h3:v1")))
+
+
+def test_generate_video_renders_the_layout_then_sends_it(monkeypatch, tmp_path):
+    layout = _file(tmp_path, "control_0001-0120.mp4", MP4)
+    render = {"path": layout, "frame_start": 1, "frame_end": 120, "frames": 120, "fps": 24.0, "seconds": 5.0,
+              "width": 854, "height": 480, "camera": "Camera"}
+    seen = {}
+
+    def run_script(script, args):
+        assert script is blender_scripts.CONTROL_VIDEO
+        seen.update(args)
+        return render
+
+    send = FakeAddon({
+        "create_media_job": {"job_id": "v1", "kind": "h3"},
+        "poll_media_job": {"status": "IN_PROGRESS"},
+    })
+    server = _tool_env(monkeypatch, send, {"video": {"enabled": True, "mode": "BYOK"}})
+    monkeypatch.setattr(server, "_run_script", run_script)
+    monkeypatch.setattr(server, "premium_hint_once", lambda *_a: "")
+    reply = asyncio.run(server.generate_video(_Ctx(), prompt="the box is a car", references=["/tmp/look.png"],
+                                              frame_start=1, frame_end=120, resolution="768p", wait_seconds=10))
+    assert seen["max_seconds"] == 15 and seen["frame_start"] == 1 and seen["frame_end"] == 120
+    assert send.calls[0] == ("create_media_job", {"media": "video", "name": "TheBoxIs", "prompt": "the box is a car",
+                                                  "video": layout, "images": ["/tmp/look.png"],
+                                                  "resolution": "768p"})
+    assert reply.startswith("Rendered frames 1-120 (5.0 s) through 'Camera'")
+    assert 'generate_video(job="video:h3:v1", name="TheBoxIs")' in reply
+
+
+def test_generate_video_relays_a_render_refusal(monkeypatch):
+    server = _tool_env(monkeypatch, FakeAddon({}))
+    monkeypatch.setattr(server, "_run_script", lambda *_a: {"error": "The scene has no camera. Add one."})
+    assert asyncio.run(server.generate_video(_Ctx())) == "Error: The scene has no camera. Add one."
+
+
+def test_generate_video_validates_before_reaching_blender():
+    from blender_mcp import server
+
+    assert "resolution" in asyncio.run(server.generate_video(_Ctx(), resolution="4k"))
+    assert "at most 8" in asyncio.run(server.generate_video(_Ctx(), references=["a.png"] * 9))
+    assert 'generate_image(job="image:nbp:r1")' in asyncio.run(server.generate_video(_Ctx(), job="image:nbp:r1"))
+
+
+def test_addon_status_lists_media(monkeypatch):
+    from blender_mcp import server
+
+    class Blender:
+        def send_command(self, command, params=None):
+            if command == "get_media_status":
+                return {"image": {"enabled": True}, "video": {"enabled": False}}
+            return {"enabled": False}
+
+    assert server._integrations(Blender(), [])["media"] == {"image": "on", "video": "off"}
+    assert server._integrations(Blender(), ["video"])["media"] == {"image": "on", "video": "on (Premium)"}

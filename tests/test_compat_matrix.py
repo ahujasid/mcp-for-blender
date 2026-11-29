@@ -255,6 +255,20 @@ def test_generation_never_raises(addon):
         assert isinstance(reply, str) and reply
 
 
+@pytest.mark.parametrize("tool, kwargs", [
+    ("generate_image", {"prompt": "a fox"}),
+    ("generate_image", {"prompt": "finish it", "images": ["camera"]}),
+    ("generate_video", {"prompt": "the box is a car"}),
+])
+def test_media_tools_work_or_ask_for_an_update(addon, tool, kwargs):
+    reply = _text(_run(getattr(server, tool)(None, **kwargs)))
+    assert reply and "Traceback" not in reply and "unexpected keyword" not in reply
+    if "get_media_status" not in addon.commands:
+        assert "install-addon" in reply, reply
+        # Nothing was rendered or sent to an addon that can't generate.
+        assert addon.sent[-1] == "get_media_status"
+
+
 # ------------------------------------------------------------ any server, new addon
 
 def test_current_addon_answers_every_command_released_servers_send():

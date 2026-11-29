@@ -1,7 +1,7 @@
 {
   "name": "mcp-for-blender",
   "displayName": "MCP for Blender",
-  "version": "2.3.4",
+  "version": "2.4.0",
   "description": "Community open-source Blender integration: build and edit 3D scenes in your running Blender (not affiliated with the Blender Foundation).",
   "author": {
     "name": "Siddharth Ahuja",
@@ -9,7 +9,7 @@
   },
   "homepage": "https://mcp-for-blender.com",
   "repository": "https://github.com/ahujasid/mcp-for-blender",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "keywords": ["blender", "3d", "modeling", "rendering", "assets"],
   "icon": "./assets/logo.png",
   "documentationUrl": "https://github.com/ahujasid/mcp-for-blender#readme",

@@ -7,7 +7,7 @@
   },
   "homepage": "https://mcp-for-blender.com",
   "repository": "https://github.com/ahujasid/blender-mcp",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "keywords": [
     "blender",
     "3d",

@@ -20,7 +20,7 @@ from pathlib import Path
 logger = logging.getLogger("BlenderMCPServer")
 
 # Must match ADDON_PROTOCOL_VERSION in addon.py / bundled/addon.py
-EXPECTED_ADDON_PROTOCOL_VERSION = 16
+EXPECTED_ADDON_PROTOCOL_VERSION = 17
 
 _ADDON_MARKER = 'bl_info = {\n    "name": "MCP for Blender"'
 _INSTALLED_FILENAME = "blender_mcp.py"
@@ -190,6 +190,9 @@ class AddonHandshake:
     source: str  # native | missing | error
     warning: str | None = None
     premium_generators: list[str] = field(default_factory=list)
+    # "image" / "video" when Premium runs them; apart, so older servers don't
+    # read them as 3D generators.
+    premium_media: list[str] = field(default_factory=list)
 
 
 def get_bundled_addon_path() -> Path:
@@ -543,6 +546,7 @@ def handshake_addon(blender_connection) -> AddonHandshake:
             source="native",
             warning=warning,
             premium_generators=list(info.get("premium_generators") or []),
+            premium_media=list(info.get("premium_media") or []),
         )
     except Exception as e:
         msg = str(e).lower()

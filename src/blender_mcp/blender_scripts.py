@@ -573,6 +573,9 @@ try:
         rx, ry = scene.render.resolution_x, scene.render.resolution_y
         s = max_size / max(rx, ry)
         w, h = max(1, int(rx * s)), max(1, int(ry * s))
+        if ARGS.get("frame") is not None:
+            # A key frame; the frame before is restored with everything else.
+            scene.frame_set(int(ARGS["frame"]))
         cv = camera_view(w, h)
         if cv is None:
             return {"error": "The scene has no camera. Add one or use mode='angles'."}
@@ -661,4 +664,118 @@ for name in ARGS["names"]:
     out.append({"name": o.name, "world_bounding_box": [lo, hi],
                 "size": [round(hi[i] - lo[i], 3) for i in range(3)]})
 return out
+'''
+
+
+# The layout video generate_video sends to H3: a viewport render through the
+# scene camera over a frame range, in flat solid shading, written straight to
+# an MP4 by Blender's own FFmpeg. H3 takes camera, motion and timing from it
+# and invents the look. Every render setting it changes is restored.
+CONTROL_VIDEO = r'''
+import bpy, glob, os, time
+scene = bpy.context.scene
+r = scene.render
+if scene.camera is None:
+    return {"error": "The scene has no camera. Add one and frame the shot, then try again."}
+start = scene.frame_start if ARGS.get("frame_start") is None else int(ARGS["frame_start"])
+end = scene.frame_end if ARGS.get("frame_end") is None else int(ARGS["frame_end"])
+if end < start:
+    return {"error": f"frame_end ({end}) is before frame_start ({start})."}
+fps = r.fps / (r.fps_base or 1.0)
+seconds = (end - start + 1) / fps
+limit = float(ARGS["max_seconds"])
+if seconds > limit + 1e-6:
+    return {"error": f"Frames {start}-{end} are {seconds:.1f} s at {fps:g} fps; a video is at most "
+                     f"{limit:g} s ({int(limit * fps)} frames). Pass frame_start and frame_end for a shorter range."}
+if seconds < 1:
+    return {"error": f"Frames {start}-{end} are {seconds:.2f} s at {fps:g} fps; a video is at least 1 s."}
+
+# Draw at most about 30 frames a second. H3 takes timing from the video's
+# length, so every step-th frame written at fps/step keeps that the same.
+step = next((s for s in range(1, 9) if r.fps % s == 0 and r.fps / s <= 30), 1)
+# The render steps past an end off the lattice, so end on it.
+last = start + (end - start) // step * step
+# Even sides, which H.264 needs, at the render's shape.
+long_side = int(ARGS.get("long_side") or 854)
+rx, ry = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
+s = long_side / max(rx, ry)
+w, h = max(2, int(rx * s) // 2 * 2), max(2, int(ry * s) // 2 * 2)
+
+out_dir = ARGS["directory"]
+os.makedirs(out_dir, exist_ok=True)
+for old in glob.glob(os.path.join(out_dir, "control*")):
+    os.remove(old)
+
+saved = []
+def set_attr(obj, attr, value):
+    if not hasattr(obj, attr):
+        return
+    saved.append((obj, attr, getattr(obj, attr)))
+    try:
+        setattr(obj, attr, value)
+    except Exception:
+        saved.pop()
+
+frame_before = scene.frame_current
+try:
+    set_attr(scene, "use_preview_range", False)
+    set_attr(scene, "frame_start", start)
+    set_attr(scene, "frame_end", last)
+    set_attr(scene, "frame_step", step)
+    set_attr(r, "fps", r.fps // step)
+    set_attr(r, "resolution_x", w)
+    set_attr(r, "resolution_y", h)
+    set_attr(r, "resolution_percentage", 100)
+    set_attr(r, "pixel_aspect_x", 1.0)
+    set_attr(r, "pixel_aspect_y", 1.0)
+    set_attr(r, "use_border", False)
+    set_attr(r, "use_stamp", False)
+    set_attr(r, "film_transparent", False)
+    set_attr(r, "use_file_extension", True)
+    set_attr(r, "filepath", os.path.join(out_dir, "control_"))
+    settings = r.image_settings
+    # Blender 5.0 moved movies behind a media type.
+    set_attr(settings, "media_type", "VIDEO")
+    set_attr(settings, "file_format", "FFMPEG")
+    if settings.file_format != "FFMPEG":
+        return {"error": "This Blender can't write video files (it was built without FFmpeg)."}
+    set_attr(settings, "color_mode", "RGB")
+    ff = r.ffmpeg
+    set_attr(ff, "format", "MPEG4")
+    set_attr(ff, "codec", "H264")
+    set_attr(ff, "constant_rate_factor", "MEDIUM")
+    set_attr(ff, "ffmpeg_preset", "GOOD")
+    set_attr(ff, "audio_codec", "NONE")
+
+    began = time.perf_counter()
+    window = bpy.context.window or next(iter(bpy.context.window_manager.windows), None)
+    if window is not None and hasattr(bpy.context, "temp_override"):
+        with bpy.context.temp_override(window=window, screen=window.screen):
+            result = bpy.ops.render.opengl(animation=True, view_context=False)
+    else:
+        result = bpy.ops.render.opengl(animation=True, view_context=False)
+    if "FINISHED" not in result:
+        return {"error": "The viewport render was cancelled."}
+    took = time.perf_counter() - began
+finally:
+    # Twice, in case a value only takes once others are back. A scene that
+    # never wrote video reports codec NONE, which can't be set: it keeps H.264,
+    # which only matters once its output is a video.
+    for _ in range(2):
+        for obj, attr, value in reversed(saved):
+            try:
+                if getattr(obj, attr) != value:
+                    setattr(obj, attr, value)
+            except Exception:
+                pass
+    if scene.frame_current != frame_before:
+        scene.frame_set(frame_before)
+
+movies = sorted(glob.glob(os.path.join(out_dir, "control*")), key=os.path.getmtime)
+if not movies or not os.path.getsize(movies[-1]):
+    return {"error": "The viewport render finished without writing a video."}
+frames = len(range(start, last + 1, step))
+return {"path": movies[-1], "frame_start": start, "frame_end": end, "frames": frames,
+        "fps": round(fps / step, 3), "seconds": round(seconds, 2), "width": w, "height": h,
+        "camera": scene.camera.name, "render_seconds": round(took, 1)}
 '''

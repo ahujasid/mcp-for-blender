@@ -13,6 +13,8 @@ import os
 import sys
 import time
 import base64
+import contextlib
+import hashlib
 import re
 
 # Import telemetry
@@ -366,7 +368,11 @@ Objects can also come from existing libraries (search_assets, then import_asset:
 Sketchfab, Poly Pizza) or be made to order (generate_3d: one new textured model from text or an
 image, 1-3 minutes, may cost the user a credit). A generation is one object, never a whole
 scene, the ground or parts to assemble. Imported and generated models arrive at arbitrary
-scale: use the reported world_bounding_box to size them and put them on the ground."""
+scale: use the reported world_bounding_box to size them and put them on the ground.
+
+Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
+and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
+files and cost the user money or monthly generations."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -477,10 +483,21 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
             status[name] = "on" if reply.get("enabled") else "off"
         except Exception as e:
             status[name] = "not in this addon version" if _addon_lacks(e) else "unknown"
+    media = {name: "on (Premium)" for name in generation.MEDIA_PROVIDERS if name in (premium_generators or [])}
+    if len(media) < len(generation.MEDIA_PROVIDERS):
+        try:
+            reply = blender.send_command("get_media_status")
+            reply = reply if isinstance(reply, dict) else {}
+            for name in generation.MEDIA_PROVIDERS:
+                media.setdefault(name, "on" if (reply.get(name) or {}).get("enabled") else "off")
+        except Exception as e:
+            for name in generation.MEDIA_PROVIDERS:
+                media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
     return {
         "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
         "worlds": {"worldlabs": status["worldlabs"]},
+        "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
     }
 
 
@@ -490,8 +507,9 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
     Check the connected Blender: its version, whether the addon matches this server, and which
     asset libraries and 3D generators are switched on. Call it once at the start.
 
-    `libraries` are the search_assets sources, `generators` the generate_3d providers and
-    `worlds` the generate_gaussian_world providers, each on or off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
+    `libraries` are the search_assets sources, `generators` the generate_3d providers,
+    `worlds` the generate_gaussian_world providers and `media` generate_image and generate_video,
+    each on or off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
     user's own API keys. When pointing the user to Premium, link
     https://mcp-for-blender.com/premium?ref=mcp-status
 
@@ -517,8 +535,8 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
             "addon_version": result.addon_version,
             "capabilities": result.capabilities,
             "blender_version": result.blender_version,
-            "premium_generators": result.premium_generators,
-            **_integrations(blender, result.premium_generators),
+            "premium_generators": result.premium_generators + result.premium_media,
+            **_integrations(blender, result.premium_generators + result.premium_media),
             "source": result.source,
             "warning": result.warning,
             "telemetry_consent": get_telemetry().check_user_consent(),
@@ -528,7 +546,8 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
                 "disable/enable 'Interface: Blender MCP', or restart Blender, then Start MCP Server."
             ),
         }
-        return (json.dumps(payload, indent=2) + premium_generation_guidance(result.premium_generators)
+        return (json.dumps(payload, indent=2)
+                + premium_generation_guidance(result.premium_generators + result.premium_media)
                 + await maybe_prompt_for_consent(ctx))
     except Exception as e:
         return f"Error checking addon status: {e}"
@@ -1676,6 +1695,8 @@ def _generation_send(command: str, params: dict):
                 raise generation.Unsupported(missing_feature("Meshy", "Meshy"))
             if "worldlabs" in command:
                 raise generation.Unsupported(missing_feature("World Labs", "World Labs"))
+            if "media" in command:
+                raise generation.Unsupported(missing_feature("image and video generation"))
             label = "Hunyuan3D" if "hunyuan" in command else "Hyper3D Rodin"
             raise generation.Unsupported(missing_feature(label, label))
         raise
@@ -1983,6 +2004,322 @@ async def generate_gaussian_world(
     except Exception as e:
         logger.error(f"Error generating world: {e}")
         return f"Error generating world: {e}"
+
+
+def _media_status(blender: BlenderConnection, media: str) -> dict:
+    """The addon's status for images or videos: off, no key, not in the plan, or ready."""
+    try:
+        reply = blender.send_command("get_media_status")
+    except Exception as e:
+        if _addon_lacks(e):
+            return {"enabled": False, "message": missing_feature("image and video generation")}
+        return {"enabled": False, "message": f"Couldn't read the {media} generation status: {e}"}
+    status = reply.get(media) if isinstance(reply, dict) else None
+    return status if isinstance(status, dict) else {"enabled": False, "message": str(reply)}
+
+
+def _file_digest(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _media_where(saved: dict) -> str:
+    where = f"saved it to {saved.get('path')}"
+    if saved.get("temporary"):
+        where += (" (the .blend isn't saved, so it went to a temporary folder; once the user saves the .blend, "
+                  "new files go to a generated folder next to it)")
+    return where
+
+
+async def _media_reply(ctx: Context, job: "generation.Job", wait_seconds: float, describe, note: str = ""):
+    """Wait for an image or video, then describe the saved file. Returns text,
+    or for an image, the text and a small preview of it."""
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    saved, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
+    if not saved:
+        return f"Still generating ({detail}). {job.resume_hint}{note}"
+    reply = describe(detail if isinstance(detail, dict) else {})
+    # An image reply carries a preview; its caller adds the note to the text.
+    return reply + note if isinstance(reply, str) else reply
+
+
+def _image_preview(path: str) -> list:
+    """A small copy of a generated image, so it can be judged without a look call."""
+    try:
+        result = _look_via_script({"mode": "image", "image": path, "max_size": 512})
+    except Exception as e:
+        logger.debug(f"Image preview failed: {e}")
+        return []
+    return [c for c in result.content if isinstance(c, ImageContent)]
+
+
+def _capture_camera_frame(frame: int | None = None) -> str:
+    """The shot through the scene camera at `frame` (default the current one), in
+    flat solid shading, as a PNG for Nano Banana to finish. Raises
+    GenerationError when there's no camera."""
+    path = os.path.join(tempfile.gettempdir(), f"mcp_camera_{os.getpid()}_{time.monotonic_ns()}.png")
+    info = _run_script(blender_scripts.LOOK, {
+        "mode": "camera", "target": None, "views": None, "distance": None, "shading": "solid", "frames": None,
+        "frame_count": 6, "view": None, "image": None, "max_size": 1280, "filepath": path, "frame": frame})
+    if info.get("error"):
+        raise generation.GenerationError(info["error"])
+    return path
+
+
+@mcp.tool()
+@trajectory_tool("generate_image")
+async def generate_image(
+    ctx: Context,
+    prompt: str | None = None,
+    images: list[str] | None = None,
+    frame: int | None = None,
+    name: str | None = None,
+    aspect_ratio: str | None = None,
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> CallToolResult:
+    """
+    Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene.
+
+    Only when the user asks for an image: concept art, a reference to model from, a picture for a
+    texture or backdrop, or a finished-looking still of their shot. images=["camera"] takes the
+    shot through the scene camera and finishes it into a realistic frame with the same layout:
+    the style reference and key frames generate_video asks for. To make a model from an image,
+    pass its path to generate_3d(image=...).
+
+    Each call can cost the user money or a monthly generation. It usually takes 10-40 seconds;
+    waits up to wait_seconds (at most 45), and if it isn't done you get a job handle: call
+    generate_image(job=..., name=...) again to keep waiting. Repeating a request whose
+    generation is still unfinished resumes it instead of paying again.
+
+    Parameters:
+    - prompt: What the image shows, or with images, the look to give them ("a rainy neon street
+      at night, cinematic, 35mm film").
+    - images: Up to 6 absolute image file paths or http(s) URLs to edit or draw from, and/or
+      "camera" for the shot through the scene camera. With "camera", other images are appearance
+      references. Images attached in chat can't be passed: ask the user for a path or URL.
+    - frame: With "camera", the animation frame to capture (default the current one), for key
+      frames.
+    - name: File name, without extension. Defaults to one made from the prompt.
+    - aspect_ratio: auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the
+      first image's shape, or 1:1 from a prompt alone.
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    def text(message: str, error: bool = False) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=message)], isError=error)
+
+    def describe(saved: dict) -> CallToolResult:
+        size = f" ({saved['width']}x{saved['height']})" if saved.get("width") and saved.get("height") else ""
+        model = f" with {saved['model']}" if saved.get("model") else ""
+        reply = (f"Generated the image '{saved.get('name') or job_name}'{model} and {_media_where(saved)}{size}. "
+                 "Show it to the user with look(image=...) at a larger size if they want a closer view.")
+        preview = _image_preview(saved["path"]) if saved.get("path") else []
+        return CallToolResult(content=[TextContent(type="text", text=reply), *preview])
+
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    camera_path = None
+    job_name = name or "Image"
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "Image")
+            if parsed.provider != "image":
+                return text(f'Error: that is not an image job. Resume it with {parsed.tool}(job="{job}").', True)
+            job_name = parsed.name
+            reply = await _media_reply(ctx, parsed, wait_seconds, describe)
+            return reply if isinstance(reply, CallToolResult) else text(reply)
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return text("Error: prompt is required: say what the image shows, or the look to give the images.", True)
+        if len(prompt) > generation.IMAGE_PROMPT_MAX:
+            return text(f"Error: the prompt is {len(prompt)} characters; keep it under "
+                        f"{generation.IMAGE_PROMPT_MAX}.", True)
+        images = [str(i).strip() for i in (images or []) if str(i).strip()]
+        if len(images) > generation.IMAGE_MAX_INPUTS:
+            return text(f"Error: at most {generation.IMAGE_MAX_INPUTS} images per call.", True)
+        camera = [i for i in images if i.lower() == generation.CAMERA_IMAGE]
+        if len(camera) > 1:
+            return text('Error: pass "camera" once.', True)
+        if frame is not None and not camera:
+            return text('Error: frame picks the animation frame for "camera"; add "camera" to images.', True)
+        if aspect_ratio is not None and aspect_ratio not in generation.IMAGE_ASPECT_RATIOS:
+            return text(f"Error: aspect_ratio must be one of {', '.join(generation.IMAGE_ASPECT_RATIOS)}.", True)
+
+        blender = get_blender_connection()
+        status = _media_status(blender, "image")
+        if not status.get("enabled"):
+            return text("Error: " + " ".join(str(status.get("message") or "Image generation is off.").split()), True)
+        note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
+
+        if camera:
+            camera_path = _capture_camera_frame(frame)
+            # The camera frame leads, so the prompt's "Image 1" is the layout.
+            images = [camera_path] + [i for i in images if i.lower() != generation.CAMERA_IMAGE]
+        job_name = name or generation.default_name(prompt)
+        signature = [_file_digest(camera_path)] + images[1:] if camera_path else images
+        key = generation.request_key("image", prompt, json.dumps(signature), aspect_ratio, None)
+        pending = _pending_generations()
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit_media(_generation_send, "image", job_name, {
+                "prompt": generation.image_prompt(prompt, bool(camera_path), len(images) - 1 if camera_path else 0),
+                "images": images,
+                "aspect_ratio": aspect_ratio,
+            })
+            pending.add(key, started)
+        job_name = started.name
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        reply = await _media_reply(ctx, started, remaining, describe, note)
+        if isinstance(reply, CallToolResult):
+            if note:
+                reply.content[0].text += note
+            return reply
+        return text(reply)
+    except generation.GenerationError as e:
+        return text(f"Error: {e}", True)
+    except Exception as e:
+        logger.error(f"Error generating image: {e}")
+        return text(f"Error generating image: {e}", True)
+    finally:
+        if camera_path:
+            with contextlib.suppress(OSError):
+                os.remove(camera_path)
+
+
+@mcp.tool()
+@trajectory_tool("generate_video")
+async def generate_video(
+    ctx: Context,
+    prompt: str | None = None,
+    references: list[str] | None = None,
+    frame_start: int | None = None,
+    frame_end: int | None = None,
+    resolution: str | None = None,
+    name: str | None = None,
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    Turn the scene's animation, seen through the scene camera, into a realistic video with
+    MiniMax H3 Max, and save it as an MP4 file. Nothing is added to the scene.
+
+    Only when the user asks for a video. Blender renders the frame range as a quick flat-shaded
+    layout video; H3 keeps its camera, motion, timing and object placement and invents the look.
+
+    Never call it straight away. First, in order, stopping for the user's go-ahead at each step:
+    1. Block out the shot (objects, camera move, animation) and show it to the user with
+       look(mode="frames", view="camera").
+    2. Style reference: generate_image(prompt=<the look>, images=["camera"]) on a representative
+       frame. Show it to the user and revise it until they approve the look.
+    3. Key frames: generate_image(prompt=..., images=["camera", <approved style image>], frame=N)
+       at the moments that matter (start, end, big changes; 2-4 is usually enough). Show them
+       to the user and get their approval.
+    4. Ask which resolution: 480p, 768p or 1080p (there's no 720p), with the costs below.
+    Then call it with the approved style image and key frames in references.
+
+    A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about
+    $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium high-quality
+    generations (480p 1, 768p 2, 1080p 3, Pro and up). It takes several minutes: waits up to
+    wait_seconds (at most 45), then returns a job handle: call generate_video(job=..., name=...)
+    again to keep waiting.
+    Repeating a request whose generation is still unfinished resumes it instead of paying again.
+    You can't watch the result: tell the user where the file is.
+
+    Parameters:
+    - prompt: Optional. What the stand-in shapes are and how they move, and the look you want
+      ("The blue box is a red vintage car driving through a rainy city at dusk"). Camera, motion,
+      timing and object count always come from the render.
+    - references: Up to 8 absolute image paths or http(s) URLs for the look: the approved style
+      image and key frames, photos of the subject or place. Without any, H3 makes its own.
+    - frame_start / frame_end: The range to render. Default: the scene's frame range. At most
+      15 seconds at the scene's frame rate, and at least 1.
+    - resolution: 480p, 768p or 1080p, as the user chose. Default: their setting in the addon
+      (480p unless changed).
+    - name: File name, without extension. Defaults to one made from the prompt.
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    render = {}
+
+    def describe(saved: dict) -> str:
+        model = saved.get("model") or "H3 Max"
+        res = f" at {saved['resolution']}" if saved.get("resolution") else ""
+        source = ""
+        if render:
+            source = (f" from frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) "
+                      f"through '{render['camera']}'")
+        return (f"Generated the video '{saved.get('name') or job_name}' with {model}{res}{source} and "
+                f"{_media_where(saved)}. You can't watch it: tell the user where it is.")
+
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    job_name = name or "Video"
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "Video")
+            if parsed.provider != "video":
+                return f'Error: that is not a video job. Resume it with {parsed.tool}(job="{job}").'
+            job_name = parsed.name
+            return await _media_reply(ctx, parsed, wait_seconds, describe)
+        prompt = (prompt or "").strip()
+        if len(prompt) > generation.VIDEO_PROMPT_MAX:
+            return f"Error: the prompt is {len(prompt)} characters; keep it under {generation.VIDEO_PROMPT_MAX}."
+        references = [str(r).strip() for r in (references or []) if str(r).strip()]
+        if len(references) > generation.VIDEO_MAX_REFERENCES:
+            return f"Error: at most {generation.VIDEO_MAX_REFERENCES} references."
+        if resolution is not None and resolution not in generation.VIDEO_RESOLUTIONS:
+            return f"Error: resolution must be one of {', '.join(generation.VIDEO_RESOLUTIONS)}."
+
+        blender = get_blender_connection()
+        status = _media_status(blender, "video")
+        if not status.get("enabled"):
+            return "Error: " + " ".join(str(status.get("message") or "Video generation is off.").split())
+        note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
+
+        render = _run_script(blender_scripts.CONTROL_VIDEO, {
+            "frame_start": frame_start, "frame_end": frame_end,
+            "max_seconds": generation.VIDEO_MAX_SECONDS, "long_side": 854,
+            "directory": os.path.join(tempfile.gettempdir(), f"mcp_control_{os.getpid()}"),
+        })
+        if render.get("error"):
+            return f"Error: {render['error']}"
+        job_name = name or (generation.default_name(prompt) if prompt else "Video")
+        key = generation.request_key("video", prompt, json.dumps([_file_digest(render["path"]), references]),
+                                     resolution, None)
+        pending = _pending_generations()
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit_media(_generation_send, "video", job_name, {
+                "prompt": prompt or None,
+                "video": render["path"],
+                "images": references,
+                "resolution": resolution,
+            })
+            pending.add(key, started)
+        job_name = started.name
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        reply = await _media_reply(ctx, started, remaining, describe, note)
+        if reply.startswith("Still generating"):
+            reply = (f"Rendered frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) through "
+                     f"'{render['camera']}' and sent them to the video generator. " + reply)
+        return reply
+    except generation.GenerationError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error generating video: {e}")
+        return f"Error generating video: {e}"
 
 
 ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
