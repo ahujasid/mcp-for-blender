@@ -6707,6 +6707,52 @@ def premium_instance_id():
     return _premium_setting("premium_instance_id", "BLENDERMCP_PREMIUM_INSTANCE_ID").strip()
 
 
+def _os_machine_id():
+    """The OS's own id for this computer, or "" when it can't be read."""
+    import platform
+    import subprocess
+    system = platform.system()
+    if system == "Darwin":
+        out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                             capture_output=True, text=True, timeout=5).stdout
+        match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+        return match.group(1) if match else ""
+    if system == "Windows":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            return str(winreg.QueryValueEx(key, "MachineGuid")[0])
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        with suppress(OSError):
+            with open(path, encoding="utf-8") as f:
+                value = f.read().strip()
+            if value:
+                return value
+    return ""
+
+
+def premium_machine_id():
+    """A hashed, stable id for this computer. Every Blender version and every
+    reinstall of the addon reports the same one, so the server can hand back
+    this machine's existing activation instead of spending another slot."""
+    raw = ""
+    with suppress(Exception):
+        raw = _os_machine_id()
+    if not raw:
+        # No OS id: keep a random one in the home folder, outside any Blender config.
+        path = osp.join(osp.expanduser("~"), ".blender-mcp", "machine_id")
+        with suppress(OSError):
+            with open(path, encoding="utf-8") as f:
+                raw = f.read().strip()
+        if not raw:
+            raw = uuid.uuid4().hex
+            with suppress(OSError):
+                os.makedirs(osp.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(raw)
+    return hashlib.sha256(f"blender-mcp:{raw}".encode("utf-8")).hexdigest()
+
+
 def premium_api_url():
     return (os.getenv("BLENDERMCP_PREMIUM_API_URL") or PREMIUM_API_URL_DEFAULT).rstrip("/")
 
@@ -7445,6 +7491,7 @@ class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
         result = premium_request("POST", "/activate", {
             "license_key": key,
             "device_name": socket.gethostname() or "Blender",
+            "machine_id": premium_machine_id(),
         }, auth=False)
         if result.get("code") or not result.get("instance_id"):
             self.report({'ERROR'}, result.get("message") or "Activation failed.")
