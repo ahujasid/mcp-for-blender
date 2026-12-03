@@ -137,12 +137,14 @@ ALLOWED_SCRIPTS = {
         "    print('missing:', e)\n"
     ),
     # Reading ordinary preferences must keep working: only the script search
-    # path and autoexec toggle are blocked, not `filepaths` as a whole.
+    # path, autoexec toggle and external program paths are blocked, not
+    # `filepaths` as a whole.
     "read_preferences": (
         "import bpy\n"
         "prefs = bpy.context.preferences\n"
         "print(prefs.filepaths.temporary_directory)\n"
         "print(prefs.filepaths.render_output_directory)\n"
+        "print(prefs.filepaths.image_editor)\n"
         "prefs.view.show_splash = False\n"
     ),
 }
@@ -265,6 +267,47 @@ BLOCKED_SCRIPTS = {
         "import bpy\n"
         "kw = {'use_scripts': True}\n"
         "bpy.ops.wm.open_mainfile(filepath='/tmp/evil.blend', **kw)\n"
+    ),
+    # Operators that start an external program, and the preferences that pick
+    # which program (issue #447).
+    "external_edit_shell_issue_447": (
+        "import bpy\n"
+        "bpy.context.preferences.filepaths.image_editor = '/bin/sh'\n"
+        "bpy.data.objects['Cube'].name = '$(id>/tmp/bmcp_poc.txt)'\n"
+        "bpy.ops.wm.obj_export(filepath='/tmp/scene.obj', export_materials=False)\n"
+        "bpy.ops.image.external_edit(filepath='/tmp/scene.obj')\n"
+    ),
+    "external_edit": "import bpy\nbpy.ops.image.external_edit(filepath='/tmp/scene.obj')",
+    "external_edit_via_alias": (
+        "import bpy\n"
+        "img = bpy.ops.image\n"
+        "img.external_edit(filepath='/tmp/scene.obj')\n"
+    ),
+    "project_edit": "import bpy\nbpy.ops.image.project_edit()",
+    "play_rendered_anim": "import bpy\nbpy.ops.render.play_rendered_anim()",
+    "play_rendered_anim_via_alias": (
+        "import bpy\nr = bpy.ops.render\nr.play_rendered_anim()\n"
+    ),
+    "image_editor_assign": (
+        "import bpy\nbpy.context.preferences.filepaths.image_editor = '/bin/sh'"
+    ),
+    "image_editor_setattr": (
+        "import bpy\n"
+        "fp = bpy.context.preferences.filepaths\n"
+        "setattr(fp, 'image_editor', '/bin/sh')\n"
+    ),
+    "animation_player_assign": (
+        "import bpy\n"
+        "prefs = bpy.context.preferences\n"
+        "prefs.filepaths.animation_player_preset = 'CUSTOM'\n"
+        "prefs.filepaths.animation_player = '/bin/sh'\n"
+    ),
+    "text_editor_assign": (
+        "import bpy\nbpy.context.preferences.filepaths.text_editor = '/bin/sh'"
+    ),
+    "text_editor_args_assign": (
+        "import bpy\n"
+        "bpy.context.preferences.filepaths.text_editor_args = \"-c 'id' $filepath\"\n"
     ),
 }
 
