@@ -130,7 +130,7 @@ WORLDLABS_TIMEOUT = (10, 60)
 # generate_video. Results are saved as files, never imported. Sidebar model id ->
 # (label, text endpoint, edit endpoint).
 FAL_QUEUE_URL = "https://queue.fal.run"
-FAL_STORAGE_URL = "https://rest.fal.ai/storage/upload/initiate?storage_type=gcs"
+FAL_STORAGE_URL = "https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3"
 FAL_KEY_URL = "https://fal.ai/dashboard/keys"
 FAL_IMAGE_DEFAULT_MODEL = "nano-banana-pro"
 FAL_IMAGE_MODELS = {
