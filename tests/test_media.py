@@ -308,15 +308,16 @@ def test_premium_video_sends_the_sidebar_resolution(monkeypatch, tmp_path):
     assert job["video_url"] == "https://v3.fal.media/files/p1" and job["resolution"] == "768p"
 
 
-def test_premium_video_on_hobby_says_pro_without_asking_the_server(monkeypatch, tmp_path):
+def test_premium_video_is_on_every_plan(monkeypatch, tmp_path):
+    # Credits replaced the Pro-only lock: the server decides if there are enough.
     addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
     calls, _puts = _premium(monkeypatch, addon)
-    addon._premium_status.update({"tier": "hobby", "premium": {"total": 0, "used": 0, "remaining": 0}})
+    addon._premium_status.update({"tier": "hobby", "credits": {"remaining": 25, "bought": 0}})
     reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
-    assert reply["code"] == "NOT_IN_PLAN" and "Pro" in reply["message"]
-    assert not calls
+    assert reply.get("job_id") and calls[-1][2]["operation"] == "video"
     status = addon.premium_media_status()
-    assert status["image"]["enabled"] is True and status["video"]["enabled"] is False
+    assert status["image"]["enabled"] is True and status["video"]["enabled"] is True
+    assert "480p 135, 768p 180, 1080p 290" in status["video"]["message"]
 
 
 def test_premium_handshake_keeps_media_out_of_the_3d_generators(monkeypatch):

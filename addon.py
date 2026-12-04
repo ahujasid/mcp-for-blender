@@ -34,7 +34,7 @@ from bpy.app.handlers import persistent
 bl_info = {
     "name": "MCP for Blender",
     "author": "Siddharth Ahuja",
-    "version": (2, 1),
+    "version": (2, 2),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > MCP for Blender",
     "description": "Connect Blender to Claude via MCP",
@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 17
+ADDON_PROTOCOL_VERSION = 18
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -145,8 +145,9 @@ FAL_QUEUE_APPS = {"nbp": "fal-ai/nano-banana-pro", "nb2": "fal-ai/nano-banana-2"
 FAL_MODEL_LABELS = {"nbp": "Nano Banana Pro", "nb2": "Nano Banana 2", "h3": "H3 Max"}
 FAL_VIDEO_RESOLUTIONS = ("480p", "768p", "1080p")
 FAL_VIDEO_DEFAULT_RESOLUTION = "480p"
-# Premium high-quality generations one video uses, by resolution.
-PREMIUM_VIDEO_SLOTS = {"480p": 1, "768p": 2, "1080p": 3}
+# Premium credits one video costs, by resolution. The server's /status has
+# the live numbers; these are for menus drawn before it has answered.
+PREMIUM_VIDEO_CREDITS = {"480p": 135, "768p": 180, "1080p": 290}
 FAL_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 FAL_VIDEO_MAX_BYTES = 50 * 1024 * 1024
 FAL_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
@@ -6657,9 +6658,8 @@ PREMIUM_ERROR_MESSAGES = {
     "INVALID_KEY": "License key not recognised. Check it in Preferences, or switch to your own API keys.",
     "NOT_ACTIVATED": "This device isn't activated. Click Activate in Preferences.",
     "ACTIVATION_LIMIT": "Key is active on 3 devices. Deactivate one from its Blender Preferences.",
-    "NO_ACTIVE_SUBSCRIPTION": "Your Premium subscription isn't active. Manage it at the account link.",
-    "NOT_IN_PLAN": "High-quality models are included in Pro. Use standard quality, or upgrade.",
-    "QUOTA_EXHAUSTED": "You've used all generations this month. Upgrade for more.",
+    "NO_ACTIVE_SUBSCRIPTION": "You have no Premium plan or credits. Subscribe, or buy credits in the MCP for Blender sidebar.",
+    "QUOTA_EXHAUSTED": "You're out of credits. Buy credits, or wait for your monthly credits to reset.",
     "TOO_MANY_IN_FLIGHT": "Wait for the current generation to finish, then try again.",
     "SERVICE_PAUSED": "Premium generation is paused briefly. Your own API keys still work.",
     "PROVIDER_ERROR": "The model provider failed. This attempt wasn't counted; try again.",
@@ -6667,6 +6667,10 @@ PREMIUM_ERROR_MESSAGES = {
     "NETWORK_ERROR": "Couldn't reach the Premium server. Your own API keys still work.",
     "BAD_RESPONSE": "The Premium server sent an unexpected reply. Try again shortly.",
 }
+
+# The server's model name for each generator.
+PREMIUM_SERVER_MODELS = {"meshy": "meshy", "hyper3d": "rodin", "hunyuan3d": "hunyuan", "tripo": "tripo",
+                         "worldlabs": "worldlabs"}
 
 # The scene checkboxes that turn each generator on, in both modes.
 PREMIUM_INTEGRATIONS = {
@@ -6681,6 +6685,9 @@ PREMIUM_INTEGRATIONS = {
 
 # Last usage summary the server sent. draw() reads only this, never the network.
 _premium_status = {}
+# Each model's credit cost ("models") and how credits are sold ("credit_offer":
+# price per credit, limits and one-click amounts) from the last /status.
+_premium_catalog = {}
 # Hunyuan's import tool takes a URL, but an OBJ result is three files, so
 # remember each finished job's full file list by its model URL.
 _premium_files_by_url = {}
@@ -6809,7 +6816,13 @@ def _premium_tag_redraw():
 
 
 def _premium_remember_usage(data):
-    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+    if isinstance(data.get("models"), list):
+        _premium_catalog["models"] = data["models"]
+    if "credit_offer" in data:
+        _premium_catalog["credit_offer"] = data["credit_offer"]
+    usage = data.get("usage")
     if isinstance(usage, dict):
         _premium_status.clear()
         _premium_status.update(usage)
@@ -6859,9 +6872,22 @@ def _premium_format_date(value):
     return f"{moment.strftime('%b')} {moment.day}"
 
 
-def _premium_remaining(status, pool):
-    counts = status.get(pool) or {}
-    return int(counts.get("remaining", max(0, counts.get("total", 0) - counts.get("used", 0))))
+def _credits(n):
+    return f"{n:,} credit{'' if n == 1 else 's'}"
+
+
+def _premium_balance(status):
+    """(left in total, monthly left, bought) from a usage summary. bought is
+    below zero after a refund of credits already spent."""
+    credits = status.get("credits") or {}
+    monthly = credits.get("monthly") or {}
+    return int(credits.get("remaining", 0)), int(monthly.get("remaining", 0)), int(credits.get("bought", 0))
+
+
+def _premium_plan(status):
+    """The plan's name, or None for a customer who only has bought credits."""
+    tier = status.get("tier")
+    return None if tier in (None, "credits") else str(tier).title()
 
 
 def premium_short_status():
@@ -6872,32 +6898,81 @@ def premium_short_status():
     if not _premium_status:
         return "Premium: activated"
     if not _premium_status.get("tier"):
-        return "Premium: subscription not active"
-    return (f"Premium: {str(_premium_status['tier']).title()}, "
-            f"{_premium_remaining(_premium_status, 'standard')} + "
-            f"{_premium_remaining(_premium_status, 'premium')} left")
+        return "Premium: no plan or credits"
+    plan = _premium_plan(_premium_status)
+    left = _credits(_premium_balance(_premium_status)[0])
+    return f"Premium: {plan}, {left}" if plan else f"Premium: {left}"
 
 
 def premium_summary(status=None):
     status = _premium_status if status is None else status
-    tier = status.get("tier")
-    if not tier:
-        return "Premium: no active subscription."
-    text = (f"Premium ({str(tier).title()}): {_premium_remaining(status, 'standard')} standard and "
-            f"{_premium_remaining(status, 'premium')} high-quality generations left")
-    reset = _premium_format_date(status.get("resets_at"))
-    return f"{text}, resets {reset}" if reset else text
+    if not status.get("tier"):
+        return "Premium: no plan or credits."
+    left, monthly, bought = _premium_balance(status)
+    plan = _premium_plan(status)
+    text = f"Premium ({plan}): {_credits(left)} left" if plan else f"Premium: {_credits(left)} left"
+    if bought < 0:
+        text += " (bought credits are below zero after a refund)"
+    elif plan and bought:
+        text += f" ({monthly:,} monthly + {bought:,} bought)"
+    reset = _premium_format_date(status.get("resets_at")) if plan else None
+    return f"{text}, monthly credits reset {reset}" if reset else text
 
 
-def _premium_high_locked():
-    """True once the server has said this plan has no high-quality allowance."""
-    return bool(_premium_status.get("tier")) and (_premium_status.get("premium") or {}).get("total", 0) == 0
+def _premium_model_rows(model, operation="generate"):
+    return [row for row in _premium_catalog.get("models") or []
+            if isinstance(row, dict) and row.get("model") == model and row.get("operation", "generate") == operation]
+
+
+def _premium_row_cost(row, unit):
+    """"20" (or "20 credits" with unit), plus "(30 from an image)" when an
+    image costs more than text."""
+    n = row["credits"]
+    text = _credits(n) if unit else f"{n:,}"
+    by_input = row.get("credits_by_input")
+    if isinstance(by_input, dict) and isinstance(by_input.get("image"), int) and by_input["image"] != n:
+        text += f" ({by_input['image']:,} from an image)"
+    return text
+
+
+def premium_costs(model, operation="generate"):
+    """What a model costs, e.g. "20 credits, high quality 110", from the last
+    /status, or "" before the server has said."""
+    rows = sorted(_premium_model_rows(model, operation), key=lambda row: row.get("quality") == "high")
+    rows = [row for row in rows if isinstance(row.get("credits"), int)]
+    if len(rows) == 1:
+        return _premium_row_cost(rows[0], unit=True)
+    return ", ".join(f"high quality {_premium_row_cost(row, unit=False)}" if row.get("quality") == "high"
+                     else _premium_row_cost(row, unit=True) for row in rows)
+
+
+def premium_video_credits():
+    for row in _premium_model_rows("h3", "video"):
+        by_resolution = row.get("credits_by_resolution")
+        if isinstance(by_resolution, dict) and by_resolution:
+            return by_resolution
+    return PREMIUM_VIDEO_CREDITS
+
+
+def premium_credit_offer():
+    """How credits are sold, e.g. {"price_cents": 55, "min": 10, "max": 1000,
+    "suggested": [25, 100, 300]}, or None until /status has answered or while
+    credits aren't on sale."""
+    offer = _premium_catalog.get("credit_offer")
+    if not isinstance(offer, dict) or not isinstance(offer.get("price_cents"), int):
+        return None
+    try:
+        low, high = int(offer.get("min", 1)), int(offer.get("max", 1000))
+        suggested = [int(n) for n in offer.get("suggested") or [] if low <= int(n) <= high]
+    except (TypeError, ValueError):
+        return None
+    return {"price_cents": offer["price_cents"], "min": low, "max": high, "suggested": suggested}
 
 
 def premium_default_quality():
     prefs = _premium_prefs()
     value = getattr(prefs, "premium_default_quality", "standard") if prefs else "standard"
-    if value not in ("standard", "high") or (value == "high" and _premium_high_locked()):
+    if value not in ("standard", "high"):
         return "standard"
     return value
 
@@ -6928,19 +7003,21 @@ def premium_integration_status(integration, enabled):
     else:
         summary = premium_summary()
     quality = (f"Default quality: {premium_default_quality()}. Pass quality='high' only when the user asks "
-               "for more detail; it uses a high-quality generation.")
+               "for more detail; it costs more credits.")
     flow = {
         "hyper3d": ("Mode: PREMIUM. Behaves like FAL_AI mode: pass request_id to poll_rodin_job_status and "
-                    "import_generated_asset. Every Rodin generation counts as high-quality."),
+                    "import_generated_asset. Every Rodin generation is high quality."),
         "hunyuan3d": ("Mode: PREMIUM. Follow the OFFICIAL_API flow: generate_hunyuan3d_model, then "
                       "poll_hunyuan_job_status, then import_generated_asset_hunyuan with the ResultFile3Ds URL. "
                       + quality),
-        "tripo": "Mode: PREMIUM. From an image, Tripo is high-quality only. " + quality,
-        "meshy": ("Mode: PREMIUM. Meshy uses its latest model and every generation counts as standard "
-                  "quality. Models arrive at real-world size with their origin at the bottom."),
-        "worldlabs": ("Mode: PREMIUM. Every world is Marble 1.1 and uses a high-quality generation (Pro and "
-                      "up). One image or a text prompt per world."),
+        "tripo": "Mode: PREMIUM. From an image, Tripo is high quality only. " + quality,
+        "meshy": ("Mode: PREMIUM. Meshy uses its latest model at standard quality. Models arrive at "
+                  "real-world size with their origin at the bottom."),
+        "worldlabs": "Mode: PREMIUM. Every world is Marble 1.1. One image or a text prompt per world.",
     }[integration]
+    costs = premium_costs(PREMIUM_SERVER_MODELS[integration])
+    if costs:
+        flow += f" Each generation costs {costs}."
     return {"enabled": True, "mode": "PREMIUM", "message": f"{summary}. {flow}"}
 
 
@@ -7180,9 +7257,6 @@ _PREMIUM_WORLD_STATUS = {"succeeded": "SUCCEEDED", "failed": "FAILED"}
 def premium_create_worldlabs_job(text_prompt=None, image=None, name=None, **_unused):
     if not worldlabs_supported():
         return {"error": worldlabs_needs_blender()}
-    if _premium_high_locked():
-        return premium_error("NOT_IN_PLAN", "Gaussian worlds use high-quality generations, which are included in "
-                                            "Premium Pro and up. Upgrade, or use your own World Labs API key.")
     if image and osp.isdir(str(image)):
         return {"error": "Through Premium, World Labs takes one image, not a folder. Pass one image, or use "
                          "your own World Labs API key for several views."}
@@ -7242,15 +7316,13 @@ def premium_worldlabs_handlers():
     }
 
 
-# Images and video: the Premium server runs Nano Banana Pro (a standard
-# generation each) and H3 Max (high-quality generations by resolution), and
+# Images and video: the Premium server runs Nano Banana Pro (credits per
+# image) and H3 Max (credits by resolution), and
 # signs fal storage uploads so the addon never holds a fal key. "prm" tells
 # these jobs apart from those on the user's own key.
 
 PREMIUM_MEDIA_MODELS = {"image": ("nano-banana-pro", "standard", "Nano Banana Pro"),
                         "video": ("h3", "high", "H3 Max")}
-PREMIUM_VIDEO_LOCKED = ("Video generation uses high-quality generations, which are included in Premium Pro and up. "
-                        "Upgrade, or switch Generation Source to Your own API keys and use your own fal.ai key.")
 PREMIUM_MEDIA_NOT_LIVE = ("Premium doesn't offer {media} generation yet. Switch Generation Source to Your own API keys "
                           "and use your own fal.ai key for now.")
 
@@ -7297,13 +7369,12 @@ def premium_media_status():
             replies[media] = {"enabled": False, "mode": "PREMIUM",
                               "message": PREMIUM_MEDIA_NOT_LIVE.format(media=media)}
             continue
-        if media == "video" and _premium_high_locked():
-            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": PREMIUM_VIDEO_LOCKED}
-            continue
         if media == "image":
-            flow = "Images are Nano Banana Pro and each uses a standard generation."
+            costs = premium_costs("nano-banana-pro", "image")
+            flow = "Images are Nano Banana Pro" + (f", {costs} each." if costs else ".")
         else:
-            flow = (f"Videos are H3 Max and use high-quality generations by resolution: 480p 1, 768p 2, 1080p 3. "
+            by_resolution = ", ".join(f"{res} {n:,}" for res, n in premium_video_credits().items())
+            flow = (f"Videos are H3 Max and cost credits by resolution: {by_resolution}. "
                     f"Default resolution: {media_video_resolution()}.")
         replies[media] = {"enabled": True, "mode": "PREMIUM", "model": PREMIUM_MEDIA_MODELS[media][2],
                           "message": f"{summary}. {flow}"}
@@ -7317,8 +7388,6 @@ def _premium_upload_target(file_name, content_type, size):
 
 def premium_create_media_job(media, prompt=None, images=None, video=None, aspect_ratio=None, resolution=None):
     model, quality, label = PREMIUM_MEDIA_MODELS[media]
-    if media == "video" and _premium_high_locked():
-        return premium_error("NOT_IN_PLAN", PREMIUM_VIDEO_LOCKED)
     try:
         image_urls = upload_media(images, "image", _premium_upload_target)
         video_url = upload_media([video], "video", _premium_upload_target)[0] if media == "video" else None
@@ -7423,10 +7492,19 @@ def _premium_draw_quality(prefs, layout, text="Default quality"):
     row = layout.row(align=True)
     row.label(text=text)
     row.prop_enum(prefs, "premium_default_quality", "standard")
-    locked = _premium_high_locked()
-    sub = row.row(align=True)
-    sub.enabled = not locked
-    sub.prop_enum(prefs, "premium_default_quality", "high", text="High (Pro)" if locked else "High")
+    row.prop_enum(prefs, "premium_default_quality", "high")
+
+
+def premium_cost_label(model, operation="generate"):
+    """For an integration's sidebar section in Premium mode."""
+    costs = premium_costs(model, operation)
+    return f"Premium: {costs}" if costs else "Runs through Premium"
+
+
+def _premium_draw_buy(layout):
+    """Buy credits, once the server has said they're on sale."""
+    if premium_credit_offer():
+        layout.operator("blendermcp.premium_buy_credits", text="Buy credits", icon='ADD')
 
 
 def premium_draw_preferences(prefs, box):
@@ -7443,6 +7521,8 @@ def premium_draw_preferences(prefs, box):
                   icon='INFO')
     _premium_draw_quality(prefs, col)
     row = col.row(align=True)
+    if prefs.premium_instance_id:
+        _premium_draw_buy(row)
     row.operator("blendermcp.premium_open_account", text="Manage account", icon='URL')
     row.operator("wm.url_open", text="Get Premium", icon='FUND').url = PREMIUM_PRICING_URL + "?ref=addon-prefs"
 
@@ -7467,14 +7547,19 @@ def premium_draw_panel(layout, prefs):
     elif not _premium_status:
         col.operator("blendermcp.premium_refresh", text="Load plan", icon='FILE_REFRESH')
     elif not _premium_status.get("tier"):
-        col.label(text="Your subscription isn't active.")
+        col.label(text="Subscribe or buy credits to generate.")
         row = col.row(align=True)
+        _premium_draw_buy(row)
         row.operator("blendermcp.premium_open_account", text="Manage account", icon='URL')
         row.operator("wm.url_open", text="Get Premium", icon='FUND').url = PREMIUM_PRICING_URL + "?ref=addon-sidebar"
-    elif prefs is not None:
-        # Quality only means something once there's a plan to spend.
-        col.separator()
-        _premium_draw_quality(prefs, col, text="Quality")
+    else:
+        row = col.row(align=True)
+        _premium_draw_buy(row)
+        row.operator("blendermcp.premium_refresh", text="Refresh", icon='FILE_REFRESH')
+        if prefs is not None:
+            # Quality only means something once there are credits to spend.
+            col.separator()
+            _premium_draw_quality(prefs, col, text="Quality")
 
 
 class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
@@ -7498,6 +7583,8 @@ class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
             return {'CANCELLED'}
         prefs.premium_instance_id = result["instance_id"]
         prefs.generation_source = "PREMIUM"
+        # Model costs and credit packs come with /status, not /activate.
+        premium_request("GET", "/status")
         # Premium covers every generator, so switch them all on in this scene.
         for _label, prop in PREMIUM_INTEGRATIONS.values():
             with suppress(Exception):
@@ -7534,7 +7621,7 @@ class BLENDERMCP_OT_PremiumDeactivate(bpy.types.Operator):
 class BLENDERMCP_OT_PremiumRefresh(bpy.types.Operator):
     bl_idname = "blendermcp.premium_refresh"
     bl_label = "Refresh Premium Status"
-    bl_description = "Fetch your plan and remaining generations"
+    bl_description = "Fetch your plan and credits"
 
     def execute(self, context):
         result = premium_request("GET", "/status")
@@ -7542,6 +7629,61 @@ class BLENDERMCP_OT_PremiumRefresh(bpy.types.Operator):
             self.report({'ERROR'}, result["message"])
             return {'CANCELLED'}
         self.report({'INFO'}, premium_summary())
+        return {'FINISHED'}
+
+
+# The Buy credits amounts, rebuilt only when the server's suggestions change.
+# Blender keeps pointers into these strings without owning them, so a new
+# list on every call (it asks on every hover) frees labels still on screen
+# and the menu shows garbage.
+_premium_amount_cache = {"suggested": None, "items": []}
+
+
+def _premium_amount_items(self, context):
+    suggested = tuple((premium_credit_offer() or {}).get("suggested", []))
+    if suggested != _premium_amount_cache["suggested"]:
+        items = [(str(n), f"{n:,}", f"Buy {_credits(n)}") for n in suggested]
+        items.append(("OTHER", "Other", "Choose how many"))
+        _premium_amount_cache.update(suggested=suggested, items=items)
+    return _premium_amount_cache["items"]
+
+
+class BLENDERMCP_OT_PremiumBuyCredits(bpy.types.Operator):
+    bl_idname = "blendermcp.premium_buy_credits"
+    bl_label = "Buy Credits"
+    bl_description = "Buy credits for this license key. They're used after your monthly credits and never expire"
+
+    amount: bpy.props.EnumProperty(name="Amount", items=_premium_amount_items)
+    credits: bpy.props.IntProperty(name="Credits", default=1000, min=1)
+
+    def _count(self):
+        return self.credits if self.amount == "OTHER" else int(self.amount)
+
+    def invoke(self, context, event):
+        offer = premium_credit_offer()
+        if not offer:
+            self.report({'ERROR'}, "Credits aren't on sale yet.")
+            return {'CANCELLED'}
+        self.credits = max(offer["min"], min(self.credits, offer["max"]))
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        offer = premium_credit_offer() or {"price_cents": 0, "min": 1, "max": 1000}
+        layout = self.layout
+        layout.row().prop(self, "amount", expand=True)
+        if self.amount == "OTHER":
+            layout.prop(self, "credits")
+        count = self._count()
+        layout.label(text=f"{_credits(count)}: ${count * offer['price_cents'] / 100:.2f}, plus tax where it applies")
+        layout.label(text=f"{offer['min']:,} to {offer['max']:,} at a time. Bought credits never expire.")
+
+    def execute(self, context):
+        result = premium_request("POST", "/checkout", {"credits": self._count()})
+        if result.get("code") or not result.get("checkout_url"):
+            self.report({'ERROR'}, result.get("message") or "Couldn't start the checkout.")
+            return {'CANCELLED'}
+        bpy.ops.wm.url_open(url=result["checkout_url"])
+        self.report({'INFO'}, "Checkout opened in your browser. After paying, click Refresh to see your credits.")
         return {'FINISHED'}
 
 
@@ -7563,6 +7705,7 @@ PREMIUM_CLASSES = (
     BLENDERMCP_OT_PremiumActivate,
     BLENDERMCP_OT_PremiumDeactivate,
     BLENDERMCP_OT_PremiumRefresh,
+    BLENDERMCP_OT_PremiumBuyCredits,
     BLENDERMCP_OT_PremiumOpenAccount,
 )
 #endregion
@@ -7656,10 +7799,10 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     )
     premium_default_quality: bpy.props.EnumProperty(
         name="Default Quality",
-        description="Quality Claude uses unless you ask for another. High uses a high-quality generation",
+        description="Quality Claude uses unless you ask for another. High costs more credits",
         items=[
-            ("standard", "Standard", "Uses a standard generation"),
-            ("high", "High", "More detail; uses a high-quality generation (Pro)"),
+            ("standard", "Standard", "Fewer credits"),
+            ("high", "High", "More detail; costs more credits"),
         ],
         default="standard",
     )
@@ -7858,7 +8001,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         sub = self._integration_header(
             layout, scene, "blendermcp_use_hyper3d", "Hyper3D Rodin", 'MESH_UVSPHERE')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("rodin"))
         elif sub:
             col = sub.column(align=True)
             col.prop(scene, "blendermcp_hyper3d_mode", text="Mode")
@@ -7873,7 +8016,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         sub = self._integration_header(
             layout, scene, "blendermcp_use_hunyuan3d", "Tencent Hunyuan 3D", 'MESH_CUBE')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("hunyuan"))
         elif sub:
             col = sub.column(align=True)
             col.prop(scene, "blendermcp_hunyuan3d_mode", text="Mode")
@@ -7898,7 +8041,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
 
         sub = self._integration_header(layout, scene, "blendermcp_use_tripo", "Tripo", 'OUTLINER_OB_MESH')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("tripo"))
         elif sub:
             col = sub.column(align=True)
             col.prop(scene, "blendermcp_tripo_model", text="Model")
@@ -7919,7 +8062,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
 
         sub = self._integration_header(layout, scene, "blendermcp_use_meshy", "Meshy", 'OUTLINER_OB_MESH')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("meshy"))
         elif sub:
             col = sub.column(align=True)
             col.prop(scene, "blendermcp_meshy_model", text="Model")
@@ -7943,7 +8086,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         else:
             sub = self._integration_header(layout, scene, "blendermcp_use_worldlabs", "World Labs", 'WORLD')
             if sub and premium:
-                sub.label(text="Runs through Premium")
+                sub.label(text=premium_cost_label("worldlabs"))
             elif sub:
                 col = sub.column(align=True)
                 col.prop(scene, "blendermcp_worldlabs_model", text="Model")
@@ -7959,7 +8102,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         use_image = getattr(scene, "blendermcp_use_fal_image", False)
         sub = self._integration_header(layout, scene, "blendermcp_use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("nano-banana-pro", "image"))
         elif sub:
             col = sub.column(align=True)
             col.prop(scene, "blendermcp_fal_image_model", text="Model")
@@ -7972,8 +8115,8 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             row.label(text="Resolution")
             row.prop(scene, "blendermcp_fal_video_resolution", text="")
             if premium:
-                slots = PREMIUM_VIDEO_SLOTS[media_video_resolution()]
-                col.label(text=f"Premium Pro: {slots} high-quality each")
+                credits = premium_video_credits().get(media_video_resolution())
+                col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
             elif not use_image:
                 # One key serves both, so it's shown once.
                 self._draw_fal_key(sub, col, scene, prefs)
@@ -8474,8 +8617,8 @@ def register():
     bpy.types.Scene.blendermcp_fal_video_resolution = bpy.props.EnumProperty(
         name="Video Resolution",
         description="Resolution of generated videos unless the AI is asked for another. Higher costs more",
-        items=[(res, res, f"{res}; through Premium, {slots} high-quality generation{'s' if slots > 1 else ''} "
-                          "per video") for res, slots in PREMIUM_VIDEO_SLOTS.items()],
+        items=[(res, res, f"{res}; through Premium, {credits} credits per video")
+               for res, credits in PREMIUM_VIDEO_CREDITS.items()],
         default=FAL_VIDEO_DEFAULT_RESOLUTION,
     )
 

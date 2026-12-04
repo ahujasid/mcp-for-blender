@@ -304,13 +304,13 @@ def test_worldlabs_premium_is_always_high_quality(monkeypatch):
     assert calls[-1][2]["image_url"] == "https://example.com/room.jpg"
 
 
-def test_worldlabs_premium_on_hobby_says_pro_without_asking_the_server(monkeypatch):
+def test_worldlabs_premium_is_on_every_plan(monkeypatch):
+    # Credits replaced the Pro-only lock: the server decides if there are enough.
     addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
-    addon._premium_status.update({"tier": "hobby", "premium": {"total": 0, "used": 0, "remaining": 0}})
-    reply = addon.premium_create_worldlabs_job(text_prompt="a courtyard")
-    assert reply["code"] == "NOT_IN_PLAN" and "Pro" in reply["message"]
-    assert not calls
+    addon._premium_status.update({"tier": "hobby", "credits": {"remaining": 25, "bought": 0}})
+    addon.premium_create_worldlabs_job(text_prompt="a courtyard")
+    assert calls[-1][2]["model"] == "worldlabs"
 
 
 def test_worldlabs_premium_refuses_a_folder(monkeypatch, tmp_path):

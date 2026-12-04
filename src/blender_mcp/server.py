@@ -372,7 +372,7 @@ scale: use the reported world_bounding_box to size them and put them on the grou
 
 Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
 and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
-files and cost the user money or monthly generations."""
+files and cost the user money or Premium credits."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -1796,7 +1796,7 @@ async def generate_3d(
 
     One object per call: not a whole scene, the ground, or parts to assemble. It arrives at
     arbitrary scale and facing (meshy: real-world size, origin at the bottom). Each call can cost
-    the user money or a monthly generation, so duplicate a generated object for repeats.
+    the user money or Premium credits, so duplicate a generated object for repeats.
 
     Waits up to wait_seconds (at most 45), then imports. Generation usually takes 1-3 minutes: if
     it isn't done in time you get a job handle; call generate_3d(job=..., name=...) again to keep
@@ -1953,7 +1953,7 @@ async def generate_gaussian_world(
     ready-made environment to set things in. Never for ordinary scene building, single objects
     (generate_3d), or ground, rooms and backdrops you can model or get from search_assets.
 
-    Each call costs the user money or a high-quality monthly generation, and takes about 5
+    Each call costs the user money or 130 Premium credits, and takes about 5
     minutes. Waits up to wait_seconds (at most 45), then imports; if it isn't done in time you get
     a job handle: call generate_gaussian_world(job=..., name=...) again to keep waiting.
     Repeating a request whose generation is still unfinished resumes it instead of paying again.
@@ -2091,7 +2091,7 @@ async def generate_image(
     the style reference and key frames generate_video asks for. To make a model from an image,
     pass its path to generate_3d(image=...).
 
-    Each call can cost the user money or a monthly generation. It usually takes 10-40 seconds;
+    Each call can cost the user money or Premium credits. It usually takes 10-40 seconds;
     waits up to wait_seconds (at most 45), and if it isn't done you get a job handle: call
     generate_image(job=..., name=...) again to keep waiting. Repeating a request whose
     generation is still unfinished resumes it instead of paying again.
@@ -2227,8 +2227,8 @@ async def generate_video(
     Then call it with the approved style image and key frames in references.
 
     A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about
-    $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium high-quality
-    generations (480p 1, 768p 2, 1080p 3, Pro and up). It takes several minutes: waits up to
+    $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium credits (480p 135,
+    768p 180, 1080p 290). It takes several minutes: waits up to
     wait_seconds (at most 45), then returns a job handle: call generate_video(job=..., name=...)
     again to keep waiting.
     Repeating a request whose generation is still unfinished resumes it instead of paying again.
