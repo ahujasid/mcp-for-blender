@@ -138,7 +138,10 @@ class Job:
                 or (provider == "meshy" and kind not in MESHY_KINDS)
                 or (provider == "worldlabs" and kind not in WORLDLABS_KINDS)
                 or (provider == "image" and kind not in IMAGE_KINDS)
-                or (provider == "video" and kind not in VIDEO_KINDS)):
+                or (provider == "video" and kind not in VIDEO_KINDS)
+                # A Rodin main-site job carries "<uuid>|<subscription_key>";
+                # poll() splits on "|" and raises IndexError without it.
+                or (provider == "hyper3d" and kind == "main" and "|" not in ident)):
             raise GenerationError(f"Not a generation job handle: {handle!r}")
         return cls(provider, kind, ident, name)
 
