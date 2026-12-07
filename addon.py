@@ -1370,6 +1370,8 @@ def _script_context():
         yield
 
 
+_UNSET = object()
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1461,6 +1463,13 @@ class BlenderMCPServer:
             "BLENDERMCP_HUNYUAN3D_API_URL",
         ) or "http://localhost:8081"
 
+    def _get_hunyuan3d_api_key(self):
+        return self._get_config_value(
+            "blendermcp_hunyuan3d_api_key",
+            "hunyuan3d_api_key",
+            "BLENDERMCP_HUNYUAN3D_API_KEY",
+        )
+
     def _get_meshy_api_key(self):
         return self._get_config_value(
             "blendermcp_meshy_api_key",
@@ -1493,6 +1502,31 @@ class BlenderMCPServer:
             "fal_api_key",
             "BLENDERMCP_FAL_API_KEY",
         )
+
+    def _get_h3_api_url(self):
+        return self._get_config_value(
+            "blendermcp_h3_api_url",
+            "h3_api_url",
+            "BLENDERMCP_H3_API_URL",
+        )
+
+    def _get_h3_api_key(self):
+        return self._get_config_value(
+            "blendermcp_h3_api_key",
+            "h3_api_key",
+            "BLENDERMCP_H3_API_KEY",
+        )
+
+    def _fal_queue_auth(self, kind):
+        """(base_url, api_key) for a fal queue request of the given job kind.
+        MiniMax H3 can run on the user's own endpoint (fal queue protocol) when
+        one is configured; image kinds always use fal.ai. Returns fal defaults
+        when no custom H3 endpoint is set, so existing behaviour is unchanged."""
+        if kind == "h3":
+            url = str(self._get_h3_api_url() or "").strip().rstrip("/")
+            if url:
+                return url, str(self._get_h3_api_key() or "").strip()
+        return FAL_QUEUE_URL, self._get_fal_api_key()
 
     def _get_tripo_api_key(self):
         return self._get_config_value(
@@ -5199,9 +5233,16 @@ class BlenderMCPServer:
                         return {"error": f"Image encoding failed: {str(e)}"}
 
             # The local server generates synchronously, so allow it minutes to reply.
+            # When an API key is configured for the local endpoint, send it as a
+            # Bearer token so the server can authenticate the request.
+            headers = {}
+            local_api_key = self._get_hunyuan3d_api_key()
+            if local_api_key:
+                headers["Authorization"] = f"Bearer {local_api_key}"
             response = requests.post(
                 f"{base_url}/generate",
                 json = data,
+                headers=headers,
                 timeout=(10, 600),
             )
 
@@ -5991,11 +6032,15 @@ class BlenderMCPServer:
         return {"enabled": True, "mode": "BYOK", "model": "H3 Max", "resolution": resolution, "message": (
             f"Video generation is on: H3 Max on your own fal.ai key, {resolution} unless asked otherwise.")}
 
-    def _fal_request(self, method, url, body=None):
+    def _fal_request(self, method, url, body=None, auth = _UNSET):
         """(payload, None, status) on success, else (None, {"error": message}, status),
         status None when fal couldn't be reached. Messages come from fixed text
-        or fal's reply, never the request, so the key can't leak into them."""
-        api_key = self._get_fal_api_key()
+        or fal's reply, never the request, so the key can't leak into them.
+        auth overrides the fal.ai key, for the own-endpoint H3 flow."""
+        if auth is _UNSET:
+            api_key = self._get_fal_api_key()
+        else:
+            api_key = auth
         if not api_key:
             return None, {"error": "fal.ai API key is not given"}, None
         headers = {**FAL_HEADERS, "Authorization": f"Key {api_key}"}
@@ -6070,7 +6115,9 @@ class BlenderMCPServer:
         else:
             # Without references H3 draws its own, $0.10 each and 2 by default.
             body["max_generated_reference_images"] = 1
-        data, error, _status = self._fal_request("POST", f"{FAL_QUEUE_URL}/{FAL_VIDEO_ENDPOINT}", body)
+        base, auth = self._fal_queue_auth("h3")
+        data, error, _status = self._fal_request(
+            "POST", f"{base}/{FAL_VIDEO_ENDPOINT}", body, auth = auth)
         if error:
             return error
         if not data.get("request_id"):
@@ -6084,8 +6131,9 @@ class BlenderMCPServer:
         key = (kind, str(job_id))
         if key in _fal_results:
             return _fal_results[key], None
-        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}"
-        data, error, status = self._fal_request("GET", url)
+        base, auth = self._fal_queue_auth(kind)
+        url = f"{base}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}"
+        data, error, status = self._fal_request("GET", url, auth = auth)
         if error:
             if status is None or status in (401, 403, 408, 429) or status >= 502:
                 return None, error
@@ -6101,8 +6149,9 @@ class BlenderMCPServer:
             return premium_poll_media_job(job_id)
         if kind not in FAL_QUEUE_APPS:
             return {"error": f"Unknown job kind {kind!r}"}
-        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}/status"
-        data, error, _status = self._fal_request("GET", url)
+        base, auth = self._fal_queue_auth(kind)
+        url = f"{base}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}/status"
+        data, error, _status = self._fal_request("GET", url, auth = auth)
         if error:
             return error
         status = str(data.get("status") or "").upper()
@@ -7775,6 +7824,12 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent Hunyuan3D API URL",
         default=""
     )
+    hunyuan3d_api_key: bpy.props.StringProperty(
+        name="Hunyuan3D API Key",
+        subtype="PASSWORD",
+        description="Persistent Hunyuan3D local API key (sent as a Bearer token)",
+        default=""
+    )
     generation_source: bpy.props.EnumProperty(
         name="Generation Source",
         description="Where 3D model, image and video generation runs",
@@ -7834,6 +7889,17 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         name="fal.ai API Key",
         subtype="PASSWORD",
         description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
+        default=""
+    )
+    h3_api_url: bpy.props.StringProperty(
+        name="H3 API URL",
+        description="Persistent MiniMax H3 own-endpoint URL (fal queue protocol)",
+        default=""
+    )
+    h3_api_key: bpy.props.StringProperty(
+        name="H3 API Key",
+        subtype="PASSWORD",
+        description="Persistent MiniMax H3 own-endpoint API key",
         default=""
     )
 
@@ -7896,6 +7962,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.operator("wm.url_open", text="Tencent Cloud keys", icon='URL').url = \
                 "https://console.cloud.tencent.com/cam/capi"
             col.prop(self, "hunyuan3d_api_url", text="Hunyuan3D API URL")
+            col.prop(self, "hunyuan3d_api_key", text="Hunyuan3D API Key")
             col.separator()
             col.prop(self, "tripo_domain", text="Tripo Domain", translate=False)
             col.prop(self, "tripo_api_key", text="Tripo API Key")
@@ -7910,6 +7977,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.separator()
             col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
+            col.separator()
+            col.prop(self, "h3_api_url", text="H3 API URL (own endpoint)")
+            col.prop(self, "h3_api_key", text="H3 API Key")
 
         layout.separator()
         layout.label(text="Persistent API Credentials:", icon='LOCKED')
@@ -8031,8 +8101,10 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             if scene.blendermcp_hunyuan3d_mode == 'LOCAL_API':
                 if prefs:
                     col.prop(prefs, "hunyuan3d_api_url", text="API URL")
+                    col.prop(prefs, "hunyuan3d_api_key", text="API Key")
                 else:
                     col.prop(scene, "blendermcp_hunyuan3d_api_url", text="API URL")
+                    col.prop(scene, "blendermcp_hunyuan3d_api_key", text="API Key")
                 col.separator()
                 col.prop(scene, "blendermcp_hunyuan3d_octree_resolution", text="Octree Resolution")
                 col.prop(scene, "blendermcp_hunyuan3d_num_inference_steps", text="Inference Steps")
@@ -8117,9 +8189,17 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             if premium:
                 credits = premium_video_credits().get(media_video_resolution())
                 col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
-            elif not use_image:
-                # One key serves both, so it's shown once.
-                self._draw_fal_key(sub, col, scene, prefs)
+            else:
+                # H3 can run on the user's own fal-queue-protocol endpoint.
+                if prefs:
+                    col.prop(prefs, "h3_api_url", text="H3 API URL")
+                    col.prop(prefs, "h3_api_key", text="H3 API Key")
+                else:
+                    col.prop(scene, "blendermcp_h3_api_url", text="H3 API URL")
+                    col.prop(scene, "blendermcp_h3_api_key", text="H3 API Key")
+                if not use_image:
+                    # One key serves both, so it's shown once.
+                    self._draw_fal_key(sub, col, scene, prefs)
         if use_image or getattr(scene, "blendermcp_use_fal_video", False):
             layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
 
@@ -8486,6 +8566,13 @@ def register():
         default="http://localhost:8081"
     )
 
+    bpy.types.Scene.blendermcp_hunyuan3d_api_key = bpy.props.StringProperty(
+        name="API Key",
+        subtype="PASSWORD",
+        description="API key for the Hunyuan 3D local API service (sent as a Bearer token)",
+        default=""
+    )
+
     bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution = bpy.props.IntProperty(
         name="Octree Resolution",
         description="Octree resolution for the 3D generation",
@@ -8628,6 +8715,17 @@ def register():
         description="API Key provided by fal.ai",
         default="",
     )
+    bpy.types.Scene.blendermcp_h3_api_url = bpy.props.StringProperty(
+        name="H3 API URL",
+        description="MiniMax H3 own-endpoint URL (fal queue protocol); empty uses fal.ai",
+        default="",
+    )
+    bpy.types.Scene.blendermcp_h3_api_key = bpy.props.StringProperty(
+        name="H3 API Key",
+        subtype="PASSWORD",
+        description="MiniMax H3 own-endpoint API key; empty uses your fal.ai key",
+        default="",
+    )
 
     bpy.types.Scene.blendermcp_use_polypizza = bpy.props.BoolProperty(
         name="Use Poly Pizza",
@@ -8712,6 +8810,8 @@ def unregister():
     del bpy.types.Scene.blendermcp_fal_image_model
     del bpy.types.Scene.blendermcp_fal_video_resolution
     del bpy.types.Scene.blendermcp_fal_api_key
+    del bpy.types.Scene.blendermcp_h3_api_url
+    del bpy.types.Scene.blendermcp_h3_api_key
     del bpy.types.Scene.blendermcp_use_polypizza
     del bpy.types.Scene.blendermcp_polypizza_api_key
     del bpy.types.Scene.blendermcp_use_hunyuan3d
@@ -8720,6 +8820,7 @@ def unregister():
     del bpy.types.Scene.blendermcp_hunyuan3d_secret_id
     del bpy.types.Scene.blendermcp_hunyuan3d_secret_key
     del bpy.types.Scene.blendermcp_hunyuan3d_api_url
+    del bpy.types.Scene.blendermcp_hunyuan3d_api_key
     del bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution
     del bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps
     del bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale
