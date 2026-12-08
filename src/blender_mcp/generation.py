@@ -9,9 +9,11 @@ passes it back to resume, so no client timeout ever strands a paid generation.
 
 The addon still does the provider work (and the Premium routing), through the
 commands it has always had, so this needs no addon update. Meshy is the
-exception: it is new, and on the user's own key its text generation is two
-paid tasks, a preview (mesh) and then a refine (texture), which this module
-chains and resumes. Through Premium, the Premium server runs both as one job.
+exception: it is new, and on the user's own key an addon before protocol 19
+makes text in two paid tasks, a preview (mesh) and then a refine (texture),
+which this module chains and resumes. From protocol 19 the addon uses Meshy
+API v2, where text is one task like an image. Through Premium, the Premium
+server runs a Meshy model as one job.
 """
 
 import asyncio
@@ -42,8 +44,10 @@ PREMIUM_ORDER = ("tripo", "meshy", "hyper3d", "hunyuan3d")
 OWN_KEY_ORDER = ("hunyuan3d", "hyper3d", "tripo", "meshy")
 
 
-# Meshy task kinds: text preview, text refine, image to model, and a Premium
-# job (either input, preview and refine done by the Premium server).
+# Meshy task kinds: "i2m" is one task that ends in the model (an image, or
+# from protocol 19 also text); "t2p" and "t2r" are the text preview and refine
+# of older addons, which Meshy stops taking on March 15, 2027; "prm" is a
+# Premium job (either input, run by the Premium server).
 MESHY_KINDS = ("t2p", "t2r", "i2m", "prm")
 # Addons from this protocol on can run Meshy through Premium.
 MESHY_PREMIUM_PROTOCOL = 14

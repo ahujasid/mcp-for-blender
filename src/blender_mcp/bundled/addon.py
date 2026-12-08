@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 18
+ADDON_PROTOCOL_VERSION = 19
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -67,14 +67,18 @@ DISCORD_URL = "https://discord.gg/SNqPn4TcKQ"
 REQ_HEADERS = requests.utils.default_headers()
 REQ_HEADERS.update({"User-Agent": "blender-mcp"})
 
-# Meshy, with the user's own key. Sidebar model id -> label; the id is what
-# the request sends. Text runs as a preview task, then one refine task.
+# Meshy, with the user's own key, on Meshy API v2. Sidebar model id -> label;
+# the id is what the request sends. Text or image is one task that makes the
+# textured model.
 MESHY_API_BASE = "https://api.meshy.ai/openapi"
 MESHY_DEFAULT_MODEL = "latest"
 MESHY_MODELS = {
     "latest": "Meshy 7.1",
     "meshy-6": "Meshy 6",
 }
+# API v2 needs the texture model named. Meshy 7 is what v1 picked for every
+# model but Meshy 6, whose own texture model v2 doesn't have.
+MESHY_TEXTURE_MODEL = "meshy-7"
 MESHY_KEY_URL = ("https://www.meshy.ai/developers/keys"
                  "?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon")
 MESHY_PROMPT_MAX = 800
@@ -85,9 +89,10 @@ MESHY_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image
 MESHY_OUTPUT = {"target_formats": ["glb"], "auto_size": True, "origin_at": "bottom"}
 MESHY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 MESHY_TIMEOUT = (10, 60)
-# Preview task id -> refine task id. Blender runs commands one at a time, so
-# this is where a repeated refine request (after the MCP side lost the reply to
-# a socket timeout, or from a second MCP server) gets the refine already paid for.
+# Preview task id -> refine task id, for text previews an older addon started.
+# Blender runs commands one at a time, so this is where a repeated refine request
+# (after the MCP side lost the reply to a socket timeout, or from a second MCP
+# server) gets the refine already paid for.
 _meshy_refines = {}
 
 # Tripo, with the user's own key. Sidebar model id -> label; the id is what
@@ -5692,7 +5697,8 @@ class BlenderMCPServer:
         data, error = self._meshy_parse(response)
         if error:
             return None, error
-        task_id = data.get("result")
+        # v2 creates return the task, with its id; a refine still returns "result".
+        task_id = data.get("id") or data.get("result")
         if not task_id:
             return None, {"error": "Meshy response did not include a task id"}
         return task_id, None
@@ -5714,7 +5720,9 @@ class BlenderMCPServer:
         return f"data:{mime};base64,{encoded}", None
 
     def create_meshy_job(self, text_prompt=None, image=None, pose_mode=None):
-        """Start a Meshy text preview task ("t2p") or image-to-3D task ("i2m")."""
+        """Start one Meshy task that makes the textured model, from text or an
+        image. Both are kind "i2m" (one task, then import): every MCP server
+        knows that kind, and API v2 reads every task the same way."""
         text_prompt = (text_prompt or "").strip()
         image = (image or "").strip()
         if bool(text_prompt) == bool(image):
@@ -5727,29 +5735,25 @@ class BlenderMCPServer:
         if error:
             return error
 
+        body = {"ai_model": model, "should_texture": True, "texture_model": MESHY_TEXTURE_MODEL,
+                "enable_pbr": True, **MESHY_OUTPUT}
+        if pose_mode:
+            body["pose_mode"] = pose_mode
         if text_prompt:
-            body = {"mode": "preview", "prompt": text_prompt, "ai_model": model, **MESHY_OUTPUT}
-            if pose_mode:
-                body["pose_mode"] = pose_mode
-            task_id, error = self._meshy_post("/v2/text-to-3d", body)
-            kind = "t2p"
+            task_id, error = self._meshy_post("/v2/text-to-3d", {"prompt": text_prompt, **body})
         else:
             image_url, error = self._meshy_image_url(image)
             if error:
                 return error
-            body = {"image_url": image_url, "ai_model": model, "should_texture": True, "enable_pbr": True,
-                    **MESHY_OUTPUT}
-            if pose_mode:
-                body["pose_mode"] = pose_mode
-            task_id, error = self._meshy_post("/v1/image-to-3d", body)
-            kind = "i2m"
+            task_id, error = self._meshy_post("/v2/image-to-3d", {"image_url": image_url, **body})
         if error:
             return error
-        return {"task_id": task_id, "kind": kind, "model": model}
+        return {"task_id": task_id, "kind": "i2m", "model": model}
 
     def refine_meshy_job(self, preview_task_id=None):
-        """Texture a finished preview. At most one refine per preview: asking
-        again returns the refine already started."""
+        """Texture a finished preview that an addon before protocol 19 started.
+        At most one refine per preview: asking again returns the refine already
+        started. Meshy stops taking refines on March 15, 2027; remove this then."""
         if not preview_task_id:
             return {"error": "preview_task_id is required"}
         if preview_task_id in _meshy_refines:
@@ -5768,14 +5772,14 @@ class BlenderMCPServer:
         if kind == "prm":
             return {"error": "This Meshy generation was started through Premium. Switch Generation Source "
                              "back to Premium in the add-on preferences to finish it."}
-        path = {"t2p": "/v2/text-to-3d", "t2r": "/v2/text-to-3d", "i2m": "/v1/image-to-3d"}.get(kind)
-        if not path:
+        if kind not in ("t2p", "t2r", "i2m"):
             return {"error": f"Unknown Meshy task kind: {kind}"}
         headers, error = self._meshy_headers()
         if error:
             return error
+        # API v2 reads every task here, including ones an older addon started on v1.
         try:
-            response = requests.get(f"{MESHY_API_BASE}{path}/{quote(str(task_id), safe='')}",
+            response = requests.get(f"{MESHY_API_BASE}/v2/tasks/{quote(str(task_id), safe='')}",
                                     headers=headers, timeout=MESHY_TIMEOUT)
         except Exception:
             return {"error": "Meshy request failed. Check the internet connection and try again"}
@@ -5784,7 +5788,7 @@ class BlenderMCPServer:
             return error
         result = {"status": data.get("status"), "progress": data.get("progress")}
         if data.get("status") == "SUCCEEDED":
-            model_url = (data.get("model_urls") or {}).get("glb")
+            model_url = ((data.get("output") or {}).get("model_urls") or {}).get("glb")
             if not model_url:
                 return {**result, "error": "Meshy task succeeded but returned no GLB URL"}
             result["model_url"] = model_url

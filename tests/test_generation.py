@@ -2,8 +2,8 @@
 
 A fake addon replays each provider's real reply shapes, so these pin the
 shapes the flow depends on: Premium and fal request ids, Rodin main-site
-subscription keys, Tencent-style Hunyuan responses, and Meshy's preview then
-refine tasks.
+subscription keys, Tencent-style Hunyuan responses, and Meshy's one task, or
+the preview then refine of addons before protocol 19.
 """
 
 import asyncio
@@ -350,12 +350,15 @@ def test_repeating_an_unfinished_request_resumes_instead_of_paying_again(tmp_pat
 
 # ------------------------------------------------------------------- Meshy
 #
-# Text is two paid Meshy tasks: a preview (mesh), then a refine (texture). One
-# preview must never get a second refine, whichever way the flow is resumed.
+# From protocol 19 the addon makes text and images as one Meshy task (API v2).
+# Older addons make text as two paid tasks: a preview (mesh), then a refine
+# (texture). One preview must never get a second refine, whichever way the
+# flow is resumed.
 
 def _meshy(statuses, **replies):
-    """A fake addon whose Meshy tasks report `statuses[task_id]` in order (the
-    last one repeats). Edit the lists between calls to move a task along."""
+    """A fake addon from before protocol 19, whose text makes a preview. Its
+    Meshy tasks report `statuses[task_id]` in order (the last one repeats).
+    Edit the lists between calls to move a task along."""
     def poll(params):
         queue = statuses[params["task_id"]]
         reply = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -402,6 +405,24 @@ def test_meshy_text_previews_refines_once_and_imports_the_refine(tmp_path):
     assert send.calls[-1] == ("import_generated_asset_meshy",
                               {"name": "Teapot", "model_url": "https://assets.meshy.ai/r1.glb"})
     assert job.handle == "meshy:t2r:r1"
+    assert generation.Pending(path).find(key) is None
+
+
+def test_meshy_text_on_api_v2_is_one_task_then_import(tmp_path):
+    """The current addon makes text as one task and reports it as "i2m", a kind
+    every server knows, so nothing is refined."""
+    path = tmp_path / "pending.json"
+    send = _meshy({"t1": ["PENDING", "IN_PROGRESS", "SUCCEEDED"]},
+                  create_meshy_job={"task_id": "t1", "kind": "i2m", "model": "latest"})
+    job, key = _start_meshy(send, path)
+    assert job.handle == "meshy:i2m:t1"
+
+    assert _run(send, job, pending=generation.Pending(path)) == (True, "Teapot")
+
+    assert _count(send, "refine_meshy_job") == 0
+    assert ("poll_meshy_job_status", {"task_id": "t1", "kind": "i2m"}) in send.calls
+    assert send.calls[-1] == ("import_generated_asset_meshy",
+                              {"name": "Teapot", "model_url": "https://assets.meshy.ai/t1.glb"})
     assert generation.Pending(path).find(key) is None
 
 

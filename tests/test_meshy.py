@@ -113,7 +113,7 @@ def _capture_posts(addon, reply=None, status_code=200):
 
     def post(url, headers=None, json=None, **kwargs):
         posts.append({"url": url, "headers": headers or {}, "json": json, "kwargs": kwargs})
-        return _JsonResponse(reply if reply is not None else {"result": f"task_{len(posts)}"}, status_code)
+        return _JsonResponse(reply if reply is not None else {"id": f"task_{len(posts)}"}, status_code)
 
     addon.requests.post = post
     return posts
@@ -295,18 +295,21 @@ def test_premium_activation_ticks_meshy(monkeypatch):
 
 # ------------------------------------------------------------------ create
 
-def test_meshy_text_job_starts_a_preview_with_real_world_scale(monkeypatch):
+def test_meshy_text_job_is_one_textured_task_with_real_world_scale(monkeypatch):
     addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model="meshy-6")
-    posts = _capture_posts(addon, {"result": "prev_1"})
+    # A Text to 3D create still repeats the id as "result"; "id" is what v2 reads.
+    posts = _capture_posts(addon, {"id": "txt_1", "result": "txt_1"})
     server = addon.BlenderMCPServer()
 
     result = server.create_meshy_job(text_prompt="a ceramic teapot")
 
-    assert result == {"task_id": "prev_1", "kind": "t2p", "model": "meshy-6"}
+    # "i2m": one task, then import. Every MCP server knows that kind.
+    assert result == {"task_id": "txt_1", "kind": "i2m", "model": "meshy-6"}
     assert len(posts) == 1
     assert posts[0]["url"] == "https://api.meshy.ai/openapi/v2/text-to-3d"
     assert posts[0]["json"] == {
-        "mode": "preview", "prompt": "a ceramic teapot", "ai_model": "meshy-6",
+        "prompt": "a ceramic teapot", "ai_model": "meshy-6", "should_texture": True,
+        "texture_model": "meshy-7", "enable_pbr": True,
         "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
     }
     assert posts[0]["headers"]["Authorization"] == f"Bearer {KEY}"
@@ -316,24 +319,52 @@ def test_meshy_text_job_starts_a_preview_with_real_world_scale(monkeypatch):
 
 def test_meshy_image_url_is_one_textured_task(monkeypatch):
     addon, _bpy, _scene = _ready(monkeypatch)
-    posts = _capture_posts(addon, {"result": "img_1"})
+    posts = _capture_posts(addon, {"id": "img_1"})
     server = addon.BlenderMCPServer()
 
     result = server.create_meshy_job(image="https://example.com/teapot.png")
 
     assert result == {"task_id": "img_1", "kind": "i2m", "model": "latest"}
-    assert posts[0]["url"] == "https://api.meshy.ai/openapi/v1/image-to-3d"
+    assert posts[0]["url"] == "https://api.meshy.ai/openapi/v2/image-to-3d"
     assert posts[0]["json"] == {
         "image_url": "https://example.com/teapot.png", "ai_model": "latest", "should_texture": True,
-        "enable_pbr": True, "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
+        "texture_model": "meshy-7", "enable_pbr": True,
+        "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
     }
+
+
+@pytest.mark.parametrize("model", ["latest", "meshy-6"])
+@pytest.mark.parametrize("kwargs, endpoint", [
+    ({"text_prompt": "a wooden crate"}, "/v2/text-to-3d"),
+    ({"image": "https://example.com/crate.png"}, "/v2/image-to-3d"),
+])
+def test_meshy_every_model_is_one_v2_task(monkeypatch, model, kwargs, endpoint):
+    """ai_model alone picks the model on v2: model_type returns 400, and so
+    would a v1-only field. Every model is textured by Meshy 7."""
+    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model=model)
+    posts = _capture_posts(addon)
+
+    result = addon.BlenderMCPServer().create_meshy_job(**kwargs)
+
+    assert result == {"task_id": "task_1", "kind": "i2m", "model": model}
+    assert posts[0]["url"] == f"https://api.meshy.ai/openapi{endpoint}"
+    body = posts[0]["json"]
+    assert body["ai_model"] == model and body["texture_model"] == "meshy-7"
+    assert "model_type" not in body and "mode" not in body
+
+
+def test_meshy_create_without_a_task_id_is_an_error(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    _capture_posts(addon, {"status": "PENDING"})
+    result = addon.BlenderMCPServer().create_meshy_job(text_prompt="a teapot")
+    assert result == {"error": "Meshy response did not include a task id"}
 
 
 def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):
     image = tmp_path / "ref.webp"
     image.write_bytes(b"RIFF-webp")
     addon, _bpy, _scene = _ready(monkeypatch)
-    posts = _capture_posts(addon, {"result": "img_2"})
+    posts = _capture_posts(addon, {"id": "img_2"})
     server = addon.BlenderMCPServer()
 
     result = server.create_meshy_job(image=str(image))
@@ -346,7 +377,7 @@ def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("kwargs, endpoint", [
     ({"text_prompt": "a ninja cat"}, "/v2/text-to-3d"),
-    ({"image": "https://example.com/cat.png"}, "/v1/image-to-3d"),
+    ({"image": "https://example.com/cat.png"}, "/v2/image-to-3d"),
 ])
 def test_meshy_pose_mode_reaches_both_endpoints(monkeypatch, kwargs, endpoint):
     addon, _bpy, _scene = _ready(monkeypatch)
@@ -434,6 +465,9 @@ def test_meshy_network_failure_never_shows_the_key(monkeypatch):
 
 
 # ------------------------------------------------------------------ refine
+#
+# Only for a text preview an addon before protocol 19 started. Meshy stops
+# taking refines on March 15, 2027.
 
 def test_meshy_refine_inherits_the_preview_and_happens_once(monkeypatch):
     addon, _bpy, _scene = _ready(monkeypatch)
@@ -467,32 +501,50 @@ def test_meshy_failed_refine_is_not_remembered(monkeypatch):
 
 # ------------------------------------------------------------------ poll
 
-@pytest.mark.parametrize("kind, endpoint", [
-    ("t2p", "/v2/text-to-3d/"),
-    ("t2r", "/v2/text-to-3d/"),
-    ("i2m", "/v1/image-to-3d/"),
-])
-def test_meshy_poll_picks_endpoint_and_returns_glb(monkeypatch, kind, endpoint):
+@pytest.mark.parametrize("kind", ["t2p", "t2r", "i2m"])
+def test_meshy_poll_reads_the_v2_task_and_returns_glb(monkeypatch, kind):
+    """Every kind reads /v2/tasks, including tasks an older addon started on v1."""
     addon, _bpy, _scene = _ready(monkeypatch)
     seen = {}
 
     def get(url, headers=None, **_kwargs):
         seen["url"] = url
-        return _JsonResponse({"id": "t/1", "status": "SUCCEEDED", "progress": 100,
-                              "model_urls": {"glb": "https://assets.meshy.ai/t1.glb"}})
+        return _JsonResponse({"id": "t/1", "type": "image-to-3d", "status": "SUCCEEDED", "progress": 100,
+                              "task_error": None,
+                              "output": {"model_urls": {"glb": "https://assets.meshy.ai/t1.glb"}}})
 
     addon.requests.get = get
     result = addon.BlenderMCPServer().poll_meshy_job_status(task_id="t/1", kind=kind)
 
     assert result == {"status": "SUCCEEDED", "progress": 100, "model_url": "https://assets.meshy.ai/t1.glb"}
-    assert endpoint in seen["url"]
-    assert seen["url"].endswith("t%2F1")
+    assert seen["url"] == "https://api.meshy.ai/openapi/v2/tasks/t%2F1"
+
+
+def test_meshy_poll_still_running_has_no_model_url(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
+        {"status": "IN_PROGRESS", "progress": 40, "task_error": None, "output": None})
+
+    result = addon.BlenderMCPServer().poll_meshy_job_status(task_id="t1", kind="i2m")
+
+    assert result == {"status": "IN_PROGRESS", "progress": 40}
+
+
+def test_meshy_poll_success_without_glb_is_an_error(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch)
+    addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
+        {"status": "SUCCEEDED", "progress": 100, "output": {"model_urls": {"fbx": "https://assets.meshy.ai/t1.fbx"}}})
+
+    result = addon.BlenderMCPServer().poll_meshy_job_status(task_id="t1", kind="i2m")
+
+    assert result["error"] == "Meshy task succeeded but returned no GLB URL"
 
 
 def test_meshy_poll_relays_task_error(monkeypatch):
     addon, _bpy, _scene = _ready(monkeypatch)
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
-        {"status": "FAILED", "progress": 40, "task_error": {"message": "Prompt flagged"}})
+        {"status": "FAILED", "progress": 0, "output": None,
+         "task_error": {"type": "invalid_input", "code": None, "message": "Prompt flagged", "doc_url": None}})
 
     result = addon.BlenderMCPServer().poll_meshy_job_status(task_id="t1", kind="t2p")
 
