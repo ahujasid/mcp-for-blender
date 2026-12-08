@@ -40,8 +40,9 @@ WORLD_PROVIDERS = ("worldlabs",)
 MEDIA_PROVIDERS = ("image", "video")
 
 # Auto-pick order. Premium generators come first because the user is paying
-PREMIUM_ORDER = ("tripo", "meshy", "hyper3d", "hunyuan3d")
-OWN_KEY_ORDER = ("hunyuan3d", "hyper3d", "tripo", "meshy")
+# for them; own keys are only tried when nothing is on in Premium.
+PREMIUM_ORDER = ("meshy", "tripo", "hyper3d", "hunyuan3d")
+OWN_KEY_ORDER = ("meshy", "tripo", "hyper3d", "hunyuan3d")
 
 
 # Meshy task kinds: "i2m" is one task that ends in the model (an image, or

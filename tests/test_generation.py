@@ -44,7 +44,7 @@ def _run(send, job, wait=100, pending=None):
 
 def test_auto_prefers_premium_generators():
     assert choose_provider("auto", ["hyper3d", "tripo"], {}) == ("tripo", True)
-    assert choose_provider("auto", ["hyper3d", "tripo", "meshy"], {}) == ("tripo", True)
+    assert choose_provider("auto", ["hyper3d", "tripo", "meshy"], {}) == ("meshy", True)
     assert choose_provider("auto", ["hyper3d", "meshy"], {}) == ("meshy", True)
     assert choose_provider("auto", ["hunyuan3d", "hyper3d"], {}) == ("hyper3d", True)
     assert choose_provider("auto", ["hunyuan3d"], {"hyper3d": True}) == ("hunyuan3d", True)
@@ -52,7 +52,7 @@ def test_auto_prefers_premium_generators():
 
 def test_auto_falls_back_to_own_keys():
     assert choose_provider("auto", [], {"tripo": False, "hunyuan3d": False, "hyper3d": True}) == ("hyper3d", False)
-    assert choose_provider("auto", [], {"tripo": True, "hunyuan3d": True, "hyper3d": True}) == ("hunyuan3d", False)
+    assert choose_provider("auto", [], {"tripo": True, "hunyuan3d": True, "hyper3d": True}) == ("tripo", False)
     assert choose_provider("auto", [], {"tripo": True, "hunyuan3d": False, "hyper3d": False}) == ("tripo", False)
 
 
@@ -63,7 +63,7 @@ def test_nothing_enabled_points_at_setup():
 
 def test_tripo_own_key_when_enabled():
     assert choose_provider("tripo", [], {"tripo": True}) == ("tripo", False)
-    assert choose_provider("auto", [], {"hunyuan3d": False, "hyper3d": False, "tripo": True, "meshy": True}) == (
+    assert choose_provider("auto", [], {"hunyuan3d": True, "hyper3d": True, "tripo": True, "meshy": False}) == (
         "tripo", False)
 
 
@@ -628,8 +628,9 @@ def test_meshy_handles_name_a_meshy_task_kind():
 def test_meshy_provider_choice():
     assert choose_provider("meshy", [], {"meshy": True}) == ("meshy", False)
     assert choose_provider("auto", [], {"hunyuan3d": False, "hyper3d": False, "meshy": True}) == ("meshy", False)
-    # Last in the own-key order: Sid decides where it belongs.
-    assert choose_provider("auto", [], {"hunyuan3d": True, "hyper3d": True, "meshy": True}) == ("hunyuan3d", False)
+    # First in the own-key order.
+    assert choose_provider("auto", [], {"hunyuan3d": True, "hyper3d": True, "tripo": True, "meshy": True}) == (
+        "meshy", False)
     with pytest.raises(GenerationError, match="Meshy API key"):
         choose_provider("meshy", [], {"meshy": False})
     # Through Premium once it's ticked there; the user's own key isn't used then.
