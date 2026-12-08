@@ -8191,13 +8191,20 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
             else:
                 # H3 can run on the user's own fal-queue-protocol endpoint.
+                # Show exactly one key field: the own-endpoint key once a URL
+                # is set, otherwise the shared fal.ai key (never both).
                 if prefs:
                     col.prop(prefs, "h3_api_url", text="H3 API URL")
-                    col.prop(prefs, "h3_api_key", text="H3 API Key")
+                    h3_own_url = str(prefs.h3_api_url or "").strip()
                 else:
                     col.prop(scene, "blendermcp_h3_api_url", text="H3 API URL")
-                    col.prop(scene, "blendermcp_h3_api_key", text="H3 API Key")
-                if not use_image:
+                    h3_own_url = str(getattr(scene, "blendermcp_h3_api_url", "") or "").strip()
+                if h3_own_url:
+                    if prefs:
+                        col.prop(prefs, "h3_api_key", text="H3 API Key")
+                    else:
+                        col.prop(scene, "blendermcp_h3_api_key", text="H3 API Key")
+                elif not use_image:
                     # One key serves both, so it's shown once.
                     self._draw_fal_key(sub, col, scene, prefs)
         if use_image or getattr(scene, "blendermcp_use_fal_video", False):
