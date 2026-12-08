@@ -75,7 +75,7 @@ def _load_addon(monkeypatch, **scene_attrs):
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
     scene = types.SimpleNamespace(
         blendermcp_use_meshy=False,
-        blendermcp_meshy_model="latest",
+        blendermcp_meshy_model="meshy-7.5",
         blendermcp_meshy_api_key="",
         blendermcp_use_tripo=False,
         blendermcp_use_polyhaven=False,
@@ -140,7 +140,9 @@ def test_meshy_status_reports_sidebar_state(monkeypatch):
     ready = server.get_meshy_status()
     assert ready["enabled"] is True
     assert ready["model"] == "meshy-6"
-    assert "Meshy 7.1" in ready["message"]
+    assert "Model: Meshy 6." in ready["message"]
+    for label in ("Meshy 7.5", "Meshy 7.1", "Meshy T3 Preview"):
+        assert label in ready["message"]
     assert KEY not in str(ready)
 
 
@@ -321,12 +323,64 @@ def test_meshy_image_url_is_one_textured_task(monkeypatch):
 
     result = server.create_meshy_job(image="https://example.com/teapot.png")
 
-    assert result == {"task_id": "img_1", "kind": "i2m", "model": "latest"}
+    assert result == {"task_id": "img_1", "kind": "i2m", "model": "meshy-7.5"}
     assert posts[0]["url"] == "https://api.meshy.ai/openapi/v1/image-to-3d"
     assert posts[0]["json"] == {
-        "image_url": "https://example.com/teapot.png", "ai_model": "latest", "should_texture": True,
+        "image_url": "https://example.com/teapot.png", "ai_model": "meshy-7.5", "should_texture": True,
         "enable_pbr": True, "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
     }
+
+
+def test_meshy_t3_preview_text_job_needs_no_model_type(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model="meshy-t3-preview")
+    posts = _capture_posts(addon, {"result": "prev_t3"})
+    server = addon.BlenderMCPServer()
+
+    result = server.create_meshy_job(text_prompt="a wooden crate")
+
+    assert result == {"task_id": "prev_t3", "kind": "t2p", "model": "meshy-t3-preview"}
+    assert posts[0]["url"] == "https://api.meshy.ai/openapi/v2/text-to-3d"
+    assert posts[0]["json"] == {
+        "mode": "preview", "prompt": "a wooden crate", "ai_model": "meshy-t3-preview",
+        "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
+    }
+
+
+def test_meshy_t3_preview_image_job_is_smart_topology(monkeypatch):
+    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model="meshy-t3-preview")
+    posts = _capture_posts(addon, {"result": "img_t3"})
+    server = addon.BlenderMCPServer()
+
+    result = server.create_meshy_job(image="https://example.com/crate.png")
+
+    assert result == {"task_id": "img_t3", "kind": "i2m", "model": "meshy-t3-preview"}
+    assert posts[0]["url"] == "https://api.meshy.ai/openapi/v1/image-to-3d"
+    assert posts[0]["json"] == {
+        "image_url": "https://example.com/crate.png", "ai_model": "meshy-t3-preview",
+        "model_type": "smart-topology", "should_texture": True, "enable_pbr": True,
+        "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
+    }
+
+
+def test_meshy_standard_models_send_no_model_type(monkeypatch):
+    for model in ("meshy-7.5", "meshy-7.1", "meshy-6"):
+        addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model=model)
+        posts = _capture_posts(addon)
+        addon.BlenderMCPServer().create_meshy_job(image="https://example.com/teapot.png")
+        assert posts[0]["json"]["ai_model"] == model
+        assert "model_type" not in posts[0]["json"]
+
+
+def test_meshy_saved_model_numbers_stay_put(monkeypatch):
+    """A .blend file saves the sidebar model as a number: 0 was "latest"
+    (now Meshy 7.5) and 1 was meshy-6, before the ids were pinned."""
+    addon, _bpy, _scene = _load_addon(monkeypatch)
+    numbers = addon.MESHY_MODEL_NUMBERS
+    assert set(numbers) == set(addon.MESHY_MODELS)
+    assert len(set(numbers.values())) == len(numbers)
+    assert numbers["meshy-7.5"] == 0
+    assert numbers["meshy-6"] == 1
+    assert addon.MESHY_DEFAULT_MODEL in addon.MESHY_MODELS
 
 
 def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):

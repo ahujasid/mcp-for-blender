@@ -367,7 +367,7 @@ def _meshy(statuses, **replies):
         return result
 
     return FakeAddon({
-        "create_meshy_job": {"task_id": "p1", "kind": "t2p", "model": "latest"},
+        "create_meshy_job": {"task_id": "p1", "kind": "t2p", "model": "meshy-7.5"},
         "refine_meshy_job": {"task_id": "r1", "kind": "t2r"},
         "poll_meshy_job_status": poll,
         "import_generated_asset_meshy": {"succeed": True},
@@ -534,7 +534,7 @@ def test_meshy_resent_request_resumes_across_restarts_without_paying_again(tmp_p
 @pytest.mark.parametrize("image", ["https://example.com/teapot.png", "/Users/me/Pictures/teapot.png"])
 def test_meshy_image_is_one_task_then_import(image):
     send = _meshy({"i1": ["IN_PROGRESS", "SUCCEEDED"]},
-                  create_meshy_job={"task_id": "i1", "kind": "i2m", "model": "latest"})
+                  create_meshy_job={"task_id": "i1", "kind": "i2m", "model": "meshy-7.5"})
     job = generation.submit(send, "meshy", "Teapot", None, image, None, None, True)
     assert job.handle == "meshy:i2m:i1"
     # The addon reads a local path and sends it as a data URI.

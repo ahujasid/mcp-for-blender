@@ -70,11 +70,20 @@ REQ_HEADERS.update({"User-Agent": "blender-mcp"})
 # Meshy, with the user's own key. Sidebar model id -> label; the id is what
 # the request sends. Text runs as a preview task, then one refine task.
 MESHY_API_BASE = "https://api.meshy.ai/openapi"
-MESHY_DEFAULT_MODEL = "latest"
+MESHY_DEFAULT_MODEL = "meshy-7.5"
 MESHY_MODELS = {
-    "latest": "Meshy 7.1",
+    "meshy-7.5": "Meshy 7.5",
+    "meshy-7.1": "Meshy 7.1",
+    "meshy-t3-preview": "Meshy T3 Preview",
     "meshy-6": "Meshy 6",
 }
+# A .blend file saves the sidebar choice as this number. 0 was "latest", which
+# Meshy now points at Meshy 7.5, and 1 was meshy-6, so saved scenes keep their
+# model. Give a new model a new number; never reuse one.
+MESHY_MODEL_NUMBERS = {"meshy-7.5": 0, "meshy-6": 1, "meshy-7.1": 2, "meshy-t3-preview": 3}
+# Smart Topology: a clean low-poly mesh (T3 Preview makes mostly quads, which
+# GLB stores as triangle pairs). Image to 3D needs model_type for these.
+MESHY_SMART_TOPOLOGY_MODELS = ("meshy-t3-preview",)
 MESHY_KEY_URL = ("https://www.meshy.ai/developers/keys"
                  "?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon")
 MESHY_PROMPT_MAX = 800
@@ -5739,6 +5748,8 @@ class BlenderMCPServer:
                 return error
             body = {"image_url": image_url, "ai_model": model, "should_texture": True, "enable_pbr": True,
                     **MESHY_OUTPUT}
+            if model in MESHY_SMART_TOPOLOGY_MODELS:
+                body["model_type"] = "smart-topology"
             if pose_mode:
                 body["pose_mode"] = pose_mode
             task_id, error = self._meshy_post("/v1/image-to-3d", body)
@@ -8564,7 +8575,7 @@ def register():
     bpy.types.Scene.blendermcp_meshy_model = bpy.props.EnumProperty(
         name="Meshy Model",
         description="Meshy model used for each generation",
-        items=[(ident, label, f"{label} model") for ident, label in MESHY_MODELS.items()],
+        items=[(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident]) for ident, label in MESHY_MODELS.items()],
         default=MESHY_DEFAULT_MODEL,
     )
 
