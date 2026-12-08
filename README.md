@@ -703,6 +703,9 @@ Through Premium, Meshy uses its latest model and each model counts as one standa
 Your own API key needs a paid Meshy plan:
 [get a Meshy API key](https://www.meshy.ai/developers/keys?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon).
 Tick **Meshy** under **AI Model Generation** in the sidebar, choose a **Model**, and paste the key.
+The models are Meshy 7.5 (the default, with the finest detail), Meshy 7.1, Meshy 6, and Meshy T3 Preview,
+which makes a clean low-poly mesh of mostly quads. The add-on imports T3 Preview models as FBX files, which keep the quads;
+GLB files split each quad into two triangles. If Blender's FBX importer add-on is turned off, it imports the GLB.
 On your own key, ask for a character "in an A-pose" or "in a T-pose" and Meshy generates it in that pose, ready to rig.
 
 #### World Labs

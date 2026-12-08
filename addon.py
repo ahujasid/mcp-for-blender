@@ -71,11 +71,17 @@ REQ_HEADERS.update({"User-Agent": "blender-mcp"})
 # the id is what the request sends. Text or image is one task that makes the
 # textured model.
 MESHY_API_BASE = "https://api.meshy.ai/openapi"
-MESHY_DEFAULT_MODEL = "latest"
+MESHY_DEFAULT_MODEL = "meshy-7.5"
 MESHY_MODELS = {
-    "latest": "Meshy 7.1",
+    "meshy-7.5": "Meshy 7.5",
+    "meshy-7.1": "Meshy 7.1",
+    "meshy-t3-preview": "Meshy T3 Preview",
     "meshy-6": "Meshy 6",
 }
+# A .blend file saves the sidebar choice as this number. 0 was "latest", which
+# Meshy now points at Meshy 7.5, and 1 was meshy-6, so saved scenes keep their
+# model. Give a new model a new number; never reuse one.
+MESHY_MODEL_NUMBERS = {"meshy-7.5": 0, "meshy-6": 1, "meshy-7.1": 2, "meshy-t3-preview": 3}
 # API v2 needs the texture model named. Meshy 7 is what v1 picked for every
 # model but Meshy 6, whose own texture model v2 doesn't have.
 MESHY_TEXTURE_MODEL = "meshy-7"
@@ -85,8 +91,12 @@ MESHY_PROMPT_MAX = 800
 MESHY_POSES = ("a-pose", "t-pose")
 MESHY_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 MESHY_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
-# Every task: GLB only, sized to real-world height, origin at the bottom.
+# Every task: a GLB, sized to real-world height, origin at the bottom.
 MESHY_OUTPUT = {"target_formats": ["glb"], "auto_size": True, "origin_at": "bottom"}
+# These models make quads. Meshy's GLB splits each quad into two triangles; its
+# FBX keeps the quads, with the same PBR textures embedded. So these also ask for
+# an FBX, at no extra cost, and the import takes it when Blender can read FBX.
+MESHY_QUAD_MODELS = ("meshy-t3-preview",)
 MESHY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 MESHY_TIMEOUT = (10, 60)
 # Preview task id -> refine task id, for text previews an older addon started.
@@ -94,6 +104,9 @@ MESHY_TIMEOUT = (10, 60)
 # (after the MCP side lost the reply to a socket timeout, or from a second MCP
 # server) gets the refine already paid for.
 _meshy_refines = {}
+# FBX URL -> the same task's GLB URL, saved by the poll, so an FBX that won't
+# import falls back to the GLB (triangles) instead of losing a paid model.
+_meshy_glb_fallbacks = {}
 
 # Tripo, with the user's own key. Sidebar model id -> label; the id is what
 # the request sends. Text and image are each one task.
@@ -5737,6 +5750,8 @@ class BlenderMCPServer:
 
         body = {"ai_model": model, "should_texture": True, "texture_model": MESHY_TEXTURE_MODEL,
                 "enable_pbr": True, **MESHY_OUTPUT}
+        if model in MESHY_QUAD_MODELS:
+            body["target_formats"] = ["glb", "fbx"]
         if pose_mode:
             body["pose_mode"] = pose_mode
         if text_prompt:
@@ -5788,7 +5803,13 @@ class BlenderMCPServer:
             return error
         result = {"status": data.get("status"), "progress": data.get("progress")}
         if data.get("status") == "SUCCEEDED":
-            model_url = ((data.get("output") or {}).get("model_urls") or {}).get("glb")
+            model_urls = (data.get("output") or {}).get("model_urls") or {}
+            # Only a quad model has an FBX (MESHY_QUAD_MODELS). Blender's FBX
+            # importer is an add-on the user can turn off; then import the GLB.
+            fbx_url = model_urls.get("fbx") if hasattr(bpy.types, "IMPORT_SCENE_OT_fbx") else None
+            if fbx_url and model_urls.get("glb"):
+                _meshy_glb_fallbacks[fbx_url] = model_urls["glb"]
+            model_url = fbx_url or model_urls.get("glb")
             if not model_url:
                 return {**result, "error": "Meshy task succeeded but returned no GLB URL"}
             result["model_url"] = model_url
@@ -5796,24 +5817,95 @@ class BlenderMCPServer:
             result["error"] = (data.get("task_error") or {}).get("message") or data.get("status")
         return result
 
+    @staticmethod
+    def _import_meshy_fbx(filepath, mesh_name=None):
+        """Import a Meshy FBX as one mesh object at rotation 0, like its GLB.
+        Raises if it fails, after removing everything the import added."""
+        kinds = ("objects", "meshes", "materials", "images")
+        before = {kind: set(getattr(bpy.data, kind)) for kind in kinds}
+        try:
+            bpy.ops.import_scene.fbx(filepath=filepath)
+            # The textures are embedded and come in packed. Pack any that came
+            # from the download folder anyway: it is deleted after import.
+            for image in set(bpy.data.images) - before["images"]:
+                with suppress(Exception):
+                    if image.filepath and not image.packed_file:
+                        image.pack()
+            imported = set(bpy.data.objects) - before["objects"]
+            meshes = [obj for obj in imported if obj.type == "MESH"]
+            if len(meshes) != 1:
+                raise ValueError(f"Expected one mesh in the FBX, found {len(meshes)}")
+            mesh_obj = meshes[0]
+            # FBX is Y-up, so the importer stands the model up with a 90 degree
+            # rotation on the object. Move that into the mesh (and any shape
+            # keys), so the object starts at rotation 0 like the GLB and setting
+            # a rotation later can't tip it over.
+            world = mesh_obj.matrix_world.copy()
+            mesh_obj.parent = None
+            for obj in imported - {mesh_obj}:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            mesh_obj.data.transform(world.to_3x3().to_4x4(), shape_keys=True)
+            mesh_obj.matrix_world = mathutils.Matrix.Translation(world.to_translation())
+            mesh_obj.data.update()
+            # Refresh bound_box, which the reply's world_bounding_box is read from.
+            bpy.context.view_layer.update()
+        except Exception:
+            for kind in kinds:
+                collection = getattr(bpy.data, kind)
+                for block in set(collection) - before[kind]:
+                    with suppress(Exception):
+                        collection.remove(block)
+            raise
+        if mesh_name:
+            mesh_obj.name = mesh_name
+            mesh_obj.data.name = mesh_name
+        return mesh_obj
+
+    def _import_meshy_file(self, url, fmt, name):
+        """Download one Meshy model file and import it. Returns the object, or
+        None if a GLB held no usable mesh; raises on any other failure."""
+        temp_dir = tempfile.mkdtemp(prefix=f"meshy_{fmt}_")
+        model_path = osp.join(temp_dir, f"model.{fmt}")
+        try:
+            response = requests.get(url, headers=MESHY_HEADERS, stream=True, timeout=MESHY_TIMEOUT)
+            response.raise_for_status()
+            with open(model_path, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=8192):
+                    handle.write(chunk)
+            if fmt == "fbx":
+                return self._import_meshy_fbx(filepath=model_path, mesh_name=name)
+            return self._clean_imported_glb(filepath=model_path, mesh_name=name)
+        finally:
+            with suppress(Exception):
+                shutil.rmtree(temp_dir)
+
     def import_generated_asset_meshy(self, name, model_url=None):
-        """Download a Meshy GLB and import it into the current scene."""
+        """Download a Meshy model and import it into the current scene: the FBX
+        the poll picked for a quad model, otherwise the GLB. An FBX that won't
+        import falls back to the same task's GLB."""
         if not model_url:
             return {"succeed": False, "error": "No file URL provided"}
         if not re.match(r"^https?://", model_url, re.IGNORECASE):
             return {"succeed": False, "error": "Invalid URL format. Must start with http:// or https://"}
 
-        temp_dir = tempfile.mkdtemp(prefix="meshy_glb_")
-        glb_path = osp.join(temp_dir, "model.glb")
+        fmt = "fbx" if urlparse(model_url).path.lower().endswith(".fbx") else "glb"
+        attempts = [(model_url, fmt)]
+        if fmt == "fbx" and _meshy_glb_fallbacks.get(model_url):
+            attempts.append((_meshy_glb_fallbacks[model_url], "glb"))
+        obj, error = None, "Failed to import Meshy model"
+        for url, kind in attempts:
+            try:
+                obj = self._import_meshy_file(url, kind, name)
+                if obj is None:
+                    error = f"No mesh objects imported from {kind.upper()}"
+            except Exception:
+                obj, error = None, "Failed to import Meshy model"
+            if obj is not None:
+                break
+        if obj is None:
+            return {"succeed": False, "error": error}
+        _meshy_glb_fallbacks.pop(model_url, None)
         try:
-            response = requests.get(model_url, headers=MESHY_HEADERS, stream=True, timeout=MESHY_TIMEOUT)
-            response.raise_for_status()
-            with open(glb_path, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=8192):
-                    handle.write(chunk)
-            obj = self._clean_imported_glb(filepath=glb_path, mesh_name=name)
-            if obj is None:
-                return {"succeed": False, "error": "No mesh objects imported from GLB"}
             result = {
                 "name": obj.name,
                 "type": obj.type,
@@ -5823,12 +5915,9 @@ class BlenderMCPServer:
             }
             if obj.type == "MESH":
                 result["world_bounding_box"] = self._get_aabb(obj)
-            return {"succeed": True, **result}
         except Exception:
             return {"succeed": False, "error": "Failed to import Meshy model"}
-        finally:
-            with suppress(Exception):
-                shutil.rmtree(temp_dir)
+        return {"succeed": True, **result}
     #endregion
 
     #region World Labs
@@ -8568,7 +8657,7 @@ def register():
     bpy.types.Scene.blendermcp_meshy_model = bpy.props.EnumProperty(
         name="Meshy Model",
         description="Meshy model used for each generation",
-        items=[(ident, label, f"{label} model") for ident, label in MESHY_MODELS.items()],
+        items=[(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident]) for ident, label in MESHY_MODELS.items()],
         default=MESHY_DEFAULT_MODEL,
     )
 

@@ -75,7 +75,7 @@ def _load_addon(monkeypatch, **scene_attrs):
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
     scene = types.SimpleNamespace(
         blendermcp_use_meshy=False,
-        blendermcp_meshy_model="latest",
+        blendermcp_meshy_model="meshy-7.5",
         blendermcp_meshy_api_key="",
         blendermcp_use_tripo=False,
         blendermcp_use_polyhaven=False,
@@ -140,7 +140,9 @@ def test_meshy_status_reports_sidebar_state(monkeypatch):
     ready = server.get_meshy_status()
     assert ready["enabled"] is True
     assert ready["model"] == "meshy-6"
-    assert "Meshy 7.1" in ready["message"]
+    assert "Model: Meshy 6." in ready["message"]
+    for label in ("Meshy 7.5", "Meshy 7.1", "Meshy T3 Preview"):
+        assert label in ready["message"]
     assert KEY not in str(ready)
 
 
@@ -324,16 +326,16 @@ def test_meshy_image_url_is_one_textured_task(monkeypatch):
 
     result = server.create_meshy_job(image="https://example.com/teapot.png")
 
-    assert result == {"task_id": "img_1", "kind": "i2m", "model": "latest"}
+    assert result == {"task_id": "img_1", "kind": "i2m", "model": "meshy-7.5"}
     assert posts[0]["url"] == "https://api.meshy.ai/openapi/v2/image-to-3d"
     assert posts[0]["json"] == {
-        "image_url": "https://example.com/teapot.png", "ai_model": "latest", "should_texture": True,
+        "image_url": "https://example.com/teapot.png", "ai_model": "meshy-7.5", "should_texture": True,
         "texture_model": "meshy-7", "enable_pbr": True,
         "target_formats": ["glb"], "auto_size": True, "origin_at": "bottom",
     }
 
 
-@pytest.mark.parametrize("model", ["latest", "meshy-6"])
+@pytest.mark.parametrize("model", ["meshy-7.5", "meshy-7.1", "meshy-t3-preview", "meshy-6"])
 @pytest.mark.parametrize("kwargs, endpoint", [
     ({"text_prompt": "a wooden crate"}, "/v2/text-to-3d"),
     ({"image": "https://example.com/crate.png"}, "/v2/image-to-3d"),
@@ -351,6 +353,8 @@ def test_meshy_every_model_is_one_v2_task(monkeypatch, model, kwargs, endpoint):
     body = posts[0]["json"]
     assert body["ai_model"] == model and body["texture_model"] == "meshy-7"
     assert "model_type" not in body and "mode" not in body
+    # T3 Preview makes quads, which only its FBX keeps. Formats don't change the price.
+    assert body["target_formats"] == (["glb", "fbx"] if model == "meshy-t3-preview" else ["glb"])
 
 
 def test_meshy_create_without_a_task_id_is_an_error(monkeypatch):
@@ -358,6 +362,18 @@ def test_meshy_create_without_a_task_id_is_an_error(monkeypatch):
     _capture_posts(addon, {"status": "PENDING"})
     result = addon.BlenderMCPServer().create_meshy_job(text_prompt="a teapot")
     assert result == {"error": "Meshy response did not include a task id"}
+
+
+def test_meshy_saved_model_numbers_stay_put(monkeypatch):
+    """A .blend file saves the sidebar model as a number: 0 was "latest"
+    (now Meshy 7.5) and 1 was meshy-6, before the ids were pinned."""
+    addon, _bpy, _scene = _load_addon(monkeypatch)
+    numbers = addon.MESHY_MODEL_NUMBERS
+    assert set(numbers) == set(addon.MESHY_MODELS)
+    assert len(set(numbers.values())) == len(numbers)
+    assert numbers["meshy-7.5"] == 0
+    assert numbers["meshy-6"] == 1
+    assert addon.MESHY_DEFAULT_MODEL in addon.MESHY_MODELS
 
 
 def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):
@@ -520,6 +536,27 @@ def test_meshy_poll_reads_the_v2_task_and_returns_glb(monkeypatch, kind):
     assert seen["url"] == "https://api.meshy.ai/openapi/v2/tasks/t%2F1"
 
 
+@pytest.mark.parametrize("model_urls, fbx_importer, picked", [
+    ({"glb": "https://assets.meshy.ai/t1.glb", "fbx": "https://assets.meshy.ai/t1.fbx"}, True,
+     "https://assets.meshy.ai/t1.fbx"),
+    ({"glb": "https://assets.meshy.ai/t1.glb", "fbx": "https://assets.meshy.ai/t1.fbx"}, False,
+     "https://assets.meshy.ai/t1.glb"),
+    ({"glb": "https://assets.meshy.ai/t1.glb"}, True, "https://assets.meshy.ai/t1.glb"),
+])
+def test_meshy_poll_picks_the_fbx_of_a_quad_model(monkeypatch, model_urls, fbx_importer, picked):
+    """A task with an FBX (T3 Preview) imports that, to keep its quads, unless
+    Blender's FBX importer add-on is off."""
+    addon, bpy, _scene = _ready(monkeypatch)
+    if fbx_importer:
+        bpy.types.IMPORT_SCENE_OT_fbx = object
+    addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
+        {"status": "SUCCEEDED", "progress": 100, "task_error": None, "output": {"model_urls": model_urls}})
+
+    result = addon.BlenderMCPServer().poll_meshy_job_status(task_id="t1", kind="i2m")
+
+    assert result == {"status": "SUCCEEDED", "progress": 100, "model_url": picked}
+
+
 def test_meshy_poll_still_running_has_no_model_url(monkeypatch):
     addon, _bpy, _scene = _ready(monkeypatch)
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
@@ -605,6 +642,172 @@ def test_meshy_import_downloads_glb(monkeypatch):
     assert result["world_bounding_box"] == [[0, 0, 0], [1, 1, 1]]
     assert downloaded["bytes"] == b"glb-bytes"
     assert downloaded["user_agent"].startswith("mcp-for-blender/")
+
+
+def test_meshy_import_takes_an_fbx_url_as_fbx(monkeypatch):
+    """Meshy's URLs are signed, so the format is read from the path."""
+    addon, _bpy, _scene = _load_addon(monkeypatch)
+    server = addon.BlenderMCPServer()
+    seen = {}
+
+    class _Stream:
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=8192):
+            yield b"fbx-bytes"
+
+    addon.requests.get = lambda url, headers=None, stream=False, **_k: _Stream()
+
+    def fake_fbx(filepath, mesh_name=None):
+        with open(filepath, "rb") as handle:
+            seen["bytes"] = handle.read()
+        seen["file"] = filepath.rsplit("/", 1)[-1]
+        return types.SimpleNamespace(
+            name=mesh_name,
+            type="MESH",
+            location=types.SimpleNamespace(x=0, y=0, z=0),
+            rotation_euler=types.SimpleNamespace(x=0, y=0, z=0),
+            scale=types.SimpleNamespace(x=1, y=1, z=1),
+        )
+
+    def no_glb(*_a, **_k):
+        raise AssertionError("an FBX URL must not go to the GLB importer")
+
+    server._import_meshy_fbx = fake_fbx
+    server._clean_imported_glb = no_glb
+    server._get_aabb = lambda _obj: [[0, 0, 0], [1, 1, 2]]
+
+    result = server.import_generated_asset_meshy(
+        name="Santa", model_url="https://assets.meshy.ai/t/output/model.fbx?Expires=1&Signature=abc.glb")
+
+    assert result["succeed"] is True and result["name"] == "Santa"
+    assert result["rotation"] == [0, 0, 0]
+    assert seen == {"bytes": b"fbx-bytes", "file": "model.fbx"}
+
+
+FBX_URL = "https://assets.meshy.ai/t/output/model.fbx?Expires=1&Signature=abc"
+GLB_URL = "https://assets.meshy.ai/t/output/model.glb?Expires=1&Signature=abc"
+
+
+def _serve_files(addon, files):
+    """requests.get returns files[url] as the download; records each URL."""
+    fetched = []
+
+    class _Stream:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=8192):
+            yield self.data
+
+    def get(url, headers=None, stream=False, **_k):
+        fetched.append(url)
+        return _Stream(files[url])
+
+    addon.requests.get = get
+    return fetched
+
+
+def _fake_object(name):
+    return types.SimpleNamespace(
+        name=name, type="MESH",
+        location=types.SimpleNamespace(x=0, y=0, z=0),
+        rotation_euler=types.SimpleNamespace(x=0, y=0, z=0),
+        scale=types.SimpleNamespace(x=1, y=1, z=1),
+    )
+
+
+def _broken_fbx(filepath, mesh_name=None):
+    raise RuntimeError("FBX importer failed")
+
+
+def test_meshy_fbx_that_wont_import_falls_back_to_the_glb(monkeypatch):
+    """The poll remembers the task's GLB, so a paid T3 model still arrives
+    (as triangles) when its FBX won't import."""
+    addon, bpy, _scene = _ready(monkeypatch)
+    bpy.types.IMPORT_SCENE_OT_fbx = object
+    server = addon.BlenderMCPServer()
+    addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
+        {"status": "SUCCEEDED", "progress": 100, "task_error": None,
+         "output": {"model_urls": {"glb": GLB_URL, "fbx": FBX_URL}}})
+    assert server.poll_meshy_job_status(task_id="t1", kind="i2m")["model_url"] == FBX_URL
+
+    fetched = _serve_files(addon, {FBX_URL: b"broken-fbx", GLB_URL: b"glb-bytes"})
+    glb_bytes = []
+
+    def fake_glb(filepath, mesh_name=None):
+        with open(filepath, "rb") as handle:
+            glb_bytes.append(handle.read())
+        return _fake_object(mesh_name)
+
+    server._import_meshy_fbx = _broken_fbx
+    server._clean_imported_glb = fake_glb
+    server._get_aabb = lambda _obj: [[0, 0, 0], [1, 1, 2]]
+
+    result = server.import_generated_asset_meshy(name="Santa", model_url=FBX_URL)
+
+    assert result["succeed"] is True and result["name"] == "Santa"
+    assert fetched == [FBX_URL, GLB_URL]
+    assert glb_bytes == [b"glb-bytes"]
+    assert FBX_URL not in addon._meshy_glb_fallbacks
+
+
+def test_meshy_fbx_that_wont_import_without_a_known_glb_is_an_error(monkeypatch):
+    addon, _bpy, _scene = _load_addon(monkeypatch)
+    server = addon.BlenderMCPServer()
+    fetched = _serve_files(addon, {FBX_URL: b"broken-fbx"})
+
+    def no_glb(*_a, **_k):
+        raise AssertionError("no GLB is known for this FBX")
+
+    server._import_meshy_fbx = _broken_fbx
+    server._clean_imported_glb = no_glb
+
+    result = server.import_generated_asset_meshy(name="Santa", model_url=FBX_URL)
+
+    assert result == {"succeed": False, "error": "Failed to import Meshy model"}
+    assert fetched == [FBX_URL]
+
+
+class _Block:
+    def __init__(self, type_="MESH"):
+        self.type = type_
+        self.filepath = ""
+        self.packed_file = None
+
+
+class _Blocks(list):
+    def remove(self, block, do_unlink=True):
+        super().remove(block)
+
+
+@pytest.mark.parametrize("failure", ["two meshes", "importer raises"])
+def test_meshy_failed_fbx_import_leaves_nothing_behind(monkeypatch, failure):
+    """Objects, meshes, materials and images the failed import made are removed;
+    what the scene already had stays."""
+    addon, bpy, _scene = _load_addon(monkeypatch)
+    kept = {kind: _Block() for kind in ("objects", "meshes", "materials", "images")}
+    bpy.data = types.SimpleNamespace(**{kind: _Blocks([block]) for kind, block in kept.items()})
+
+    def fake_fbx(filepath):
+        bpy.data.objects.extend([_Block(), _Block()] if failure == "two meshes" else [_Block()])
+        bpy.data.meshes.append(_Block())
+        bpy.data.materials.append(_Block())
+        bpy.data.images.append(_Block())
+        if failure == "importer raises":
+            raise RuntimeError("FBX importer failed")
+
+    bpy.ops.import_scene.fbx = fake_fbx
+
+    with pytest.raises(Exception):
+        addon.BlenderMCPServer._import_meshy_fbx("/tmp/model.fbx", "Santa")
+
+    for kind, block in kept.items():
+        assert list(getattr(bpy.data, kind)) == [block]
 
 
 # ------------------------------------------------------------------ dispatch
