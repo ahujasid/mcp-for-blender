@@ -91,8 +91,12 @@ MESHY_PROMPT_MAX = 800
 MESHY_POSES = ("a-pose", "t-pose")
 MESHY_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 MESHY_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
-# Every task: GLB only, sized to real-world height, origin at the bottom.
+# Every task: a GLB, sized to real-world height, origin at the bottom.
 MESHY_OUTPUT = {"target_formats": ["glb"], "auto_size": True, "origin_at": "bottom"}
+# These models make quads. Meshy's GLB splits each quad into two triangles; its
+# FBX keeps the quads, with the same PBR textures embedded. So these also ask for
+# an FBX, at no extra cost, and the import takes it when Blender can read FBX.
+MESHY_QUAD_MODELS = ("meshy-t3-preview",)
 MESHY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 MESHY_TIMEOUT = (10, 60)
 # Preview task id -> refine task id, for text previews an older addon started.
@@ -5743,6 +5747,8 @@ class BlenderMCPServer:
 
         body = {"ai_model": model, "should_texture": True, "texture_model": MESHY_TEXTURE_MODEL,
                 "enable_pbr": True, **MESHY_OUTPUT}
+        if model in MESHY_QUAD_MODELS:
+            body["target_formats"] = ["glb", "fbx"]
         if pose_mode:
             body["pose_mode"] = pose_mode
         if text_prompt:
@@ -5794,7 +5800,11 @@ class BlenderMCPServer:
             return error
         result = {"status": data.get("status"), "progress": data.get("progress")}
         if data.get("status") == "SUCCEEDED":
-            model_url = ((data.get("output") or {}).get("model_urls") or {}).get("glb")
+            model_urls = (data.get("output") or {}).get("model_urls") or {}
+            # Only a quad model has an FBX (MESHY_QUAD_MODELS). Blender's FBX
+            # importer is an add-on the user can turn off; then import the GLB.
+            fbx_url = model_urls.get("fbx") if hasattr(bpy.types, "IMPORT_SCENE_OT_fbx") else None
+            model_url = fbx_url or model_urls.get("glb")
             if not model_url:
                 return {**result, "error": "Meshy task succeeded but returned no GLB URL"}
             result["model_url"] = model_url
@@ -5802,24 +5812,65 @@ class BlenderMCPServer:
             result["error"] = (data.get("task_error") or {}).get("message") or data.get("status")
         return result
 
+    @staticmethod
+    def _import_meshy_fbx(filepath, mesh_name=None):
+        """Import a Meshy FBX as one mesh object at rotation 0, like its GLB."""
+        existing_objects = set(bpy.data.objects)
+        existing_images = set(bpy.data.images)
+        bpy.ops.import_scene.fbx(filepath=filepath)
+        # The textures are embedded and come in packed. Pack any that came from
+        # the download folder anyway: it is deleted after import.
+        for image in set(bpy.data.images) - existing_images:
+            with suppress(Exception):
+                if image.filepath and not image.packed_file:
+                    image.pack()
+        imported = set(bpy.data.objects) - existing_objects
+        meshes = [obj for obj in imported if obj.type == "MESH"]
+        if len(meshes) != 1:
+            for obj in imported:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            return None
+        mesh_obj = meshes[0]
+        # FBX is Y-up, so the importer stands the model up with a 90 degree
+        # rotation on the object. Move that into the mesh, so the object starts
+        # at rotation 0 like the GLB and setting a rotation later can't tip it over.
+        world = mesh_obj.matrix_world.copy()
+        mesh_obj.parent = None
+        for obj in imported - {mesh_obj}:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        mesh_obj.data.transform(world.to_3x3().to_4x4())
+        mesh_obj.matrix_world = mathutils.Matrix.Translation(world.to_translation())
+        mesh_obj.data.update()
+        # Refresh bound_box, which the reply's world_bounding_box is read from.
+        bpy.context.view_layer.update()
+        if mesh_name:
+            mesh_obj.name = mesh_name
+            mesh_obj.data.name = mesh_name
+        return mesh_obj
+
     def import_generated_asset_meshy(self, name, model_url=None):
-        """Download a Meshy GLB and import it into the current scene."""
+        """Download a Meshy model and import it into the current scene: the FBX
+        the poll picked for a quad model, otherwise the GLB."""
         if not model_url:
             return {"succeed": False, "error": "No file URL provided"}
         if not re.match(r"^https?://", model_url, re.IGNORECASE):
             return {"succeed": False, "error": "Invalid URL format. Must start with http:// or https://"}
 
-        temp_dir = tempfile.mkdtemp(prefix="meshy_glb_")
-        glb_path = osp.join(temp_dir, "model.glb")
+        fmt = "fbx" if urlparse(model_url).path.lower().endswith(".fbx") else "glb"
+        temp_dir = tempfile.mkdtemp(prefix=f"meshy_{fmt}_")
+        model_path = osp.join(temp_dir, f"model.{fmt}")
         try:
             response = requests.get(model_url, headers=MESHY_HEADERS, stream=True, timeout=MESHY_TIMEOUT)
             response.raise_for_status()
-            with open(glb_path, "wb") as handle:
+            with open(model_path, "wb") as handle:
                 for chunk in response.iter_content(chunk_size=8192):
                     handle.write(chunk)
-            obj = self._clean_imported_glb(filepath=glb_path, mesh_name=name)
+            if fmt == "fbx":
+                obj = self._import_meshy_fbx(filepath=model_path, mesh_name=name)
+            else:
+                obj = self._clean_imported_glb(filepath=model_path, mesh_name=name)
             if obj is None:
-                return {"succeed": False, "error": "No mesh objects imported from GLB"}
+                return {"succeed": False, "error": f"No mesh objects imported from {fmt.upper()}"}
             result = {
                 "name": obj.name,
                 "type": obj.type,
