@@ -176,6 +176,41 @@ MEDIA_DOWNLOAD_TIMEOUT = (10, 300)
 # finish reads its output, and the save that follows reuses it.
 _fal_results = {}
 
+# Kling AI (kling.ai / klingai.com) direct BYOK integration for generate_image
+# and generate_video. Inputs use raw Base64 (no data: URI prefix) or https URLs.
+MEDIA_PROVIDERS = [
+    ("fal", "fal.ai", "Use fal.ai (Nano Banana / H3 Max)"),
+    ("kling", "Kling AI", "Use Kling AI directly with a Kling API key (https://kling.ai/mcp)"),
+]
+KLING_DOMAINS = [
+    ("ai", ".ai (Global)", "Use the global Kling AI API (api-singapore.klingai.com)"),
+    ("com", ".com (China)", "Use the mainland China Kling AI API (api-beijing.klingai.com)"),
+]
+KLING_MCP_URL = "https://kling.ai/mcp"
+KLING_IMAGE_DEFAULT_MODEL = "kling-v2-1"
+KLING_IMAGE_MODELS = {
+    "kling-v2-1": "Kling Image V2.1",
+    "kling-v2": "Kling Image V2",
+    "kling-v1-5": "Kling Image V1.5",
+    "kling-v1": "Kling Image V1",
+}
+KLING_VIDEO_DEFAULT_MODEL = "kling-v2-1"
+KLING_VIDEO_MODELS = {
+    "kling-v2-6": "Kling Video V2.6",
+    "kling-v2-5-turbo": "Kling Video V2.5 Turbo",
+    "kling-v2-1": "Kling Video V2.1",
+    "kling-v2-1-master": "Kling Video V2.1 Master",
+    "kling-v1-6": "Kling Video V1.6",
+}
+KLING_ASPECT_RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"}
+KLING_ASPECT_ALIASES = {"5:4": "4:3", "4:5": "3:4"}
+KLING_RESOLUTION_MODES = {"480p": "std", "768p": "pro", "1080p": "pro"}
+KLING_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+KLING_TIMEOUT = (10, 60)
+# Finished Kling outputs by (media, task id), plus task_id -> media fallback lookup.
+_kling_results = {}
+_kling_task_media = {}
+
 # Set when the user disconnects so opening another blend file does not restart
 # the server behind their back. A manual connect or add-on reload clears it.
 _user_stopped_server = False
@@ -1305,6 +1340,28 @@ def tripo_endpoints(context=None, preferences=None):
         "keys": f"{portal}/keys",
     }
 
+
+def kling_endpoints(context=None, preferences=None):
+    """Resolve Kling AI API base and developer portal links for .ai (global) or .com (CN)."""
+    context = context or bpy.context
+    prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
+    domain = (getattr(prefs, "kling_domain", "ai") if prefs is not None else
+              getattr(context.scene, "blendermcp_kling_domain", "ai"))
+    domain = domain if domain in ("ai", "com") else "ai"
+    if domain == "com":
+        return {
+            "domain": "com",
+            "api": "https://api-beijing.klingai.com/v1",
+            "keys": "https://klingai.com/dev/api-key",
+            "mcp": "https://klingai.com/mcp",
+        }
+    return {
+        "domain": "ai",
+        "api": "https://api-singapore.klingai.com/v1",
+        "keys": "https://kling.ai/dev/api-key",
+        "mcp": KLING_MCP_URL,
+    }
+
 # Tencent Cloud exposes Hunyuan-to-3D through two different services depending on where the
 # account was created. Mainland accounts (cloud.tencent.com) use the AI3D 3.0 API. Tencent Cloud
 # International accounts (tencentcloud.com) use the "Hunyuan-to-3D (Professional)" service on the
@@ -1510,6 +1567,13 @@ class BlenderMCPServer:
             "blendermcp_fal_api_key",
             "fal_api_key",
             "BLENDERMCP_FAL_API_KEY",
+        )
+
+    def _get_kling_api_key(self):
+        return self._get_config_value(
+            "blendermcp_kling_api_key",
+            "kling_api_key",
+            "BLENDERMCP_KLING_API_KEY",
         )
 
     def _get_tripo_api_key(self):
@@ -6066,6 +6130,31 @@ class BlenderMCPServer:
     def _own_key_media_status(self, media):
         label, prop = PREMIUM_INTEGRATIONS[media]
         what = "Image" if media == "image" else "Video"
+        provider = media_provider(media)
+        if provider == "kling":
+            ep = kling_endpoints()
+            steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
+                     f"2. Under 3D Blockout to Video, check {label} and set Provider to Kling AI "
+                     f"3. Fill in the Kling AI API Key (from {ep['keys']}; see {ep['mcp']} for Kling MCP)")
+            if not getattr(bpy.context.scene, prop, False):
+                return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
+                    f"{what} generation (Kling AI) is turned off. To turn it on: {steps}. Or use MCP for "
+                    f"Blender Premium, which needs no key: {PREMIUM_PRICING_URL}?ref=mcp-media")}
+            if not self._get_kling_api_key():
+                return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
+                    f"{what} generation (Kling AI) is on, but the Kling AI API key is not given. "
+                    f"To fix it: {steps}.")}
+            if media == "image":
+                model = kling_image_model()
+                return {"enabled": True, "mode": "BYOK", "provider": "kling", "model": KLING_IMAGE_MODELS[model],
+                        "message": f"Image generation is on: {KLING_IMAGE_MODELS[model]} on your own Kling AI key."}
+            model = kling_video_model()
+            resolution = media_video_resolution()
+            return {"enabled": True, "mode": "BYOK", "provider": "kling", "model": KLING_VIDEO_MODELS[model],
+                    "resolution": resolution, "message": (
+                        f"Video generation is on: {KLING_VIDEO_MODELS[model]} on your own Kling AI key, "
+                        f"{resolution} unless asked otherwise.")}
+
         steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
                  f"2. Under 3D Blockout to Video, check {label} "
                  "3. Fill in the fal.ai API Key (from fal.ai/dashboard/keys)")
@@ -6083,6 +6172,124 @@ class BlenderMCPServer:
         resolution = media_video_resolution()
         return {"enabled": True, "mode": "BYOK", "model": "H3 Max", "resolution": resolution, "message": (
             f"Video generation is on: H3 Max on your own fal.ai key, {resolution} unless asked otherwise.")}
+
+    def _kling_request(self, method, url, body=None):
+        """(payload, None, status) on success, else (None, {"error": message}, status).
+        Messages come from fixed text or Kling's own error text, never the request."""
+        api_key = self._get_kling_api_key()
+        if not api_key:
+            return None, {"error": "Kling AI API key is not given"}, None
+        headers = {**KLING_HEADERS, "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        try:
+            response = requests.request(method, url, headers=headers, json=body, timeout=KLING_TIMEOUT)
+        except Exception:
+            return None, {"error": "Kling AI request failed. Check the internet connection and try again"}, None
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        if response.ok and isinstance(payload, dict):
+            code = payload.get("code")
+            if code in (None, 0):
+                return payload, None, response.status_code
+            detail = payload.get("message") or f"Kling AI returned error code {code}"
+            return None, {"error": str(detail)[:500]}, response.status_code
+        if response.status_code == 401:
+            return None, {"error": "Kling AI rejected the API key"}, 401
+        detail = kling_error_detail(payload) or f"Kling AI request failed with status {response.status_code}"
+        return None, {"error": detail}, response.status_code
+
+    def _kling_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None):
+        """Submit an image or video generation task directly to the Kling AI REST API."""
+        api_base = kling_endpoints()["api"]
+        if media == "image":
+            model = kling_image_model()
+            body = {"model_name": model, "prompt": prompt, "n": 1}
+            if images:
+                try:
+                    body["image"] = kling_image_input(images[0])
+                except (OSError, ValueError) as e:
+                    return {"error": str(e)}
+            mapped_ratio = kling_aspect_ratio(aspect_ratio)
+            if mapped_ratio:
+                body["aspect_ratio"] = mapped_ratio
+            data, error, _status = self._kling_request("POST", f"{api_base}/images/generations", body)
+            if error:
+                return error
+            task_id = (data.get("data") or {}).get("task_id")
+            if not task_id:
+                return {"error": "Kling AI response did not include a task id"}
+            _kling_task_media[str(task_id)] = "image"
+            return {"job_id": str(task_id), "kind": "klg", "model": KLING_IMAGE_MODELS[model]}
+
+        if not images:
+            return {"error": "Kling AI video generation needs at least one keyframe or reference image"}
+        model = kling_video_model()
+        resolution = resolution or media_video_resolution()
+        try:
+            encoded = [kling_image_input(img) for img in images[:2]]
+        except (OSError, ValueError) as e:
+            return {"error": str(e)}
+        body = {
+            "model_name": model,
+            "image": encoded[0],
+            "mode": KLING_RESOLUTION_MODES.get(resolution, "std"),
+            "duration": "5",
+        }
+        if len(encoded) >= 2:
+            body["image_tail"] = encoded[1]
+        if prompt:
+            body["prompt"] = prompt
+        data, error, _status = self._kling_request("POST", f"{api_base}/videos/image2video", body)
+        if error:
+            return error
+        task_id = (data.get("data") or {}).get("task_id")
+        if not task_id:
+            return {"error": "Kling AI response did not include a task id"}
+        _kling_task_media[str(task_id)] = "video"
+        return {"job_id": str(task_id), "kind": "klg", "model": KLING_VIDEO_MODELS[model], "resolution": resolution}
+
+    def _kling_poll_media_job(self, media, job_id):
+        """Poll a Kling AI image or video task."""
+        media_kind = media if media in ("image", "video") else _kling_task_media.get(str(job_id), "image")
+        path = "images/generations" if media_kind == "image" else "videos/image2video"
+        url = f"{kling_endpoints()['api']}/{path}/{quote(str(job_id), safe='')}"
+        data, error, _status = self._kling_request("GET", url)
+        if error:
+            return error
+        task = data.get("data") if isinstance(data.get("data"), dict) else {}
+        status = str(task.get("task_status") or "").lower()
+        if status == "submitted":
+            return {"status": "IN_QUEUE"}
+        if status == "processing":
+            return {"status": "IN_PROGRESS"}
+        if status == "failed":
+            msg = str(task.get("task_status_msg") or "").strip()
+            return {"status": "FAILED", "error": msg[:500] if msg else "Kling AI generation failed"}
+        if status != "succeed":
+            return {"status": "IN_PROGRESS"}
+        file = kling_output_file(task, media_kind)
+        if not file:
+            return {"status": "FAILED", "error": (
+                f"Kling AI finished without a{'n image' if media_kind == 'image' else ' video'}")}
+        _kling_results[(media_kind, str(job_id))] = file
+        return {"status": "COMPLETED"}
+
+    def _kling_save_media_result(self, media, job_id, name=None):
+        """Download a finished Kling AI output into the generated folder."""
+        media_kind = media if media in ("image", "video") else _kling_task_media.get(str(job_id), "image")
+        key = (media_kind, str(job_id))
+        file = _kling_results.get(key)
+        if not file:
+            poll = self._kling_poll_media_job(media_kind, job_id)
+            if poll.get("status") != "COMPLETED":
+                return {"succeed": False, "error": poll.get("error") or "Kling AI task is not completed yet"}
+            file = _kling_results.get(key)
+        if not file:
+            return {"succeed": False, "error": (
+                f"Kling AI finished without a{'n image' if media_kind == 'image' else ' video'}")}
+        model_label = KLING_IMAGE_MODELS[kling_image_model()] if media_kind == "image" else KLING_VIDEO_MODELS[kling_video_model()]
+        return finish_media_save(file, media_kind, name, model_label)
 
     def _fal_request(self, method, url, body=None):
         """(payload, None, status) on success, else (None, {"error": message}, status),
@@ -6127,10 +6334,16 @@ class BlenderMCPServer:
             return {"error": f"resolution must be one of {', '.join(FAL_VIDEO_RESOLUTIONS)}"}
         if media == "image" and not str(prompt or "").strip():
             return {"error": "An image needs a prompt"}
+        if premium_active():
+            if media == "video" and not video:
+                return {"error": "A video needs the layout video to follow"}
+            return premium_create_media_job(media, prompt, images, video, aspect_ratio, resolution)
+        if media_provider(media) == "kling":
+            if not self._get_kling_api_key():
+                return {"error": self._own_key_media_status(media)["message"]}
+            return self._kling_create_media_job(media, prompt, images, aspect_ratio, resolution)
         if media == "video" and not video:
             return {"error": "A video needs the layout video to follow"}
-        if premium_active():
-            return premium_create_media_job(media, prompt, images, video, aspect_ratio, resolution)
         if not self._get_fal_api_key():
             return {"error": self._own_key_media_status(media)["message"]}
         try:
@@ -6192,6 +6405,8 @@ class BlenderMCPServer:
             return {"error": "job_id is required"}
         if kind == "prm":
             return premium_poll_media_job(job_id)
+        if kind == "klg":
+            return self._kling_poll_media_job(media, job_id)
         if kind not in FAL_QUEUE_APPS:
             return {"error": f"Unknown job kind {kind!r}"}
         url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}/status"
@@ -6216,6 +6431,8 @@ class BlenderMCPServer:
             return {"succeed": False, "error": "job_id is required"}
         if kind == "prm":
             return premium_save_media(media, job_id, name)
+        if kind == "klg":
+            return self._kling_save_media_result(media, job_id, name)
         if kind not in FAL_QUEUE_APPS:
             return {"succeed": False, "error": f"Unknown job kind {kind!r}"}
         output, failure = self._fal_result(kind, job_id)
@@ -6297,9 +6514,65 @@ def upload_media(sources, kind, initiate):
     return urls
 
 
+def media_provider(media):
+    """Selected BYOK provider ('fal' or 'kling') for image or video generation."""
+    prop = "blendermcp_media_image_provider" if media == "image" else "blendermcp_media_video_provider"
+    provider = getattr(bpy.context.scene, prop, "fal")
+    return provider if provider in ("fal", "kling") else "fal"
+
+
 def fal_image_model():
     model = getattr(bpy.context.scene, "blendermcp_fal_image_model", FAL_IMAGE_DEFAULT_MODEL)
     return model if model in FAL_IMAGE_MODELS else FAL_IMAGE_DEFAULT_MODEL
+
+
+def kling_image_model():
+    model = getattr(bpy.context.scene, "blendermcp_kling_image_model", KLING_IMAGE_DEFAULT_MODEL)
+    return model if model in KLING_IMAGE_MODELS else KLING_IMAGE_DEFAULT_MODEL
+
+
+def kling_video_model():
+    model = getattr(bpy.context.scene, "blendermcp_kling_video_model", KLING_VIDEO_DEFAULT_MODEL)
+    return model if model in KLING_VIDEO_MODELS else KLING_VIDEO_DEFAULT_MODEL
+
+
+def kling_aspect_ratio(aspect_ratio):
+    if not aspect_ratio or aspect_ratio == "auto":
+        return None
+    if aspect_ratio in KLING_ASPECT_RATIOS:
+        return aspect_ratio
+    return KLING_ASPECT_ALIASES.get(aspect_ratio)
+
+
+def kling_image_input(source):
+    """Prepare one image for Kling AI: pass https URL through, or encode a local file as raw Base64."""
+    text = str(source or "").strip()
+    if re.match(r"^https?://", text, re.IGNORECASE):
+        return text
+    data, _mime = read_media_file(text, "image")
+    return base64.b64encode(data).decode("ascii")
+
+
+def kling_error_detail(payload):
+    """Kling AI's own error text when an HTTP request fails."""
+    if not isinstance(payload, dict):
+        return None
+    detail = payload.get("message") or payload.get("error") or payload.get("detail")
+    return str(detail)[:500] if detail else None
+
+
+def kling_output_file(task, media):
+    """Extract the first output URL from a succeeded Kling AI task object."""
+    if not isinstance(task, dict):
+        return None
+    result = task.get("task_result")
+    if not isinstance(result, dict):
+        return None
+    items = result.get("images" if media == "image" else "videos")
+    item = items[0] if isinstance(items, list) and items else None
+    if not isinstance(item, dict) or not item.get("url"):
+        return None
+    return {"url": item["url"]}
 
 
 def media_video_resolution():
@@ -7929,6 +8202,18 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
         default=""
     )
+    kling_domain: bpy.props.EnumProperty(
+        name="Kling AI Domain",
+        description="Kling AI API region; use an API key from the selected portal",
+        items=KLING_DOMAINS,
+        default="ai",
+    )
+    kling_api_key: bpy.props.StringProperty(
+        name="Kling AI API Key",
+        subtype="PASSWORD",
+        description="Persistent Kling AI API Key, for image and video generation (https://kling.ai/mcp)",
+        default=""
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -8003,6 +8288,13 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.separator()
             col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
+            col.separator()
+            col.prop(self, "kling_domain", text="Kling AI Domain", translate=False)
+            col.prop(self, "kling_api_key", text="Kling AI API Key (images, video)")
+            kling_ep = kling_endpoints(context, self)
+            row = col.row(align=True)
+            row.operator("wm.url_open", text="Get Kling API Key", icon='URL').url = kling_ep["keys"]
+            row.operator("wm.url_open", text="Kling MCP Docs", icon='URL').url = kling_ep["mcp"]
 
         layout.separator()
         layout.label(text="Persistent API Credentials:", icon='LOCKED')
@@ -8033,6 +8325,18 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         else:
             col.prop(scene, "blendermcp_fal_api_key", text="API Key")
         box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
+
+    def _draw_kling_key(self, box, col, scene, prefs):
+        if prefs:
+            col.prop(prefs, "kling_domain", text="Domain")
+            col.prop(prefs, "kling_api_key", text="API Key")
+        else:
+            col.prop(scene, "blendermcp_kling_domain", text="Domain")
+            col.prop(scene, "blendermcp_kling_api_key", text="API Key")
+        ep = kling_endpoints(bpy.context, prefs)
+        row = box.row(align=True)
+        row.operator("wm.url_open", text="Kling API keys", icon='URL').url = ep["keys"]
+        row.operator("wm.url_open", text="kling.ai/mcp", icon='URL').url = ep["mcp"]
 
     def draw(self, context):
         layout = self.layout
@@ -8193,16 +8497,30 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         layout.separator()
         layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
         use_image = getattr(scene, "blendermcp_use_fal_image", False)
-        sub = self._integration_header(layout, scene, "blendermcp_use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
+        use_video = getattr(scene, "blendermcp_use_fal_video", False)
+        img_provider = media_provider("image")
+        vid_provider = media_provider("video")
+        img_title = "Images (Kling AI)" if (not premium and img_provider == "kling") else "Images (Nano Banana)"
+        sub = self._integration_header(layout, scene, "blendermcp_use_fal_image", img_title, 'IMAGE_DATA')
         if sub and premium:
             sub.label(text=premium_cost_label("nano-banana-pro", "image"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_fal_image_model", text="Model")
-            self._draw_fal_key(sub, col, scene, prefs)
-        sub = self._integration_header(layout, scene, "blendermcp_use_fal_video", "Video (H3)", 'FILE_MOVIE')
+            col.prop(scene, "blendermcp_media_image_provider", text="Provider")
+            if img_provider == "kling":
+                col.prop(scene, "blendermcp_kling_image_model", text="Model")
+                self._draw_kling_key(sub, col, scene, prefs)
+            else:
+                col.prop(scene, "blendermcp_fal_image_model", text="Model")
+                self._draw_fal_key(sub, col, scene, prefs)
+        vid_title = "Video (Kling AI)" if (not premium and vid_provider == "kling") else "Video (H3)"
+        sub = self._integration_header(layout, scene, "blendermcp_use_fal_video", vid_title, 'FILE_MOVIE')
         if sub:
             col = sub.column(align=True)
+            if not premium:
+                col.prop(scene, "blendermcp_media_video_provider", text="Provider")
+                if vid_provider == "kling":
+                    col.prop(scene, "blendermcp_kling_video_model", text="Model")
             # A label of its own, since "Resolution" doesn't fit beside the menu.
             row = col.row(align=True)
             row.label(text="Resolution")
@@ -8210,10 +8528,13 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             if premium:
                 credits = premium_video_credits().get(media_video_resolution())
                 col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
-            elif not use_image:
-                # One key serves both, so it's shown once.
+            elif vid_provider == "kling":
+                if not (use_image and img_provider == "kling"):
+                    self._draw_kling_key(sub, col, scene, prefs)
+            elif not (use_image and img_provider == "fal"):
+                # One key serves both fal services, so show it once.
                 self._draw_fal_key(sub, col, scene, prefs)
-        if use_image or getattr(scene, "blendermcp_use_fal_video", False):
+        if use_image or use_video:
             layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
 
         # Community section
@@ -8722,6 +9043,48 @@ def register():
         default="",
     )
 
+    bpy.types.Scene.blendermcp_media_image_provider = bpy.props.EnumProperty(
+        name="Image Provider",
+        description="Provider used for image generation with your own API key",
+        items=MEDIA_PROVIDERS,
+        default="fal",
+    )
+
+    bpy.types.Scene.blendermcp_media_video_provider = bpy.props.EnumProperty(
+        name="Video Provider",
+        description="Provider used for video generation with your own API key",
+        items=MEDIA_PROVIDERS,
+        default="fal",
+    )
+
+    bpy.types.Scene.blendermcp_kling_domain = bpy.props.EnumProperty(
+        name="Kling AI Domain",
+        description="Kling AI API region; use an API key from the selected portal",
+        items=KLING_DOMAINS,
+        default="ai",
+    )
+
+    bpy.types.Scene.blendermcp_kling_image_model = bpy.props.EnumProperty(
+        name="Kling Image Model",
+        description="Kling AI image generation model",
+        items=[(ident, label, f"{label} on Kling AI") for ident, label in KLING_IMAGE_MODELS.items()],
+        default=KLING_IMAGE_DEFAULT_MODEL,
+    )
+
+    bpy.types.Scene.blendermcp_kling_video_model = bpy.props.EnumProperty(
+        name="Kling Video Model",
+        description="Kling AI video generation model",
+        items=[(ident, label, f"{label} on Kling AI") for ident, label in KLING_VIDEO_MODELS.items()],
+        default=KLING_VIDEO_DEFAULT_MODEL,
+    )
+
+    bpy.types.Scene.blendermcp_kling_api_key = bpy.props.StringProperty(
+        name="Kling AI API Key",
+        subtype="PASSWORD",
+        description="API Key provided by Kling AI (https://kling.ai/dev/api-key)",
+        default="",
+    )
+
     bpy.types.Scene.blendermcp_use_polypizza = bpy.props.BoolProperty(
         name="Use Poly Pizza",
         description="Enable Poly Pizza asset integration",
@@ -8805,6 +9168,12 @@ def unregister():
     del bpy.types.Scene.blendermcp_fal_image_model
     del bpy.types.Scene.blendermcp_fal_video_resolution
     del bpy.types.Scene.blendermcp_fal_api_key
+    del bpy.types.Scene.blendermcp_media_image_provider
+    del bpy.types.Scene.blendermcp_media_video_provider
+    del bpy.types.Scene.blendermcp_kling_domain
+    del bpy.types.Scene.blendermcp_kling_image_model
+    del bpy.types.Scene.blendermcp_kling_video_model
+    del bpy.types.Scene.blendermcp_kling_api_key
     del bpy.types.Scene.blendermcp_use_polypizza
     del bpy.types.Scene.blendermcp_polypizza_api_key
     del bpy.types.Scene.blendermcp_use_hunyuan3d
