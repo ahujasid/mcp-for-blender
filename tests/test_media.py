@@ -24,10 +24,17 @@ MP4 = b"\x00\x00\x00\x20ftypisom" + b"\x00" * 16
 
 def _load_addon(monkeypatch, **scene_attrs):
     monkeypatch.delenv("BLENDERMCP_FAL_API_KEY", raising=False)
+    monkeypatch.delenv("BLENDERMCP_KLING_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
     scene = types.SimpleNamespace(
         blendermcp_use_fal_image=False,
         blendermcp_use_fal_video=False,
+        blendermcp_media_image_provider="fal",
+        blendermcp_media_video_provider="fal",
+        blendermcp_kling_domain="ai",
+        blendermcp_kling_image_model="kling-v2-1",
+        blendermcp_kling_video_model="kling-v2-1",
+        blendermcp_kling_api_key="",
         blendermcp_fal_image_model="nano-banana-pro",
         blendermcp_fal_video_resolution="480p",
         blendermcp_fal_api_key="",
@@ -47,6 +54,8 @@ def _load_addon(monkeypatch, **scene_attrs):
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
     addon._fal_results.clear()
+    addon._kling_results.clear()
+    addon._kling_task_media.clear()
     return addon, bpy, scene
 
 
@@ -634,3 +643,161 @@ def test_addon_status_lists_media(monkeypatch):
 
     assert server._integrations(Blender(), [])["media"] == {"image": "on", "video": "off"}
     assert server._integrations(Blender(), ["video"])["media"] == {"image": "on", "video": "on (Premium)"}
+
+
+# ------------------------------------------------------------------ Kling AI
+
+KLING_KEY = "kling-super-secret-key"
+
+
+def test_kling_status_and_domains(monkeypatch):
+    addon, _bpy, scene = _load_addon(
+        monkeypatch,
+        blendermcp_media_image_provider="kling",
+        blendermcp_media_video_provider="kling",
+    )
+    server = addon.BlenderMCPServer()
+    off = server.get_media_status()
+    assert off["image"]["enabled"] is False and off["image"]["provider"] == "kling"
+    assert "https://kling.ai/mcp" in off["image"]["message"]
+
+    scene.blendermcp_use_fal_image = scene.blendermcp_use_fal_video = True
+    no_key = server.get_media_status()
+    assert no_key["video"]["enabled"] is False and "API key" in no_key["video"]["message"]
+
+    scene.blendermcp_kling_api_key = KLING_KEY
+    scene.blendermcp_kling_domain = "com"
+    scene.blendermcp_kling_image_model = "kling-v2"
+    scene.blendermcp_kling_video_model = "kling-v2-6"
+    scene.blendermcp_fal_video_resolution = "768p"
+    ready = server.get_media_status()
+    assert ready["image"]["enabled"] and ready["image"]["provider"] == "kling"
+    assert ready["image"]["model"] == "Kling Image V2"
+    assert ready["video"]["enabled"] and ready["video"]["model"] == "Kling Video V2.6"
+    assert addon.kling_endpoints()["api"] == "https://api-beijing.klingai.com/v1"
+
+
+def test_kling_image_generation_flow_and_key_privacy(monkeypatch, tmp_path):
+    import base64
+
+    addon, bpy, _scene = _load_addon(
+        monkeypatch,
+        blendermcp_use_fal_image=True,
+        blendermcp_media_image_provider="kling",
+        blendermcp_kling_api_key=KLING_KEY,
+    )
+    bpy.data.filepath = str(tmp_path / "scene.blend")
+    calls = []
+    cam = _file(tmp_path, "cam.png", PNG)
+
+    def request(method, url, headers=None, json=None, **kwargs):
+        calls.append({"method": method, "url": url, "headers": headers or {}, "json": json})
+        if method == "POST":
+            return _JsonResponse({"code": 0, "data": {"task_id": "kt_img_1"}})
+        n = sum(1 for c in calls if c["method"] == "GET")
+        if n == 1:
+            return _JsonResponse({"code": 0, "data": {"task_status": "submitted"}})
+        if n == 2:
+            return _JsonResponse({"code": 0, "data": {"task_status": "processing"}})
+        return _JsonResponse({
+            "code": 0,
+            "data": {"task_status": "succeed", "task_result": {"images": [{"url": "https://cdn.klingai.com/out.png"}]}},
+        })
+
+    addon.requests.request = request
+    addon.requests.get = lambda url, **_k: _Download(PNG)
+    server = addon.BlenderMCPServer()
+
+    created = server.create_media_job(
+        media="image", prompt="cyberpunk alley", images=[cam], aspect_ratio="16:9")
+    assert created == {"job_id": "kt_img_1", "kind": "klg", "model": "Kling Image V2.1"}
+    assert calls[0]["url"] == "https://api-singapore.klingai.com/v1/images/generations"
+    assert calls[0]["headers"]["Authorization"] == f"Bearer {KLING_KEY}"
+    assert calls[0]["json"]["image"] == base64.b64encode(PNG).decode("ascii")
+    assert not calls[0]["json"]["image"].startswith("data:")
+
+    assert server.poll_media_job(media="image", job_id="kt_img_1", kind="klg") == {"status": "IN_QUEUE"}
+    assert server.poll_media_job(media="image", job_id="kt_img_1", kind="klg") == {"status": "IN_PROGRESS"}
+    assert server.poll_media_job(media="image", job_id="kt_img_1", kind="klg") == {"status": "COMPLETED"}
+
+    saved = server.save_media_result(media="image", job_id="kt_img_1", kind="klg", name="Alley Shot")
+    assert saved["succeed"] is True and saved["model"] == "Kling Image V2.1"
+    assert (tmp_path / "generated" / "Alley_Shot.png").read_bytes() == PNG
+
+    addon.requests.request = lambda *_a, **_kw: _JsonResponse({"message": "bad key"}, 401)
+    bad = server.create_media_job(media="image", prompt="x")
+    assert bad == {"error": "Kling AI rejected the API key"} and KLING_KEY not in str(bad)
+
+
+def test_kling_video_keyframes_and_cn_domain(monkeypatch, tmp_path):
+    import base64
+
+    addon, bpy, _scene = _load_addon(
+        monkeypatch,
+        blendermcp_use_fal_video=True,
+        blendermcp_media_video_provider="kling",
+        blendermcp_kling_domain="com",
+        blendermcp_kling_video_model="kling-v2-6",
+        blendermcp_kling_api_key=KLING_KEY,
+    )
+    bpy.data.filepath = str(tmp_path / "shot.blend")
+    calls = []
+    kf1 = _file(tmp_path, "start.png", PNG)
+    kf2 = _file(tmp_path, "end.png", PNG + b"!")
+
+    def request(method, url, headers=None, json=None, **kwargs):
+        calls.append((method, url, json))
+        if method == "POST":
+            return _JsonResponse({"code": 0, "data": {"task_id": "kt_vid_1"}})
+        return _JsonResponse({
+            "code": 0,
+            "data": {"task_status": "succeed", "task_result": {"videos": [{"url": "https://cdn.klingai.com/out.mp4"}]}},
+        })
+
+    addon.requests.request = request
+    addon.requests.get = lambda url, **_k: _Download(MP4)
+    server = addon.BlenderMCPServer()
+
+    created = server.create_media_job(
+        media="video", prompt="smooth dolly push", images=[kf1, kf2], resolution="768p")
+    assert created == {"job_id": "kt_vid_1", "kind": "klg", "model": "Kling Video V2.6", "resolution": "768p"}
+    assert calls[0][1] == "https://api-beijing.klingai.com/v1/videos/image2video"
+    assert calls[0][2]["image"] == base64.b64encode(PNG).decode("ascii")
+    assert calls[0][2]["image_tail"] == base64.b64encode(PNG + b"!").decode("ascii")
+    assert calls[0][2]["mode"] == "pro"
+
+    assert server.poll_media_job(media="video", job_id="kt_vid_1", kind="klg") == {"status": "COMPLETED"}
+    saved = server.save_media_result(media="video", job_id="kt_vid_1", kind="klg", name="Dolly")
+    assert saved["succeed"] is True and saved["path"].endswith("Dolly.mp4")
+
+
+def test_generate_video_with_kling_captures_camera_keyframes(monkeypatch, tmp_path):
+    captured = []
+
+    def capture(frame=None):
+        p = str(tmp_path / f"cam_{frame}.png")
+        with open(p, "wb") as f:
+            f.write(PNG)
+        captured.append((frame, p))
+        return p
+
+    send = FakeAddon({
+        "create_media_job": {"job_id": "kv1", "kind": "klg"},
+        "poll_media_job": {"status": "IN_PROGRESS"},
+    })
+    server = _tool_env(monkeypatch, send, {"video": {"enabled": True, "mode": "BYOK", "provider": "kling"}})
+    monkeypatch.setattr(server, "_capture_camera_frame", capture)
+    monkeypatch.setattr(server, "premium_hint_once", lambda *_a: "")
+
+    reply = asyncio.run(server.generate_video(
+        _Ctx(), prompt="orbit camera", frame_start=1, frame_end=48, resolution="768p", wait_seconds=10))
+    assert captured[0][0] == 1 and captured[1][0] == 48
+    assert not os.path.exists(captured[0][1]) and not os.path.exists(captured[1][1])
+    assert send.calls[0] == ("create_media_job", {
+        "media": "video",
+        "name": "OrbitCamera",
+        "prompt": "orbit camera",
+        "images": [captured[0][1], captured[1][1]],
+        "resolution": "768p",
+    })
+    assert 'generate_video(job="video:klg:kv1", name="OrbitCamera")' in reply
