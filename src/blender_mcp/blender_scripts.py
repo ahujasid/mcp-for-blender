@@ -142,11 +142,35 @@ def weights(obj):
     if arm is None:
         return None
     deform = {b.name for b in arm.data.bones if b.use_deform}
-    groups = {g.index for g in obj.vertex_groups if g.name in deform}
-    unweighted = sum(1 for v in obj.data.vertices if not any(g.group in groups and g.weight > 0 for g in v.groups))
-    missing = sorted(deform - {g.name for g in obj.vertex_groups})
-    return (f"{unweighted} of {len(obj.data.vertices)} verts unweighted by {arm.name}"
-            + (f"; deform bones with no group: {', '.join(missing[:10])}" + ("..." if len(missing) > 10 else "") if missing else ""))
+    index_name = {g.index: g.name for g in obj.vertex_groups if g.name in deform}
+    used = set()
+    unweighted = over4 = unnormalized = 0
+    for v in obj.data.vertices:
+        ws = [g for g in v.groups if g.group in index_name and g.weight > 0]
+        if not ws:
+            unweighted += 1
+            continue
+        used.update(index_name[g.group] for g in ws)
+        if len(ws) > 4:
+            over4 += 1
+        if abs(sum(g.weight for g in ws) - 1.0) > 0.01:
+            unnormalized += 1
+    def names(items):
+        items = sorted(items)
+        return ", ".join(items[:10]) + ("..." if len(items) > 10 else "")
+    grouped = set(index_name.values())
+    missing = deform - {g.name for g in obj.vertex_groups}
+    empty = grouped - used
+    out = f"{unweighted} of {len(obj.data.vertices)} verts unweighted by {arm.name}"
+    if over4:
+        out += f"; {over4} verts with more than 4 bones (game engines keep 4)"
+    if unnormalized:
+        out += f"; {unnormalized} verts whose weights don't sum to 1"
+    if missing:
+        out += f"; deform bones with no group: {names(missing)}"
+    if empty:
+        out += f"; deform bones whose group moves no vertex: {names(empty)}"
+    return out
 
 lines = []
 total = 0
