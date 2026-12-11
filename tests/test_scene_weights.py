@@ -53,3 +53,22 @@ def test_reports_game_engine_problems():
 def test_no_armature_gives_nothing():
     weights = _weights_fn()
     assert weights(NS(modifiers=[], vertex_groups=[], data=NS(vertices=[]))) is None
+
+
+def test_reports_a_bone_that_moves_far_less_than_its_mirror_twin():
+    """A real case: a Tripo warrior's left thigh moved 6 verts, the right one 37; the leg tore when walking."""
+    weights = _weights_fn()
+    bones = {n: True for n in ("Hips", "thigh.L", "thigh.R", "mixamorig:LeftArm", "mixamorig:RightArm")}
+    verts = [{"Hips": 0.5, "thigh.L": 0.5}] * 6 + [{"Hips": 0.5, "thigh.R": 0.5}] * 37
+    verts += [{"mixamorig:LeftArm": 1.0}] * 20 + [{"mixamorig:RightArm": 1.0}] * 18  # close enough: fine
+    obj = _mesh(bones, list(bones), verts)
+    out = weights(obj)
+    assert "bones moving under a third of their mirror twin's verts: thigh.L 6 vs thigh.R 37" in out
+    assert "LeftArm" not in out and "RightArm" not in out
+
+
+def test_small_twins_are_not_compared():
+    weights = _weights_fn()
+    bones = {"eye.L": True, "eye.R": True}
+    obj = _mesh(bones, list(bones), [{"eye.L": 1.0}] + [{"eye.R": 1.0}] * 15)
+    assert weights(obj) == "0 of 16 verts unweighted by Armature"

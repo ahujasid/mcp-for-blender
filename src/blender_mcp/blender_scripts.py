@@ -143,14 +143,15 @@ def weights(obj):
         return None
     deform = {b.name for b in arm.data.bones if b.use_deform}
     index_name = {g.index: g.name for g in obj.vertex_groups if g.name in deform}
-    used = set()
+    moved = {}
     unweighted = over4 = unnormalized = 0
     for v in obj.data.vertices:
         ws = [g for g in v.groups if g.group in index_name and g.weight > 0]
         if not ws:
             unweighted += 1
             continue
-        used.update(index_name[g.group] for g in ws)
+        for g in ws:
+            moved[index_name[g.group]] = moved.get(index_name[g.group], 0) + 1
         if len(ws) > 4:
             over4 += 1
         if abs(sum(g.weight for g in ws) - 1.0) > 0.01:
@@ -160,7 +161,21 @@ def weights(obj):
         return ", ".join(items[:10]) + ("..." if len(items) > 10 else "")
     grouped = set(index_name.values())
     missing = deform - {g.name for g in obj.vertex_groups}
-    empty = grouped - used
+    empty = grouped - set(moved)
+    def twin(name):
+        for a, b in ((".L", ".R"), ("_L", "_R"), (".l", ".r"), ("_l", "_r"), ("Left", "Right"), ("left", "right")):
+            for x, y in ((a, b), (b, a)):
+                if name.endswith(x):
+                    return name[: -len(x)] + y
+                if x in ("Left", "Right", "left", "right") and x in name:
+                    return name.replace(x, y, 1)
+        return None
+    lopsided = []
+    for name, n in moved.items():
+        other = twin(name)
+        m = moved.get(other, 0) if other in deform else None
+        if m is not None and m >= 20 and n * 3 < m:
+            lopsided.append(f"{name} {n} vs {other} {m}")
     out = f"{unweighted} of {len(obj.data.vertices)} verts unweighted by {arm.name}"
     if over4:
         out += f"; {over4} verts with more than 4 bones (game engines keep 4)"
@@ -170,6 +185,8 @@ def weights(obj):
         out += f"; deform bones with no group: {names(missing)}"
     if empty:
         out += f"; deform bones whose group moves no vertex: {names(empty)}"
+    if lopsided:
+        out += f"; bones moving under a third of their mirror twin's verts: {names(lopsided)}"
     return out
 
 lines = []
