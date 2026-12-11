@@ -685,7 +685,9 @@ async def get_scene_info(
       contents: children (count), hidden, details (faces, bones or light power), materials,
         modifiers, animation
       health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts,
-        poles), weights (vertices no deform bone moves, deform bones with no vertex group)
+        poles), weights (vertices no deform bone moves, vertices with more than 4 bones or
+        weights not summing to 1, deform bones with no vertex group or an empty one, and
+        left/right bones moving under a third of their mirror twin's vertices)
       settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and
         unit scale
     - query: Name filter across all objects.
