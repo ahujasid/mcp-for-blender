@@ -657,7 +657,7 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as twelve tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as thirteen tools:
 
 | Tool | What it's for |
 |---|---|
@@ -668,8 +668,9 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `generate_gaussian_world` | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
+| `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
 | `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
-| `get_addon_status` | Blender version, addon version, and which libraries and generators are switched on |
+| `get_addon_status` | Blender version, addon version, and which libraries, generators and renderers are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
 
 #### Hunyuan3D on Tencent Cloud (Official API mode)
@@ -740,6 +741,32 @@ On your own key, images use the sidebar's model, Nano Banana Pro (default) or Na
 about $0.75-$1.25 at 480p (fal's H3 price: $0.50 a request plus $0.05 a second, 5 seconds minimum).
 Tick **Images (Nano Banana)** and **Video (H3)** under **3D Blockout to Video** in the sidebar, pick a **Resolution**,
 and paste the key.
+
+#### RenderBoy
+
+[RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
+RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click
+**Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
+seconds, with no key to copy. The sidebar then shows your credit beside RenderBoy's name (kept up to date while the
+panel is open), the render in progress (with its job page and **Cancel**) or the last render's result, then **Add
+credit** and **Disconnect** (its tooltip names the account). Each render is one row: its .blend's name on the left
+(shortened in its middle when the sidebar is narrow) and where it is on the right: Preparing, Uploading 45%, Storing,
+Starting, 12/240 while it renders, Stopping, Done, Cancelled, Failed, Spend limit or No credit. Hover or click it for
+the whole name, the frames and the cost; a render that fails says why on the line underneath, with the fix in its
+tooltip.
+
+Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
+confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.
+`render_cloud` saves a copy of the scene, then packs its files, bakes its simulations and removes the addon's API
+keys from that copy in a background Blender, and uploads it; your open file is not changed. It waits for the render,
+and when it ends downloads every frame (and the video, when the scene's output is a movie) into a `renders/<job id>`
+folder next to the .blend and opens the video, or else the first frame, in an Image Editor (one already open, else
+half of the 3D View), fitted to it; a render opened this way is left out of the next upload. A long render returns a handle the AI passes back to keep waiting, and asking
+again for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
+renders Cycles only.
+
+The token is kept in the add-on preferences only, never in a .blend. For headless setups, set
+`BLENDERMCP_RENDERBOY_TOKEN` to a token made on RenderBoy's Settings page.
 
 #### Poly Haven
 
@@ -848,6 +875,7 @@ You can store these values there so they survive Blender restarts:
 - Tripo API Key
 - World Labs API Key
 - fal.ai API Key (images and video)
+- RenderBoy token (set for you by **Connect RenderBoy**)
 
 For headless setups or CI, credentials can also be injected by environment variables:
 
@@ -863,6 +891,7 @@ For headless setups or CI, credentials can also be injected by environment varia
 | `BLENDERMCP_TRIPO_API_KEY` |
 | `BLENDERMCP_WORLDLABS_API_KEY` |
 | `BLENDERMCP_FAL_API_KEY` |
+| `BLENDERMCP_RENDERBOY_TOKEN` |
 
 Hyper3D with your own key uses the `Gen-2.5-Medium` tier on both the main-site
 and fal.ai paths. The free trial key is available only in main-site mode; fal.ai

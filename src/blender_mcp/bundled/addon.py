@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 19
+ADDON_PROTOCOL_VERSION = 20
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -1829,6 +1829,7 @@ class BlenderMCPServer:
             "get_tripo_status": self.get_tripo_status,
             "get_meshy_status": self.get_meshy_status,
             "get_worldlabs_status": self.get_worldlabs_status,
+            "get_renderboy_status": get_renderboy_status,
             "export_scene": self.export_scene,
             # Images and video route by mode themselves, and a job finishes
             # where it started (Premium or the user's key) whatever the mode now.
@@ -1916,6 +1917,10 @@ class BlenderMCPServer:
                 "poll_worldlabs_job": self.poll_worldlabs_job,
                 "import_worldlabs_world": self.import_worldlabs_world,
             })
+
+        # RenderBoy renders on the person's own RenderBoy account, never through Premium.
+        if getattr(bpy.context.scene, "blendermcp_use_renderboy", False):
+            handlers.update(renderboy_handlers())
 
         handler = handlers.get(cmd_type)
         if handler:
@@ -7803,6 +7808,1833 @@ PREMIUM_CLASSES = (
 )
 #endregion
 
+#region RenderBoy
+# Render the open scene with Cycles on RenderBoy's cloud GPUs, paid from the
+# person's own RenderBoy credit (https://renderboy.dev).
+#
+# Connect signs in with the OAuth 2.0 device authorization grant (RFC 8628):
+# the browser shows a code to approve, and the add-on gets a token for
+# RenderBoy's REST API. The token lives in the add-on preferences (or
+# BLENDERMCP_RENDERBOY_TOKEN), never on a Scene, where it would be saved inside
+# every .blend, the one uploaded for rendering included.
+#
+# Nothing here holds Blender's main thread on the network: the sign-in polls
+# from a timer with each request on a worker thread, and the upload, the job's
+# long poll and the downloads run on worker threads. The socket commands only
+# start them or read where they are, and the MCP server does the waiting.
+RENDERBOY_API_URL_DEFAULT = "https://api.renderboy.dev"
+RENDERBOY_SITE_URL = "https://renderboy.dev"
+RENDERBOY_CREDIT_URL = RENDERBOY_SITE_URL + "/credits"
+RENDERBOY_CLIENT_ID = "mcp-for-blender"
+RENDERBOY_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+RENDERBOY_DEVICE_AUTHORIZATION_PATH = "/oauth/device_authorization"
+RENDERBOY_TOKEN_PATH = "/oauth/token"
+RENDERBOY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+RENDERBOY_TIMEOUT = (10, 60)
+RENDERBOY_PUT_TIMEOUT = (10, 600)
+# The farm opens files saved by Blender 5.2 or older.
+RENDERBOY_MAX_BLENDER = (5, 2)
+RENDERBOY_FINAL_STATES = ("done", "failed", "cancelled")
+# GET /v1/jobs/{id} waits up to 50 s for a change.
+RENDERBOY_WAIT_SECONDS = 50
+# PUTs of the file before giving up: each after POST /v1/uploads gave a fresh link.
+RENDERBOY_UPLOAD_ROUNDS = 3
+# How long RenderBoy may take to store an arrived file before the render is given up.
+RENDERBOY_STORE_TIMEOUT = 1800
+RENDERBOY_PREPARE_TIMEOUT = 3600
+RENDERBOY_JOB_ID = re.compile(r"^job_[0-9A-Za-z]+$")
+RENDERBOY_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+RENDERBOY_SUBMISSION_PREFIX = "rbsub_"
+# The add-on's own Scene properties that hold credentials (API keys, secrets,
+# the Hyper3D trial key), stripped from the copy that is uploaded.
+RENDERBOY_SECRET_PROPERTY = r"^blendermcp_\w*(key|secret|token|password|license)"
+RENDERBOY_TRANSIENT_ERRORS = ("NETWORK_ERROR", "BAD_RESPONSE", "INTERNAL_ERROR", "BACKEND_UNAVAILABLE",
+                              "RATE_LIMITED")
+
+_renderboy_lock = threading.Lock()
+_renderboy_stop = threading.Event()
+# The account as /v1/me last answered (email, credit_usd, add_credit_url), or
+# {"signed_out": True} once RenderBoy refused the token.
+_renderboy_account = {}
+_renderboy_login = None
+_renderboy_jobs = {}          # job id -> RenderBoy's latest answer for it
+_renderboy_job_errors = {}    # job id -> the error that stopped following it
+_renderboy_followers = {}     # job id -> the thread long-polling it
+_renderboy_submissions = {}   # submission id -> how far its preparing and upload got
+_renderboy_keys = {}          # idempotency key -> submission id
+_renderboy_fetches = {}       # job id -> its download
+_renderboy_threads = set()
+# The last render's failure or refusal, for the panel: {"error": {code, message,
+# fix}, "job_id": the job it stopped, if any}.
+_renderboy_last_error = {}
+# "epoch" counts the accounts this session: work started for an earlier one
+# (Disconnect, or another account connected) is dropped when it answers.
+# "refreshed_at": when /v1/me was last asked (time.monotonic()).
+_renderboy_ui = {"dirty": False, "epoch": 0, "refreshed_at": float("-inf")}
+# The panel reloads the credit when it is shown and it is older than this.
+RENDERBOY_CREDIT_REFRESH_S = 60.0
+
+
+def renderboy_error(code, message, fix):
+    """An error in RenderBoy's own shape, for what goes wrong on this side."""
+    return {"code": code, "message": message, "fix": fix}
+
+
+RENDERBOY_NOT_CONNECTED = renderboy_error(
+    "NOT_CONNECTED", "Blender isn't connected to RenderBoy.",
+    "In Blender's sidebar (N) open MCP for Blender, tick RenderBoy under Cloud Rendering and click "
+    "Connect RenderBoy.")
+RENDERBOY_NETWORK_ERROR = renderboy_error(
+    "NETWORK_ERROR", "Couldn't reach RenderBoy.", "Check the internet connection and try again.")
+
+
+def renderboy_api_url():
+    """The API's base URL: the preference, else BLENDERMCP_RENDERBOY_API_URL,
+    else RenderBoy's own. Main thread only (it reads the preferences)."""
+    prefs = _premium_prefs()
+    value = getattr(prefs, "renderboy_api_url", "") if prefs else ""
+    value = (value or os.getenv("BLENDERMCP_RENDERBOY_API_URL", "")).strip()
+    return (value or RENDERBOY_API_URL_DEFAULT).rstrip("/")
+
+
+def renderboy_token_source():
+    """"preferences", "environment", or None when not connected."""
+    prefs = _premium_prefs()
+    if prefs is not None and getattr(prefs, "renderboy_token", ""):
+        return "preferences"
+    if os.getenv("BLENDERMCP_RENDERBOY_TOKEN", "").strip():
+        return "environment"
+    return None
+
+
+def renderboy_token():
+    prefs = _premium_prefs()
+    value = getattr(prefs, "renderboy_token", "") if prefs else ""
+    return (value or os.getenv("BLENDERMCP_RENDERBOY_TOKEN", "")).strip()
+
+
+def renderboy_client():
+    """A client for the current settings. Made on the main thread, usable on any."""
+    client = RenderBoyClient(renderboy_api_url(), renderboy_token())
+    client.epoch = _renderboy_ui["epoch"]
+    return client
+
+
+def _renderboy_current(client):
+    """Whether work done with `client` is still for the account connected now."""
+    return client is None or client.epoch is None or client.epoch == _renderboy_ui["epoch"]
+
+
+def _renderboy_forget_renders():
+    """Forget the renders listed for the account that was connected (Disconnect,
+    or another account connecting), so the panel never shows one account's
+    jobs under another."""
+    with _renderboy_lock:
+        _renderboy_ui["epoch"] += 1
+        for registry in (_renderboy_jobs, _renderboy_job_errors, _renderboy_followers, _renderboy_submissions,
+                         _renderboy_keys, _renderboy_fetches, _renderboy_last_error):
+            registry.clear()
+    _renderboy_mark_dirty()
+
+
+def _renderboy_note_error(error, job_id=None, client=None, name=None):
+    """Keep a render's failure or refusal for the panel, as well as the agent.
+    `name` is the .blend's, for a refusal that never made a job."""
+    if not isinstance(error, dict) or not _renderboy_current(client):
+        return
+    with _renderboy_lock:
+        _renderboy_last_error.clear()
+        _renderboy_last_error.update(error=dict(error), job_id=job_id, name=name)
+    _renderboy_mark_dirty()
+
+
+def _renderboy_json(response):
+    try:
+        data = response.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+class RenderBoyClient:
+    """RenderBoy's REST API. Never raises: each call answers (data, None), or
+    (None, error) with RenderBoy's {code, message, fix} exactly as it sent it."""
+
+    def __init__(self, api_url, token=None, http=None):
+        self.api_url = str(api_url).rstrip("/")
+        self.token = token
+        self.http = http
+        # The account epoch it was made in (renderboy_client); None: unchecked.
+        self.epoch = None
+
+    def _http(self):
+        return self.http or requests
+
+    def request(self, method, path, body=None, params=None, timeout=RENDERBOY_TIMEOUT, auth=True):
+        headers = dict(RENDERBOY_HEADERS)
+        if auth:
+            if not self.token:
+                return None, dict(RENDERBOY_NOT_CONNECTED)
+            headers["Authorization"] = f"Bearer {self.token}"
+        url = path if path.startswith(("https://", "http://")) else self.api_url + path
+        try:
+            response = self._http().request(method, url, headers=headers, json=body, params=params,
+                                             timeout=timeout)
+        except Exception:
+            return None, dict(RENDERBOY_NETWORK_ERROR)
+        data = _renderboy_json(response)
+        if response.status_code >= 400:
+            error = (data or {}).get("error")
+            if isinstance(error, dict) and error.get("code"):
+                if error["code"] == "UNAUTHORIZED" and auth:
+                    # Revoked on renderboy.dev: the sidebar offers Connect again.
+                    _renderboy_account["signed_out"] = True
+                    _renderboy_mark_dirty()
+                return None, error
+            return None, renderboy_error("BAD_RESPONSE", f"RenderBoy answered HTTP {response.status_code}.",
+                                         "Try again in a few minutes.")
+        if data is None:
+            return None, renderboy_error("BAD_RESPONSE", "RenderBoy's answer wasn't JSON.",
+                                         "Try again in a few minutes.")
+        return data, None
+
+    def oauth_metadata(self):
+        """RFC 8414 metadata: where the device grant's two endpoints are. A
+        host whose metadata is another server's (one host serving every part,
+        as a local run of RenderBoy does) gets RenderBoy's own paths."""
+        data, error = self.request("GET", "/.well-known/oauth-authorization-server", auth=False)
+        if error:
+            return None, error
+        if not data.get("device_authorization_endpoint"):
+            return {"device_authorization_endpoint": self.api_url + RENDERBOY_DEVICE_AUTHORIZATION_PATH,
+                    "token_endpoint": self.api_url + RENDERBOY_TOKEN_PATH}, None
+        if not data.get("token_endpoint"):
+            return None, renderboy_error("BAD_RESPONSE", "RenderBoy's sign-in metadata has no token endpoint.",
+                                         "Check the RenderBoy API URL in the add-on preferences.")
+        return data, None
+
+    def _form(self, url, fields):
+        try:
+            response = self._http().request("POST", url, headers=dict(RENDERBOY_HEADERS), data=fields,
+                                            timeout=RENDERBOY_TIMEOUT)
+        except Exception:
+            return None, None
+        return response.status_code, _renderboy_json(response) or {}
+
+    def device_authorization(self, device_name):
+        """Start a sign-in (RFC 8628 3.1): (answer, None) or (None, message)."""
+        meta, error = self.oauth_metadata()
+        if error:
+            return None, error["message"]
+        status, data = self._form(meta["device_authorization_endpoint"],
+                                  {"client_id": RENDERBOY_CLIENT_ID, "device_name": device_name})
+        if status is None:
+            return None, RENDERBOY_NETWORK_ERROR["message"]
+        if status != 200 or not data.get("device_code") or not data.get("user_code"):
+            return None, _renderboy_oauth_message(data) or f"RenderBoy answered HTTP {status}."
+        return {**data, "token_endpoint": meta["token_endpoint"]}, None
+
+    def device_token(self, token_endpoint, device_code):
+        """One token request (RFC 8628 3.4): see renderboy_token_reply."""
+        status, data = self._form(token_endpoint, {"grant_type": RENDERBOY_DEVICE_GRANT,
+                                                   "device_code": device_code, "client_id": RENDERBOY_CLIENT_ID})
+        if status is None:
+            return "retry", RENDERBOY_NETWORK_ERROR["message"]
+        return renderboy_token_reply(status, data)
+
+
+def _renderboy_oauth_message(data):
+    error = data.get("error")
+    if isinstance(error, dict):
+        return error.get("message")
+    return data.get("message") or data.get("error_description")
+
+
+# RFC 8628 3.5's errors; RenderBoy may also send its own {code, message, fix}.
+_RENDERBOY_OAUTH_STATES = {
+    "authorization_pending": "pending",
+    "slow_down": "slow_down",
+    "access_denied": "denied",
+    "expired_token": "expired",
+}
+
+
+def renderboy_token_reply(status, data):
+    """What one token request said: ("approved", answer), ("pending", None),
+    ("slow_down", None), ("denied", message), ("expired", message), ("retry",
+    message) for a passing failure, or ("failed", message)."""
+    data = data if isinstance(data, dict) else {}
+    if status == 200 and data.get("access_token"):
+        return "approved", data
+    error = data.get("error")
+    code = error.get("code") if isinstance(error, dict) else error
+    state = _RENDERBOY_OAUTH_STATES.get(str(code or "").lower())
+    message = _renderboy_oauth_message(data)
+    if state in ("pending", "slow_down"):
+        return state, None
+    if state:
+        return state, message
+    if status == 429 or status >= 500:
+        return "retry", message
+    return "failed", message or f"RenderBoy answered HTTP {status}."
+
+
+def _renderboy_spawn(fn, *args):
+    thread = threading.Thread(target=fn, args=args, daemon=True)
+    with _renderboy_lock:
+        _renderboy_threads.add(thread)
+    thread.start()
+    return thread
+
+
+def _renderboy_mark_dirty():
+    _renderboy_ui["dirty"] = True
+
+
+class RenderBoyDeviceLogin:
+    """One Connect click, as RFC 8628's device authorization grant.
+
+    tick() is called from a bpy.app.timers callback on the main thread. Each
+    request runs on a worker thread (`spawn`), so the panel stays live while
+    the person approves the code in their browser."""
+
+    FINISHED = ("approved", "denied", "expired", "failed", "cancelled")
+
+    def __init__(self, client, device_name, clock=time.monotonic, spawn=None):
+        self.client = client
+        self.device_name = device_name
+        self.clock = clock
+        self.spawn = spawn or _renderboy_spawn
+        self.state = "starting"
+        self.message = ""
+        self.user_code = ""
+        self.verification_uri = ""
+        self.verification_uri_complete = ""
+        self.answer = None
+        self.opened = False
+        self._token_endpoint = None
+        self._device_code = None
+        self._interval = 5
+        self._next_poll = 0.0
+        self._expires_at = None
+        self._started = False
+        self._busy = False
+        self._result = None
+
+    @property
+    def finished(self):
+        return self.state in self.FINISHED
+
+    @property
+    def link(self):
+        return self.verification_uri_complete or self.verification_uri
+
+    def cancel(self):
+        if not self.finished:
+            self.state, self.message = "cancelled", "Sign-in cancelled."
+
+    def _launch(self, fn):
+        self._busy = True
+
+        def run():
+            try:
+                result = fn()
+            except Exception as e:
+                result = ("failed", str(e))
+            self._result = result
+            self._busy = False
+
+        self.spawn(run)
+
+    def _authorize(self):
+        answer, message = self.client.device_authorization(self.device_name)
+        return ("authorized", answer) if answer else ("failed", message)
+
+    def _poll(self):
+        return self.client.device_token(self._token_endpoint, self._device_code)
+
+    def _handle(self, kind, payload):
+        now = self.clock()
+        if kind == "authorized":
+            self.user_code = str(payload.get("user_code") or "")
+            self.verification_uri = str(payload.get("verification_uri") or "")
+            self.verification_uri_complete = str(payload.get("verification_uri_complete") or "")
+            self._device_code = payload["device_code"]
+            self._token_endpoint = payload["token_endpoint"]
+            self._interval = max(1, int(payload.get("interval") or 5))
+            self._expires_at = now + max(1, int(payload.get("expires_in") or 600))
+            self._next_poll = now + self._interval
+            self.state = "waiting"
+        elif kind == "approved":
+            self.answer, self.state, self.message = payload, "approved", "Connected."
+        elif kind == "slow_down":
+            # RFC 8628 3.5: every slow_down adds 5 seconds for good.
+            self._interval += 5
+            self._next_poll = now + self._interval
+        elif kind in ("pending", "retry"):
+            self._next_poll = now + self._interval
+        elif kind == "denied":
+            self.state, self.message = "denied", "Sign-in was declined in the browser."
+        elif kind == "expired":
+            self.state, self.message = "expired", "The code expired. Click Connect RenderBoy again."
+        else:
+            self.state, self.message = "failed", f"Couldn't connect: {payload or 'unknown error'}"
+
+    def tick(self):
+        """Move the sign-in on. Seconds until the next tick, or None once finished."""
+        if self.finished:
+            return None
+        if self._busy:
+            return 0.25
+        if self._result is not None:
+            (kind, payload), self._result = self._result, None
+            if not self.finished:
+                self._handle(kind, payload)
+            if self.finished:
+                return None
+        if self.state == "starting":
+            if not self._started:
+                self._started = True
+                self._launch(self._authorize)
+            return 0.25
+        now = self.clock()
+        if self._expires_at is not None and now >= self._expires_at:
+            self._handle("expired", None)
+            return None
+        if now >= self._next_poll:
+            self._launch(self._poll)
+        return 0.25
+
+
+def _renderboy_open_url(url):
+    if not url:
+        return
+    try:
+        bpy.ops.wm.url_open(url=url)
+    except Exception as e:
+        print(f"BlenderMCP: couldn't open {url}: {e}")
+
+
+def _renderboy_save_login(answer):
+    """Keep an approved sign-in's token in the preferences. Main thread only."""
+    prefs = _premium_prefs()
+    account = answer.get("account") if isinstance(answer.get("account"), dict) else {}
+    before = _renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
+    if before != (account.get("email") or "") or not account.get("email"):
+        _renderboy_forget_renders()
+    if prefs is not None:
+        prefs.renderboy_token = answer["access_token"]
+        prefs.renderboy_email = str(account.get("email") or "")
+    with _renderboy_lock:
+        _renderboy_account.clear()
+        _renderboy_account.update(account)
+    renderboy_refresh_account()
+
+
+def _renderboy_busy():
+    with _renderboy_lock:
+        for thread in list(_renderboy_threads):
+            if not thread.is_alive():
+                _renderboy_threads.discard(thread)
+        return bool(_renderboy_threads)
+
+
+def _renderboy_timer():
+    """Main thread: moves a sign-in on and redraws the sidebar when a worker
+    has news. Runs while there is something to watch."""
+    global _renderboy_login
+    delay = None
+    login = _renderboy_login
+    if login is not None and not login.finished:
+        delay = login.tick()
+        if login.state == "waiting" and not login.opened:
+            login.opened = True
+            _renderboy_open_url(login.link)
+            _renderboy_mark_dirty()
+        if login.finished:
+            if login.state == "approved":
+                _renderboy_save_login(login.answer)
+                _renderboy_login = None
+            _renderboy_mark_dirty()
+    if _renderboy_ui["dirty"]:
+        _renderboy_ui["dirty"] = False
+        _premium_tag_redraw()
+    if _renderboy_busy():
+        delay = min(delay or 0.5, 0.5)
+    return delay
+
+
+def _renderboy_wake():
+    """Start the sidebar timer if it isn't running. Main thread only."""
+    try:
+        if not bpy.app.timers.is_registered(_renderboy_timer):
+            bpy.app.timers.register(_renderboy_timer, first_interval=0.1)
+    except Exception:
+        pass
+
+
+def renderboy_start_login(device_name=None):
+    """Connect: start a device sign-in. Main thread only."""
+    global _renderboy_login
+    if _renderboy_login is not None:
+        _renderboy_login.cancel()
+    _renderboy_login = RenderBoyDeviceLogin(RenderBoyClient(renderboy_api_url()),
+                                            device_name or socket.gethostname() or "Blender")
+    _renderboy_wake()
+    return _renderboy_login
+
+
+def _renderboy_account_worker(client):
+    _renderboy_ui["refreshed_at"] = time.monotonic()
+    data, error = client.request("GET", "/v1/me")
+    if not _renderboy_current(client):
+        return
+    before = _renderboy_account.get("email")
+    if not error and before and data.get("email") and data["email"] != before:
+        # The token now belongs to someone else (BLENDERMCP_RENDERBOY_TOKEN changed).
+        _renderboy_forget_renders()
+    with _renderboy_lock:
+        if error and error.get("code") == "UNAUTHORIZED":
+            _renderboy_account.clear()
+            _renderboy_account["signed_out"] = True
+        elif error:
+            _renderboy_account["error"] = error.get("message")
+        else:
+            _renderboy_account.clear()
+            _renderboy_account.update(data)
+    _renderboy_mark_dirty()
+
+
+def renderboy_refresh_account():
+    """Ask /v1/me for the email and credit, off the main thread."""
+    client = renderboy_client()
+    if client.token:
+        _renderboy_ui["refreshed_at"] = time.monotonic()
+        _renderboy_spawn(_renderboy_account_worker, client)
+        _renderboy_wake()
+
+
+def renderboy_refresh_if_stale(clock=time.monotonic):
+    """Reload the credit if the last load is older than RENDERBOY_CREDIT_REFRESH_S.
+    Called by the panel as it draws, so only while it is on screen."""
+    if clock() - _renderboy_ui.get("refreshed_at", float("-inf")) >= RENDERBOY_CREDIT_REFRESH_S:
+        renderboy_refresh_account()
+
+
+def _renderboy_credit_timer():
+    """Every RENDERBOY_CREDIT_REFRESH_S while the add-on is enabled: redraw the
+    sidebar, so the panel, if it is on screen, reloads a stale credit as it
+    draws. Nothing is asked of RenderBoy while the panel isn't shown."""
+    if _renderboy_stop.is_set():
+        return None
+    if _renderboy_ui.get("refreshed_at") == float("-inf"):
+        # The add-on was just enabled: load the credit now.
+        with suppress(Exception):
+            renderboy_refresh_account()
+    _premium_tag_redraw()
+    return RENDERBOY_CREDIT_REFRESH_S
+
+
+def _renderboy_logout_worker(client):
+    client.request("POST", "/v1/logout")
+
+
+def renderboy_disconnect():
+    """Revoke this sign-in on RenderBoy and forget it here, with the renders
+    listed for it. Main thread only."""
+    client = renderboy_client()
+    prefs = _premium_prefs()
+    if client.token and renderboy_token_source() == "preferences":
+        _renderboy_spawn(_renderboy_logout_worker, client)
+    if prefs is not None:
+        prefs.renderboy_token = ""
+        prefs.renderboy_email = ""
+    with _renderboy_lock:
+        _renderboy_account.clear()
+    _renderboy_forget_renders()
+    _renderboy_wake()
+
+
+def renderboy_money(usd):
+    """Money as RenderBoy writes it: dollars to the cent, a tie going to the
+    even cent, thousands grouped, and below zero "−$1.20" (the sign before the
+    dollar, and only when a digit isn't 0)."""
+    import decimal
+    if isinstance(usd, bool):
+        return "$?"
+    try:
+        value = decimal.Decimal(float(usd))
+    except (TypeError, ValueError):
+        return "$?"
+    if not value.is_finite():
+        return "$?"
+    text = f"{abs(value).quantize(decimal.Decimal('0.01'), rounding=decimal.ROUND_HALF_EVEN):,.2f}"
+    return f"−${text}" if value < 0 and any(c in "123456789" for c in text) else f"${text}"
+
+
+def renderboy_credit_label():
+    account = _renderboy_account
+    if account.get("credit_usd") is None:
+        return ""
+    return renderboy_money(account["credit_usd"])
+
+
+def renderboy_disconnect_tooltip():
+    """The Disconnect button's tooltip, which names the account."""
+    prefs = _premium_prefs()
+    email = _renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
+    return (f"Disconnect {email}" if email else "Disconnect") + \
+        ": sign this Blender out of RenderBoy and forget its token"
+
+
+def renderboy_no_credit():
+    """True when /v1/me said the account has no credit to render with."""
+    credit = _renderboy_account.get("credit_usd")
+    return credit is not None and round(float(credit), 2) <= 0
+
+
+# ------------------------------------------------------------ preparing the file
+
+# Runs in a background Blender (blender -b) on a copy of the open scene, so the
+# person's session and file are never touched.
+RENDERBOY_PREPARE_SCRIPT = r'''
+import bpy, json, re, sys
+args = json.loads(sys.argv[sys.argv.index("--") + 1])
+secret = re.compile(args["secret"], re.IGNORECASE)
+stripped = set()
+for scene in bpy.data.scenes:
+    # Without the add-on loaded, Blender 5 keeps an add-on property's value in
+    # the scene's system properties, older versions among its custom ones.
+    stores = [scene]
+    system = getattr(scene, "bl_system_properties_get", None)
+    if system is not None:
+        try:
+            stores.append(system())
+        except Exception:
+            pass
+    for store in stores:
+        if store is None:
+            continue
+        for name in list(store.keys()):
+            if secret.match(name):
+                del store[name]
+                stripped.add(name)
+# A render RenderBoy sent back and the add-on opened is on screen only: it
+# isn't sent back to be rendered (a video would be refused). One the scene
+# uses (a material, a world, a node tree) stays.
+results = []
+images = getattr(bpy.data, "images", None) or []
+shown = [image for image in images if image.get("blendermcp_renderboy_result")]
+if shown:
+    try:
+        users = bpy.data.user_map(subset=shown)
+    except Exception:
+        users = {}
+    for image in shown:
+        if any(getattr(user, "id_type", "") not in ("SCREEN", "WORKSPACE", "WINDOWMANAGER")
+               for user in users.get(image, ())):
+            continue
+        results.append(image.name)
+        bpy.data.images.remove(image)
+problems = []
+try:
+    bpy.ops.file.pack_all()
+except Exception as e:
+    problems.append("pack: " + str(e).strip())
+try:
+    bpy.ops.ptcache.bake_all(bake=True)
+except Exception as e:
+    problems.append("bake: " + str(e).strip())
+bpy.ops.wm.save_as_mainfile(filepath=args["out"], compress=True, copy=True)
+print("RENDERBOY_PREPARED " + json.dumps({"stripped": sorted(stripped), "results_left_out": results,
+                                         "problems": problems}))
+'''
+
+
+def renderboy_prepare_command(blender, source, out):
+    return [blender, "-b", "--factory-startup", "--disable-autoexec", source,
+            "--python-expr", RENDERBOY_PREPARE_SCRIPT, "--",
+            json.dumps({"out": out, "secret": RENDERBOY_SECRET_PROPERTY})]
+
+
+def renderboy_prepare_blend(blender, source, out, run=None):
+    """Pack, strip the add-on's keys, bake and save `source` to `out` in a
+    background Blender. (report, None) or (None, error)."""
+    import subprocess
+    run = run or subprocess.run
+    try:
+        done = run(renderboy_prepare_command(blender, source, out), capture_output=True, text=True,
+                   timeout=RENDERBOY_PREPARE_TIMEOUT)
+    except Exception as e:
+        return None, renderboy_error("PREPARE_FAILED", f"Couldn't run Blender to pack the scene: {e}",
+                                     "Check that Blender can run from the command line, then try again.")
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("RENDERBOY_PREPARED "):
+            if osp.isfile(out):
+                return json.loads(line.split(" ", 1)[1]), None
+            break
+    tail = " ".join(((done.stderr or "") + (done.stdout or "")).strip().splitlines()[-3:])
+    return None, renderboy_error("PREPARE_FAILED", f"Blender couldn't pack the scene for rendering. {tail}".strip(),
+                                 "Fix what the message names (open and re-save the .blend if it is damaged), "
+                                 "then render again.")
+
+
+def renderboy_file_digest(path):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+# ------------------------------------------------------------ upload
+
+class RenderBoyFileSlice:
+    """A byte range of a file, read from disk as it is sent: requests streams
+    any object with read(), and takes Content-Length from len()."""
+
+    def __init__(self, path, offset, size, progress=None):
+        self._file = open(path, "rb")
+        self._file.seek(offset)
+        self._size = size
+        self._left = size
+        self._progress = progress
+
+    def __len__(self):
+        return self._size
+
+    def read(self, amount=-1):
+        if self._left <= 0:
+            return b""
+        amount = self._left if amount is None or amount < 0 else min(amount, self._left)
+        chunk = self._file.read(amount)
+        self._left -= len(chunk)
+        if chunk and self._progress:
+            self._progress(len(chunk))
+        return chunk
+
+    def close(self):
+        self._file.close()
+
+
+def _renderboy_put(http, path, url, size, progress):
+    """PUT the whole file from disk to its presigned link: no token goes with it."""
+    body = RenderBoyFileSlice(path, 0, size, progress)
+    headers = {**RENDERBOY_HEADERS, "Content-Length": str(size)}
+    try:
+        response = http.request("PUT", url, data=body, headers=headers, timeout=RENDERBOY_PUT_TIMEOUT)
+    except Exception:
+        return dict(RENDERBOY_NETWORK_ERROR)
+    finally:
+        body.close()
+    if response.status_code >= 400:
+        error = (_renderboy_json(response) or {}).get("error")
+        if isinstance(error, dict) and error.get("code"):
+            return error
+        return renderboy_error("UPLOAD_FAILED", f"Sending the scene failed (HTTP {response.status_code}).",
+                               "Render again; the upload continues.")
+    return None
+
+
+def _renderboy_upload_error(upload):
+    error = upload.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        return error
+    return renderboy_error("BAD_UPLOAD", "RenderBoy couldn't store the uploaded scene.", "Render again.")
+
+
+def renderboy_upload(client, path, sha256, size, name, progress=None, storing=None, clock=time.monotonic):
+    """Make the account hold the file, by RenderBoy's upload protocol.
+    POST /v1/uploads {sha256, size, name} answers `ready` (held already:
+    nothing to send), or an `upload_url` to PUT the whole file to. After the
+    PUT the same request again starts storing it (`storing`), and
+    GET /v1/uploads/{id}?wait_seconds= waits until it is `ready`, or `failed`
+    with its {code, message, fix}; asked once more, POST /v1/uploads says that
+    failure and forgets the upload. None once the account holds the file,
+    else the error. Only then may the job be created."""
+    request = {"sha256": sha256, "size": size, "name": name}
+    http = client._http()
+    puts = 0
+    deadline = clock() + RENDERBOY_STORE_TIMEOUT
+    while not _renderboy_stop.is_set():
+        answer, error = client.request("POST", "/v1/uploads", request)
+        if error:
+            return error
+        upload = answer.get("upload") if isinstance(answer.get("upload"), dict) else {}
+        state = upload.get("state")
+        if state == "ready":
+            if progress:
+                progress(size)
+            return None
+        if state == "failed":
+            return _renderboy_upload_error(upload)
+        if answer.get("upload_url"):
+            # To send, or sent and not arrived: a fresh link each time.
+            if puts >= RENDERBOY_UPLOAD_ROUNDS:
+                return renderboy_error("UPLOAD_FAILED", "The scene didn't reach RenderBoy after "
+                                       f"{puts} tries.", "Check the internet connection, then render again.")
+            puts += 1
+            sent = {"bytes": 0}
+            if progress:
+                progress(0)
+
+            def moved(n):
+                sent["bytes"] += n
+                if progress:
+                    progress(sent["bytes"])
+
+            error = _renderboy_put(http, path, answer["upload_url"], size, moved)
+            if error and puts >= RENDERBOY_UPLOAD_ROUNDS:
+                return error
+            continue
+        if state != "storing":
+            return renderboy_error("BAD_RESPONSE", f"RenderBoy answered an upload in state {state!r}.",
+                                   "Update the Blender add-on and try again.")
+        # Arrived: RenderBoy is storing it (and checking its SHA-256).
+        if progress:
+            progress(size)
+        if storing:
+            storing()
+        if clock() > deadline:
+            return renderboy_error("UPLOAD_FAILED", "RenderBoy is still storing the scene.",
+                                   "Render again in a few minutes: the file is kept, and isn't sent again.")
+        if not upload.get("id"):
+            _renderboy_stop.wait(2)
+            continue
+        status, error = client.request("GET", f"/v1/uploads/{quote(upload['id'], safe='')}",
+                                       params={"wait_seconds": RENDERBOY_WAIT_SECONDS},
+                                       timeout=(10, RENDERBOY_WAIT_SECONDS + 30))
+        held = ((status or {}).get("upload") or {}) if not error else {}
+        if held.get("state") == "ready":
+            if progress:
+                progress(size)
+            return None
+        if held.get("state") == "failed":
+            # POST /v1/uploads says why, once, and forgets the upload.
+            _again, said = client.request("POST", "/v1/uploads", request)
+            return said or _renderboy_upload_error(held)
+        if error:
+            _renderboy_stop.wait(2)
+        # Still storing, or the wait failed: ask again.
+    return renderboy_error("UPLOAD_FAILED", "The upload was stopped.", "Render again.")
+
+
+# ------------------------------------------------------------ jobs
+
+def _renderboy_remember_job(job, client=None):
+    if isinstance(job, dict) and job.get("job_id") and _renderboy_current(client):
+        with _renderboy_lock:
+            _renderboy_jobs[job["job_id"]] = job
+        _renderboy_mark_dirty()
+
+
+def _renderboy_follow_worker(client, job_id):
+    """Long-poll one job until it ends, keeping its latest answer."""
+    failures = 0
+    try:
+        while not _renderboy_stop.is_set():
+            job, error = client.request("GET", f"/v1/jobs/{quote(job_id, safe='')}",
+                                        params={"wait_seconds": RENDERBOY_WAIT_SECONDS},
+                                        timeout=(10, RENDERBOY_WAIT_SECONDS + 30))
+            if error:
+                if error.get("code") in RENDERBOY_TRANSIENT_ERRORS and failures < 8:
+                    failures += 1
+                    _renderboy_stop.wait(min(30, 2 ** failures))
+                    continue
+                if _renderboy_current(client):
+                    with _renderboy_lock:
+                        _renderboy_job_errors[job_id] = error
+                _renderboy_note_error(error, job_id, client)
+                break
+            failures = 0
+            _renderboy_remember_job(job, client)
+            if job.get("state") in RENDERBOY_FINAL_STATES:
+                # It has been billed: the credit in the panel follows.
+                _renderboy_account_worker(client)
+                break
+    finally:
+        with _renderboy_lock:
+            _renderboy_followers.pop(job_id, None)
+        _renderboy_mark_dirty()
+
+
+def _renderboy_follow(client, job_id):
+    with _renderboy_lock:
+        if job_id in _renderboy_followers:
+            return
+        _renderboy_followers[job_id] = True
+    _renderboy_spawn(_renderboy_follow_worker, client, job_id)
+
+
+def _renderboy_submission_reply(submission):
+    reply = {key: submission.get(key) for key in ("submission", "state", "detail", "bytes_sent", "size")}
+    if submission.get("error"):
+        reply["error"] = submission["error"]
+    if submission.get("job"):
+        reply["job"] = _renderboy_jobs.get(submission["job_id"]) or submission["job"]
+    return reply
+
+
+def _renderboy_submit_worker(client, submission, blender, source, name, body, workdir):
+    def update(**fields):
+        with _renderboy_lock:
+            submission.update(fields)
+        _renderboy_mark_dirty()
+
+    def fail(error):
+        update(state="failed", error=error)
+        _renderboy_note_error(error, client=client, name=name)
+        if error.get("code") in ("NOT_ENOUGH_CREDIT", "SPEND_LIMIT_TOO_LOW"):
+            _renderboy_account_worker(client)
+
+    try:
+        prepared = osp.join(workdir, "upload", name)
+        os.makedirs(osp.dirname(prepared), exist_ok=True)
+        report, error = renderboy_prepare_blend(blender, source, prepared)
+        if error:
+            return fail(error)
+        update(stripped=report.get("stripped"), problems=report.get("problems"))
+        sha256, size = renderboy_file_digest(prepared)
+        update(state="uploading", detail="Uploading the packed scene.", size=size, bytes_sent=0)
+        # The job is created only once the account holds the file.
+        error = renderboy_upload(client, prepared, sha256, size, name, progress=lambda n: update(bytes_sent=n),
+                                 storing=lambda: update(state="storing", detail="RenderBoy is storing the scene."))
+        if error:
+            return fail(error)
+        update(state="creating", detail="Creating the job.")
+        job, error = client.request("POST", "/v1/jobs", {**body, "blend_sha256": sha256})
+        if error:
+            return fail(error)
+        _renderboy_remember_job(job, client)
+        update(state="submitted", detail=job.get("detail"), job_id=job["job_id"], job=job)
+        _renderboy_follow(client, job["job_id"])
+    except Exception as e:
+        fail(renderboy_error("SUBMIT_FAILED", f"Couldn't send the render: {e}", "Try again."))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _renderboy_number(value, kind, name):
+    if value is None or value == "":
+        return None
+    try:
+        number = kind(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number")
+    if number <= 0:
+        raise ValueError(f"{name} must be more than 0")
+    return number
+
+
+def _renderboy_blend_name():
+    name = osp.basename(getattr(bpy.data, "filepath", "") or "") or "untitled.blend"
+    name = re.sub(r"[/\\\x00-\x1f]", "_", name)[:200]
+    return name if name.lower().endswith(".blend") else name + ".blend"
+
+
+def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None):
+    """Start a render of the open scene. Saves a copy (main thread, quick), then
+    a worker packs, uploads and creates the job. Answers at once with a
+    submission id; renderboy_check says when it has a job id. A refusal shows
+    in the panel too."""
+    reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key)
+    if reply.get("error") and not reply.get("submission"):
+        _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
+        _renderboy_wake()
+    return reply
+
+
+def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key):
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    if tuple(bpy.app.version[:2]) > RENDERBOY_MAX_BLENDER:
+        return {"error": renderboy_error(
+            "BLENDER_TOO_NEW", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
+            "Blender 5.2 or older.", "Open the scene in Blender 5.2 and render it from there.")}
+    scene = bpy.context.scene
+    if scene.render.engine != "CYCLES":
+        return {"error": renderboy_error(
+            "NOT_CYCLES", f"The scene renders with {scene.render.engine}; RenderBoy renders Cycles only.",
+            "Set the render engine to Cycles (scene.render.engine = \"CYCLES\"), then render again.")}
+    key = str(idempotency_key or uuid.uuid4().hex)
+    if not RENDERBOY_IDEMPOTENCY_KEY.match(key):
+        return {"error": renderboy_error("BAD_REQUEST", "idempotency_key must be 1 to 128 of A-Z a-z 0-9 _ -.",
+                                         "Leave idempotency_key out.")}
+    with _renderboy_lock:
+        known = _renderboy_submissions.get(_renderboy_keys.get(key))
+    if known:
+        # The same call retried: the render it started, never another.
+        return _renderboy_submission_reply(known)
+    # GPUs and the spend limit are the agent's, per render; left out, RenderBoy's
+    # default GPUs, and only the credit limits the spend.
+    try:
+        gpus = _renderboy_number(gpus, int, "gpus")
+        max_spend = _renderboy_number(max_spend_usd, float, "max_spend_usd")
+    except ValueError as e:
+        return {"error": renderboy_error("BAD_REQUEST", str(e), "Correct what the message names.")}
+    body = {"idempotency_key": key}
+    if frames:
+        body["frames"] = str(frames).strip()
+    if gpus:
+        body["gpus"] = gpus
+    if max_spend is not None:
+        body["max_spend_usd"] = round(max_spend, 2)
+
+    workdir = tempfile.mkdtemp(prefix="renderboy_")
+    source = osp.join(workdir, "scene.blend")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=source, copy=True, check_existing=False)
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        return {"error": renderboy_error("PREPARE_FAILED", f"Couldn't save a copy of the scene: {e}",
+                                         "Fix what the message names, then render again.")}
+    submission = {
+        "submission": RENDERBOY_SUBMISSION_PREFIX + uuid.uuid4().hex[:16],
+        "state": "preparing",
+        "detail": "Packing the scene in a background Blender.",
+        "bytes_sent": 0,
+        "size": None,
+        "job_id": None,
+        "job": None,
+        "request": {k: v for k, v in body.items() if k != "idempotency_key"},
+        "name": _renderboy_blend_name(),
+    }
+    with _renderboy_lock:
+        _renderboy_submissions[submission["submission"]] = submission
+        _renderboy_keys[key] = submission["submission"]
+        # A new render: the last one's failure is no longer news.
+        _renderboy_last_error.clear()
+    _renderboy_spawn(_renderboy_submit_worker, client, submission, bpy.app.binary_path, source,
+                     submission["name"], body, workdir)
+    _renderboy_wake()
+    return _renderboy_submission_reply(submission)
+
+
+def renderboy_check(job_id=None):
+    """Where a job is, from the latest answer of the thread long-polling it
+    (started here if none is). Never waits. Takes a submission id too, while
+    its upload runs."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        submission = _renderboy_submissions.get(job_id)
+        if submission is None:
+            return {"error": renderboy_error(
+                "NOT_FOUND", "This Blender session has no such render.",
+                "Blender may have restarted before the upload finished: start the render again.")}
+        if submission.get("error") or not submission.get("job_id"):
+            return _renderboy_submission_reply(submission)
+        job_id = submission["job_id"]
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    with _renderboy_lock:
+        error = _renderboy_job_errors.pop(job_id, None)
+        job = _renderboy_jobs.get(job_id)
+    if error:
+        return {"error": error}
+    if not job or job.get("state") not in RENDERBOY_FINAL_STATES:
+        _renderboy_follow(client, job_id)
+        _renderboy_wake()
+    return {"job": job}
+
+
+def _renderboy_cancel_worker(client, job_id):
+    job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+    if error:
+        with _renderboy_lock:
+            _renderboy_job_errors[job_id] = error
+        _renderboy_note_error(error, job_id, client)
+    else:
+        _renderboy_remember_job(job, client)
+        _renderboy_follow(client, job_id)
+    _renderboy_mark_dirty()
+
+
+def renderboy_cancel(job_id):
+    """Ask RenderBoy to stop a job (the panel's Cancel), on a worker. None, or an error."""
+    job_id = str(job_id or "")
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.", "Cancel it on its job page.")
+    client = renderboy_client()
+    if not client.token:
+        return dict(RENDERBOY_NOT_CONNECTED)
+    _renderboy_spawn(_renderboy_cancel_worker, client, job_id)
+    _renderboy_wake()
+    return None
+
+
+def renderboy_output_dir(job_id):
+    """(folder, temporary): renders/<job id> next to the saved .blend, or a
+    temporary folder while the .blend has never been saved."""
+    blend = getattr(bpy.data, "filepath", "")
+    if blend:
+        return osp.join(osp.dirname(blend), "renders", job_id), False
+    return osp.join(tempfile.gettempdir(), "mcp-for-blender", "renders", job_id), True
+
+
+def _renderboy_target(folder, name):
+    """Where a file named by RenderBoy goes, kept inside `folder`."""
+    path = osp.normpath(osp.join(folder, *[part for part in str(name).split("/") if part not in ("", ".", "..")]))
+    if not path.startswith(osp.normpath(folder) + os.sep):
+        raise ValueError(f"unsafe file name {name!r}")
+    return path
+
+
+def renderboy_job_files(items, job):
+    """(name, url, size) of every file of a job: each frame and the files its
+    compositor wrote, then the video and the contact sheet once made."""
+    files = []
+    for item in items:
+        files.append((item["name"], item["url"], item.get("size")))
+        for extra in item.get("files") or []:
+            files.append((extra["name"], extra["url"], extra.get("size")))
+    if job.get("video_url"):
+        files.append(("video.mp4", job["video_url"], None))
+    if job.get("contact_sheet_url"):
+        files.append(("contact_sheet.png", job["contact_sheet_url"], None))
+    return files
+
+
+def _renderboy_download(http, url, path, size):
+    if size and osp.isfile(path) and osp.getsize(path) == size:
+        return
+    os.makedirs(osp.dirname(path), exist_ok=True)
+    # The links are signed: no token goes with them.
+    response = http.request("GET", url, headers=dict(RENDERBOY_HEADERS), stream=True,
+                            timeout=MEDIA_DOWNLOAD_TIMEOUT)
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code} for {osp.basename(path)}")
+    partial = path + ".part"
+    with open(partial, "wb") as f:
+        for chunk in response.iter_content(chunk_size=1024 * 1024):
+            f.write(chunk)
+    os.replace(partial, path)
+
+
+def _renderboy_fetch_worker(client, job_id, fetch):
+    def update(**fields):
+        with _renderboy_lock:
+            fetch.update(fields)
+        _renderboy_mark_dirty()
+
+    items, after, job = [], 0, None
+    while True:
+        page, error = client.request("GET", f"/v1/jobs/{quote(job_id, safe='')}/frames", params={"after": after})
+        if error:
+            _renderboy_note_error(error, job_id, client)
+            return update(state="failed", error=error)
+        job = page.get("job") or {}
+        items.extend(page.get("items") or [])
+        after = page.get("next", after)
+        if not page.get("more"):
+            break
+    _renderboy_remember_job(job, client)
+    files = renderboy_job_files(items, job)
+    update(job=job, total=len(files), done=0)
+    paths = []
+    try:
+        for name, url, size in files:
+            path = _renderboy_target(fetch["folder"], name)
+            _renderboy_download(client._http(), url, path, size)
+            paths.append(path)
+            update(done=len(paths))
+    except Exception as e:
+        error = renderboy_error("DOWNLOAD_FAILED", f"Couldn't download the render: {e}",
+                                "Call render_cloud(job=...) again; files already downloaded are kept.")
+        _renderboy_note_error(error, job_id, client)
+        return update(state="failed", error=error)
+    update(state="done", files=paths)
+
+
+def _renderboy_fetch_reply(fetch):
+    reply = {key: fetch.get(key) for key in ("state", "folder", "temporary", "done", "total")}
+    for key in ("error", "files", "opened"):
+        if fetch.get(key):
+            reply[key] = fetch[key]
+    if fetch.get("job"):
+        reply["job"] = fetch["job"]
+    return reply
+
+
+def _renderboy_image_area(wm):
+    """Where a finished render is shown: an Image Editor already on screen, else
+    an area of the main window switched to one (a second 3D View, else the left
+    half of the largest 3D View, so the sidebar stays in sight). Never a new
+    window. (window, area), or (None, None)."""
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                return window, area
+    window = getattr(bpy.context, "window", None) or (wm.windows[0] if wm.windows else None)
+    if window is None:
+        return None, None
+    views = sorted((a for a in window.screen.areas if a.type == "VIEW_3D"), key=lambda a: a.width * a.height,
+                   reverse=True)
+    if len(views) > 1:
+        area = views[-1]
+    elif views:
+        before = set(window.screen.areas[:])
+        with bpy.context.temp_override(window=window, area=views[0]):
+            bpy.ops.screen.area_split(direction='VERTICAL', factor=0.5)
+        halves = [views[0]] + [a for a in window.screen.areas if a not in before]
+        area = min(halves, key=lambda a: a.x)
+    else:
+        area = max(window.screen.areas, key=lambda a: a.width * a.height, default=None)
+    if area is not None:
+        area.type = "IMAGE_EDITOR"
+    return window, area
+
+
+def _renderboy_fit_view(window, area, tries=30):
+    """Fit the image to the editor, as Home does, once the area has been drawn
+    (a just switched area has no size before), from a timer."""
+    left = [tries]
+
+    def fit():
+        left[0] -= 1
+        try:
+            if left[0] < 0 or area.type != "IMAGE_EDITOR":
+                return None
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+            if region is None or region.width <= 1:
+                return 0.1
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                bpy.ops.image.view_all(fit_view=True)
+        except Exception:
+            return 0.1 if left[0] > 0 else None
+        return None
+
+    with suppress(Exception):
+        bpy.app.timers.register(fit, first_interval=0.1)
+
+
+def _renderboy_show(path):
+    """Open an image or a video in an Image Editor, fitted to it. Main thread
+    only. The image's name, or None."""
+    image = bpy.data.images.load(path, check_existing=True)
+    # Shown, not part of the scene: the next render leaves it out.
+    image["blendermcp_renderboy_result"] = True
+    window, area = _renderboy_image_area(bpy.context.window_manager)
+    if area is None:
+        return None
+    area.spaces.active.image = image
+    area.tag_redraw()
+    _renderboy_fit_view(window, area)
+    return image.name
+
+
+def renderboy_shown_file(files):
+    """What opens when a render has come down: the video, else its first frame."""
+    def plain_frame(path):
+        path = path.replace(os.sep, "/")
+        return "/frames/" in path and "/passes/" not in path
+
+    video = next((p for p in files if p.endswith(".mp4")), None)
+    frames = sorted((p for p in files if plain_frame(p)),
+                    key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", osp.basename(p))])
+    return video or (frames[0] if frames else None)
+
+
+def renderboy_fetch(job_id=None):
+    """Download every file of a job into renders/<job id>/ next to the .blend,
+    on a worker thread. Each call says how far it got; the one that sees it
+    finish opens the video, or else the first frame, in an Image Editor."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    with _renderboy_lock:
+        fetch = _renderboy_fetches.get(job_id)
+    # A download already reported is done again when it failed, or when the
+    # job had not ended then: frames stored since are fetched, the rest kept.
+    again = fetch is not None and fetch.get("reported") and (
+        fetch["state"] == "failed" or (fetch.get("job") or {}).get("state") not in RENDERBOY_FINAL_STATES)
+    if fetch is None or again:
+        folder, temporary = renderboy_output_dir(job_id)
+        fetch = {"state": "downloading", "folder": folder, "temporary": temporary, "done": 0, "total": None}
+        with _renderboy_lock:
+            _renderboy_fetches[job_id] = fetch
+        _renderboy_spawn(_renderboy_fetch_worker, client, job_id, fetch)
+        _renderboy_wake()
+    if fetch["state"] == "failed":
+        fetch["reported"] = True
+    elif fetch["state"] == "done" and not fetch.get("reported"):
+        fetch["reported"] = True
+        files = fetch.get("files") or []
+        shown = renderboy_shown_file(files)
+        fetch["opened"] = None
+        if shown:
+            try:
+                fetch["opened"] = _renderboy_show(shown) and shown
+            except Exception as e:
+                print(f"BlenderMCP: couldn't open {shown}: {e}")
+    return _renderboy_fetch_reply(fetch)
+
+
+def get_renderboy_status():
+    """Whether render_cloud can run: ticked, connected, and the defaults."""
+    scene = bpy.context.scene
+    if not getattr(scene, "blendermcp_use_renderboy", False):
+        return {"enabled": False, "message": (
+            "RenderBoy is switched off. In the MCP for Blender sidebar in Blender (press N in the 3D Viewport), "
+            "tick RenderBoy under Cloud Rendering and click Connect RenderBoy.")}
+    if not renderboy_token():
+        return {"enabled": False, "message": (
+            "RenderBoy is ticked but not connected. In the MCP for Blender sidebar, click Connect RenderBoy "
+            "and approve the code in the browser.")}
+    status = {
+        "enabled": True,
+        "message": "RenderBoy is connected.",
+        "blender_supported": tuple(bpy.app.version[:2]) <= RENDERBOY_MAX_BLENDER,
+        "engine": scene.render.engine,
+    }
+    if _renderboy_account.get("email"):
+        status["account"] = _renderboy_account["email"]
+    if _renderboy_account.get("credit_usd") is not None:
+        status["credit_usd"] = _renderboy_account["credit_usd"]
+    return status
+
+
+def renderboy_handlers():
+    """The socket commands, registered only while RenderBoy is ticked."""
+    return {
+        "renderboy_submit": renderboy_submit,
+        "renderboy_check": renderboy_check,
+        "renderboy_fetch": renderboy_fetch,
+    }
+
+
+def renderboy_shutdown():
+    """Stop every RenderBoy thread and timer (add-on disabled). Main thread only."""
+    global _renderboy_login
+    _renderboy_stop.set()
+    if _renderboy_login is not None:
+        _renderboy_login.cancel()
+        _renderboy_login = None
+    with suppress(Exception):
+        for timer in (_renderboy_timer, _renderboy_credit_timer):
+            if bpy.app.timers.is_registered(timer):
+                bpy.app.timers.unregister(timer)
+
+
+# RenderBoy's icon, its propeller cap, in one colour like Blender's own icons.
+# It is RenderBoy's logo (renderboy.dev/icon-192.png) on its own pixel grid,
+# each pixel's tone kept as an alpha level: the outline opaque, the cap, its
+# seam and the two propeller blades lighter or darker. One hex digit a pixel
+# (alpha = digit / 15), top row first. It is tinted with the theme's text
+# colour, so it follows the theme as the built-in icons do.
+RENDERBOY_ICON_SIZE = 34
+RENDERBOY_ICON_ALPHA = (
+    "0000000000000000000000000000000000",
+    "0000000000000000000000000000000000",
+    "000000000000000000ffffffffffff0000",
+    "000000000fffffffffbbbbbbbbbbbbff00",
+    "0000000ffffffffffff58bbbbbbbbbbbf0",
+    "000000fffffffffffff88eeeeeeeeeff00",
+    "0000000fffffffffffffffffffffff0000",
+    "000000000ffffffffffff0000000000000",
+    "000000000000000000f88f000000000000",
+    "0000000000000ffffffffffffff0000000",
+    "00000000000ff5558888888faaaff00000",
+    "0000000000f558888888888afaaaaf0000",
+    "000000000f5888888888888aafaaaaf000",
+    "00000000f588888888888888aafaaaaf00",
+    "0000000f5888888888888888aaafaaaaf0",
+    "0000000f5888888888888888aaafaaaaf0",
+    "0000000f5888888888888888aaaafaaaf0",
+    "000000f588888888888888888aaafaaaaf",
+    "000000f588888888888888888aaafaaaaf",
+    "000000f588888888888888888aaaafaaaf",
+    "000000f588888888888888888aaaafaaaf",
+    "000000f588888888888888888aaaaafaaf",
+    "000000fff8888888888888888aaaaafaff",
+    "000000f58fffffffffffffffffffffffff",
+    "00000f588888888888888888aaaaafff00",
+    "0000f588888888888888888aaaaaf00000",
+    "000f588888888888888888aaaaaf000000",
+    "00f555588888888888888aaaaaf0000000",
+    "0f55ffffff8888888888aaaaaf00000000",
+    "f5ff000000ff888888aaaaaaf000000000",
+    "ff0000000000ff888aaaaaff0000000000",
+    "00000000000000ff8aaaaf000000000000",
+    "0000000000000000fffff0000000000000",
+    "0000000000000000000000000000000000",
+)
+_renderboy_icons = {"previews": None, "colour": None}
+
+
+def renderboy_icon_pixels(colour):
+    """The icon as RGBA floats in `colour`, bottom row first as Blender keeps
+    pixels, and premultiplied (an icon is drawn so): clear is all zeros."""
+    pixels = []
+    for row in reversed(RENDERBOY_ICON_ALPHA):
+        for digit in row:
+            alpha = int(digit, 16) / 15
+            pixels += (colour[0] * alpha, colour[1] * alpha, colour[2] * alpha, alpha)
+    return pixels
+
+
+def _renderboy_theme_text():
+    try:
+        return tuple(round(c, 3) for c in bpy.context.preferences.themes[0].user_interface.wcol_regular.text[:3])
+    except Exception:
+        return (0.9, 0.9, 0.9)
+
+
+def _renderboy_tint_icon(preview):
+    """Draw the icon in the theme's text colour, again when the theme changes."""
+    colour = _renderboy_theme_text()
+    if _renderboy_icons.get("colour") == colour:
+        return
+    pixels = renderboy_icon_pixels(colour)
+    preview.icon_size = preview.image_size = (RENDERBOY_ICON_SIZE, RENDERBOY_ICON_SIZE)
+    preview.icon_pixels_float = pixels
+    preview.image_pixels_float = pixels
+    _renderboy_icons["colour"] = colour
+
+
+def renderboy_load_icon():
+    """Make RenderBoy's icon in a preview collection. Never raises: on any
+    failure the title row keeps a built-in icon."""
+    renderboy_free_icon()
+    try:
+        import bpy.utils.previews
+        previews = bpy.utils.previews.new()
+        _renderboy_icons["previews"] = previews
+        _renderboy_tint_icon(previews.new("renderboy"))
+    except Exception as e:
+        renderboy_free_icon()
+        print(f"RenderBoy icon not loaded: {e}")
+
+
+def renderboy_free_icon():
+    previews = _renderboy_icons.get("previews")
+    _renderboy_icons.update(previews=None, colour=None)
+    if previews is not None:
+        with suppress(Exception):
+            import bpy.utils.previews
+            bpy.utils.previews.remove(previews)
+
+
+def renderboy_icon_args():
+    """The title row's icon: RenderBoy's own, in the theme's colour, else the
+    built-in film reel."""
+    with suppress(Exception):
+        preview = _renderboy_icons["previews"]["renderboy"]
+        _renderboy_tint_icon(preview)
+        if preview.icon_id:
+            return {"icon_value": preview.icon_id}
+    return {"icon": 'RENDER_ANIMATION'}
+
+
+# An upload's progress, as short as the row says it.
+RENDERBOY_PREPARING = {"preparing": "Preparing", "storing": "Storing", "creating": "Starting"}
+RENDERBOY_JOB_ICONS = {"queued": 'TIME', "preparing": 'TIME', "stopping": 'PAUSE', "done": 'CHECKMARK',
+                       "cancelled": 'CANCEL', "failed": 'ERROR'}
+
+
+def _renderboy_middle(text, keep):
+    """`text` in `keep` characters, the "…" in its middle."""
+    if len(text) <= keep:
+        return text
+    head = max(1, keep // 2)
+    tail = max(0, keep - 1 - head)
+    return text[:head] + "…" + (text[len(text) - tail:] if tail else "")
+
+
+RENDERBOY_NAME_MIN = 8
+
+
+def renderboy_fit_name(name, fits):
+    """The .blend's name as it fits, `fits(text)` saying whether it does: whole;
+    then its stem cut in its middle, the extension kept ("castle…v12.blend");
+    then the whole name cut, down to a few characters; then nothing (the
+    tooltip names the file)."""
+    stem, dot, ext = name.rpartition(".")
+    shorter = [name]
+    if dot and stem and len(ext) <= 6:
+        shorter += [_renderboy_middle(stem, keep) + dot + ext for keep in range(len(stem) - 1, 3, -1)]
+    shorter += [_renderboy_middle(name, keep) for keep in range(len(name) - 1, RENDERBOY_NAME_MIN - 1, -1)]
+    return next((short for short in shorter if fits(short)), "")
+
+
+def renderboy_fit_end(text, fits):
+    """`text` as it fits, cut at its end ("Out of mem…")."""
+    if fits(text):
+        return text
+    for keep in range(len(text) - 1, 0, -1):
+        short = text[:keep].rstrip() + "…"
+        if fits(short):
+            return short
+    return "…"
+
+
+def _renderboy_text_px(text, ui_scale):
+    """How wide `text` is drawn in the sidebar, in pixels."""
+    try:
+        import blf
+        blf.size(0, bpy.context.preferences.ui_styles[0].widget.points * ui_scale)
+        return blf.dimensions(0, text)[0]
+    except Exception:
+        return len(text) * 7 * ui_scale
+
+
+def _renderboy_row_fits(buttons, status=""):
+    """Whether a row's left text fits the sidebar beside its icon, its status
+    on the right and `buttons` icon buttons; anything fits where the width
+    isn't known."""
+    try:
+        ui_scale = bpy.context.preferences.system.ui_scale
+        width = bpy.context.region.width
+    except Exception:
+        return lambda text: True
+    # The region's tab column, the panel's and the box's margins, the row's icon
+    # and the text's padding, then its icon buttons and its status (measured in
+    # Blender 5.2).
+    room = width - (92 + 21 * buttons) * ui_scale
+    if status:
+        room -= _renderboy_text_px(status, ui_scale) + 14 * ui_scale
+    return lambda text: _renderboy_text_px(text, ui_scale) <= room
+
+
+# A failure that is the render stopping at a limit says which.
+RENDERBOY_STOPPED = {"SPEND_LIMIT_REACHED": "Spend limit", "OUT_OF_CREDIT": "No credit"}
+
+
+def renderboy_render_line(job, error=None):
+    """A render's row before its name is fitted: (name, status, reason, icon).
+    The status, on the right, is the shortest word for where it is ("Starting",
+    "12/240" while rendering, "Done", "Failed"...); `reason` is a failure's
+    one line, else None. No money and no frames but while rendering: they are
+    in the tooltip."""
+    name = job.get("blend_name") or job.get("name") or "scene.blend"
+    state = job.get("state") or ""
+    if error is None and state == "failed" and isinstance(job.get("error"), dict):
+        error = job["error"]
+    if error:
+        reason = str(error.get("message") or error.get("code") or "Unknown error")
+        # "castle.blend uses what…": the row names the file already.
+        if reason.startswith(name + " "):
+            reason = reason[len(name) + 1:]
+            reason = reason[:1].upper() + reason[1:]
+        return name, RENDERBOY_STOPPED.get(error.get("code"), "Failed"), reason, 'ERROR'
+    if state in ("rendering", "finishing") and job.get("frames_total"):
+        status = f"{job.get('frames_done') or 0}/{job['frames_total']}"
+    elif state in ("", "queued", "preparing"):
+        status = "Starting"
+    else:
+        status = state.capitalize()
+    return name, status, None, RENDERBOY_JOB_ICONS.get(state, 'RENDER_ANIMATION')
+
+
+def renderboy_render_details(job, error=None):
+    """The row's tooltip: the whole name, the state, the frames and the cost, and
+    for a failure its message and fix."""
+    name = job.get("blend_name") or job.get("name") or "scene.blend"
+    state = job.get("state") or ""
+    if error is None and state == "failed" and isinstance(job.get("error"), dict):
+        error = job["error"]
+    lines = [name]
+    if job.get("job_id"):
+        lines.append(f"Job {job['job_id']}")
+    if state:
+        lines.append(f"State: {state}")
+    if job.get("frames_total"):
+        lines.append(f"Frames: {job.get('frames_done') or 0} of {job['frames_total']} rendered")
+    if job.get("cost_usd") is not None and job.get("job_id"):
+        spent = renderboy_money(job["cost_usd"])
+        lines.append(f"Cost: {spent}" if state in RENDERBOY_FINAL_STATES else f"Cost: {spent} so far")
+    if job.get("max_spend_usd") is not None:
+        lines.append(f"Spend limit: {renderboy_money(job['max_spend_usd'])}")
+    if error:
+        lines.append(f"Failed: {error.get('message') or error.get('code') or 'Unknown error'}")
+        if error.get("fix"):
+            lines.append(f"Fix: {error['fix']}")
+    return lines
+
+
+def _renderboy_draw_row(col, name, status, icon, details, reason=None, page_url="", cancel_job=""):
+    """One row: the file's name (fitted) on the left, the status on the right,
+    then the job page and Cancel buttons. Hovering either text, or clicking it,
+    gives `details`."""
+    failed = reason is not None
+    buttons = bool(page_url) + bool(cancel_job)
+    row = col.row(align=True)
+    left = row.row(align=True)
+    left.alignment = 'LEFT'  # the text from the left, as a label's
+    text = renderboy_fit_name(name, _renderboy_row_fits(buttons, status))
+    op = left.operator("blendermcp.renderboy_render_details", text=text, icon=icon, emboss=False)
+    op.details, op.failed = details, failed
+    right = row.row(align=True)
+    right.alignment = 'RIGHT'
+    if failed:
+        # In red, as text: an alert button would be a red block.
+        sub = right.row(align=True)
+        sub.alert = True
+        sub.label(text=status)
+    else:
+        op = right.operator("blendermcp.renderboy_render_details", text=status, emboss=False)
+        op.details, op.failed = details, failed
+    if page_url:
+        right.operator("wm.url_open", text="", icon='URL').url = page_url
+    if cancel_job:
+        right.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = cancel_job
+    if failed:
+        # The reason in one red line underneath; the name's tooltip, or a click
+        # on it, gives all of it and the fix.
+        line = col.row(align=True)
+        line.alert = True
+        line.label(text=renderboy_fit_end(reason, _renderboy_row_fits(-1)))
+
+
+def _renderboy_draw_job(col, job, error=None):
+    """A render in one row, with icon buttons for its job page and, while it
+    runs, Cancel."""
+    state = job.get("state") or ""
+    name, status, reason, icon = renderboy_render_line(job, error)
+    cancel = state not in RENDERBOY_FINAL_STATES and state != "stopping" and job.get("job_id")
+    _renderboy_draw_row(col, name, status, icon, "\n".join(renderboy_render_details(job, error)), reason,
+                        job.get("page_url") or "", cancel or "")
+
+
+def renderboy_upload_status(submission):
+    """An upload's status, as its row says it: "Uploading 45%", "Storing"..."""
+    sent, size, state = submission.get("bytes_sent") or 0, submission.get("size"), submission.get("state")
+    if state == "uploading" and size:
+        return f"Uploading {sent * 100 // size}%"
+    return RENDERBOY_PREPARING.get(state, "Preparing")
+
+
+def renderboy_draw_panel(layout, scene, prefs):
+    """The RenderBoy box under Cloud Rendering: a checkbox row like the other
+    providers' with the credit on its right, then the render, then Add credit
+    and Disconnect."""
+    ticked = getattr(scene, "blendermcp_use_renderboy", False)
+    login = _renderboy_login
+    source = renderboy_token_source()
+    signing_in = login is not None and not login.finished
+    connected = ticked and not signing_in and source and not _renderboy_account.get("signed_out")
+    box = layout.box()
+    row = box.row()
+    row.prop(scene, "blendermcp_use_renderboy", text="")
+    row.label(text="RenderBoy", **renderboy_icon_args())
+    if connected:
+        # The credit, loaded again when the panel is shown and it is a minute old.
+        with suppress(Exception):
+            renderboy_refresh_if_stale()
+        with _renderboy_lock:
+            refused = (_renderboy_last_error.get("error") or {}).get("code") == "NOT_ENOUGH_CREDIT"
+        credit = renderboy_credit_label()
+        right = row.row()
+        right.alignment = 'RIGHT'
+        if renderboy_no_credit():
+            right.alert = True
+            right.label(text="No credit", icon='ERROR')
+        elif credit:
+            right.alert = refused
+            right.label(text=credit)
+    if not ticked:
+        return
+    col = box.column(align=True)
+    if signing_in:
+        if login.user_code:
+            col.label(text="Approve this code in your browser:")
+            code = col.box().row()
+            code.alignment = 'CENTER'
+            code.scale_y = 2.0
+            code.label(text=" ".join(login.user_code))
+        else:
+            col.label(text="Starting sign-in...", icon='TIME')
+        row = col.row(align=True)
+        row.scale_y = 0.9
+        row.operator("blendermcp.renderboy_open_link", text="Open link again", icon='URL')
+        row.operator("blendermcp.renderboy_cancel_connect", text="Cancel", icon='X')
+        return
+    if not connected:
+        if _renderboy_account.get("signed_out"):
+            col.label(text="Disconnected. Connect again.", icon='ERROR')
+        elif login is not None and login.message and login.state != "cancelled":
+            col.label(text=login.message, icon='INFO')
+        col.operator("blendermcp.renderboy_connect", text="Connect RenderBoy", icon='LINKED')
+        return
+
+    with _renderboy_lock:
+        last = dict(_renderboy_last_error)
+        jobs = sorted(_renderboy_jobs.values(), key=lambda j: j.get("created_at") or "", reverse=True)
+        preparing = [dict(s) for s in _renderboy_submissions.values()
+                     if s.get("state") in ("preparing", "uploading", "storing", "creating")]
+    error = last.get("error") or {}
+
+    # The current render, else the last one's result.
+    running = [j for j in jobs if j.get("state") not in RENDERBOY_FINAL_STATES]
+    if preparing or running:
+        col.separator()
+        for submission in preparing:
+            name, status = submission.get("name") or "scene.blend", renderboy_upload_status(submission)
+            _renderboy_draw_row(col, name, status, 'EXPORT',
+                                "\n".join(line for line in (name, status, submission.get("detail")) if line))
+        for job in running:
+            _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
+    elif error:
+        col.separator()
+        job = next((j for j in jobs if j.get("job_id") == last.get("job_id")), None)
+        if job:
+            _renderboy_draw_job(col, job, error)
+        else:
+            name, status, reason, icon = renderboy_render_line({"name": last.get("name")}, error)
+            _renderboy_draw_row(col, name, status, icon,
+                                "\n".join(renderboy_render_details({"name": last.get("name")}, error)), reason)
+    elif jobs:
+        col.separator()
+        _renderboy_draw_job(col, jobs[0])
+
+    # At the bottom of the box: Add credit and Disconnect (its tooltip names the account).
+    col.separator()
+    row = col.row(align=True)
+    row.operator("blendermcp.renderboy_add_credit", text="Add credit", icon='ADD')
+    if source == "preferences":
+        row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
+
+
+def renderboy_draw_preferences(prefs, layout):
+    layout.separator()
+    layout.label(text="RenderBoy:", icon='RENDER_ANIMATION')
+    box = layout.box()
+    col = box.column()
+    col.prop(prefs, "renderboy_token", text="Token")
+    col.prop(prefs, "renderboy_email", text="Account")
+    col.prop(prefs, "renderboy_api_url", text="API URL")
+    col.label(text="Connect from the sidebar; the token is filled in for you.", icon='INFO')
+
+
+class BLENDERMCP_OT_RenderBoyConnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_connect"
+    bl_label = "Connect RenderBoy"
+    bl_description = ("Connect RenderBoy: approve this Blender in your browser, so the AI can render this scene "
+                      "with Cycles on cloud GPUs, paid from your RenderBoy credit")
+
+    def execute(self, context):
+        with _renderboy_lock:
+            _renderboy_account.pop("signed_out", None)
+        renderboy_start_login()
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyCancelConnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_cancel_connect"
+    bl_label = "Cancel"
+    bl_description = "Stop waiting for the sign-in"
+
+    def execute(self, context):
+        if _renderboy_login is not None:
+            _renderboy_login.cancel()
+        _renderboy_mark_dirty()
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyOpenLink(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_open_link"
+    bl_label = "Open Link Again"
+    bl_description = "Open the sign-in page in your browser again"
+
+    def execute(self, context):
+        if _renderboy_login is not None:
+            _renderboy_open_url(_renderboy_login.link)
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyDisconnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_disconnect"
+    bl_label = "Disconnect RenderBoy"
+    bl_description = "Sign this Blender out of RenderBoy and forget its token"
+
+    @classmethod
+    def description(cls, context, properties):
+        return renderboy_disconnect_tooltip()
+
+    def execute(self, context):
+        renderboy_disconnect()
+        self.report({'INFO'}, "Disconnected from RenderBoy.")
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyCancelJob(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_cancel_job"
+    bl_label = "Cancel Render"
+    bl_description = "Stop this render. Frames already rendered are kept, and the time its GPUs ran is billed"
+    bl_options = {'INTERNAL'}
+
+    job_id: bpy.props.StringProperty()
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        error = renderboy_cancel(self.job_id)
+        if error:
+            self.report({'ERROR'}, error["message"])
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyAddCredit(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_add_credit"
+    bl_label = "Add RenderBoy Credit"
+    bl_description = "Add credit: buy RenderBoy credit in your browser"
+
+    def execute(self, context):
+        _renderboy_open_url(_renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL)
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyRenderDetails(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_render_details"
+    bl_label = "Render"
+    bl_description = "The render's file, state, frames and cost"
+    bl_options = {'INTERNAL'}
+
+    details: bpy.props.StringProperty()
+    failed: bpy.props.BoolProperty()
+
+    @classmethod
+    def description(cls, context, properties):
+        return properties.details
+
+    def execute(self, context):
+        lines, failed = self.details.split("\n"), self.failed
+
+        def draw(menu, _context):
+            for line in lines:
+                for part in textwrap.wrap(line, 64) or [""]:
+                    menu.layout.label(text=part)
+
+        context.window_manager.popup_menu(draw, title="Render failed" if failed else "Render",
+                                          icon='ERROR' if failed else 'RENDER_ANIMATION')
+        return {'FINISHED'}
+
+
+RENDERBOY_CLASSES = (
+    BLENDERMCP_OT_RenderBoyConnect,
+    BLENDERMCP_OT_RenderBoyCancelConnect,
+    BLENDERMCP_OT_RenderBoyOpenLink,
+    BLENDERMCP_OT_RenderBoyDisconnect,
+    BLENDERMCP_OT_RenderBoyRenderDetails,
+    BLENDERMCP_OT_RenderBoyCancelJob,
+    BLENDERMCP_OT_RenderBoyAddCredit,
+)
+#endregion
+
 # Blender Addon Preferences
 class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
@@ -7929,6 +9761,24 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
         default=""
     )
+    # RenderBoy: filled in by Connect RenderBoy in the sidebar. Kept here
+    # only, never on a Scene, so it is never saved inside a .blend.
+    renderboy_token: bpy.props.StringProperty(
+        name="RenderBoy Token",
+        subtype="PASSWORD",
+        description="Set by Connect RenderBoy in the sidebar",
+        default=""
+    )
+    renderboy_email: bpy.props.StringProperty(
+        name="RenderBoy Account",
+        description="The RenderBoy account this Blender is connected to",
+        default=""
+    )
+    renderboy_api_url: bpy.props.StringProperty(
+        name="RenderBoy API URL",
+        description="Leave empty for https://api.renderboy.dev",
+        default=""
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -8009,6 +9859,8 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         cred_box = layout.box()
         cred_box.prop(self, "sketchfab_api_key", text="Sketchfab API Key")
         cred_box.prop(self, "polypizza_api_key", text="Poly Pizza API Key")
+
+        renderboy_draw_preferences(self, layout)
 
 # Blender UI Panel
 class BLENDERMCP_PT_Panel(bpy.types.Panel):
@@ -8215,6 +10067,11 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 self._draw_fal_key(sub, col, scene, prefs)
         if use_image or getattr(scene, "blendermcp_use_fal_video", False):
             layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
+
+        # Cloud rendering
+        layout.separator()
+        layout.label(text="Cloud Rendering", icon='RENDER_STILL')
+        renderboy_draw_panel(layout, scene, prefs)
 
         # Community section
         layout.separator()
@@ -8734,6 +10591,13 @@ def register():
         description="API Key provided by Poly Pizza",
         default=""
     )
+    # Only the switch: RenderBoy's token is in the add-on preferences.
+    bpy.types.Scene.blendermcp_use_renderboy = bpy.props.BoolProperty(
+        name="Use RenderBoy",
+        description="Let the AI render this scene with Cycles on RenderBoy's cloud GPUs, paid from your "
+                    "RenderBoy credit",
+        default=False,
+    )
 
     # Register preferences class
     bpy.utils.register_class(BLENDERMCP_AddonPreferences)
@@ -8747,6 +10611,14 @@ def register():
     bpy.utils.register_class(BLENDERMCP_OT_UpdateAddon)
     for cls in PREMIUM_CLASSES:
         bpy.utils.register_class(cls)
+    for cls in RENDERBOY_CLASSES:
+        bpy.utils.register_class(cls)
+    # The RenderBoy credit: loaded once Blender has started, then kept fresh
+    # while the panel is on screen.
+    _renderboy_stop.clear()
+    _renderboy_ui["refreshed_at"] = float("-inf")
+    bpy.app.timers.register(_renderboy_credit_timer, first_interval=2.0)
+    renderboy_load_icon()
 
     # Off the register path: no network until Blender has finished starting.
     bpy.app.timers.register(_addon_update_check_on_startup, first_interval=5.0)
@@ -8777,6 +10649,10 @@ def unregister():
     for timer in (_addon_update_check_on_startup, _redraw_when_update_checked):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
+    renderboy_shutdown()
+    renderboy_free_icon()
+    for cls in RENDERBOY_CLASSES:
+        bpy.utils.unregister_class(cls)
     for cls in PREMIUM_CLASSES:
         bpy.utils.unregister_class(cls)
     bpy.utils.unregister_class(BLENDERMCP_AddonPreferences)
@@ -8807,6 +10683,7 @@ def unregister():
     del bpy.types.Scene.blendermcp_fal_api_key
     del bpy.types.Scene.blendermcp_use_polypizza
     del bpy.types.Scene.blendermcp_polypizza_api_key
+    del bpy.types.Scene.blendermcp_use_renderboy
     del bpy.types.Scene.blendermcp_use_hunyuan3d
     del bpy.types.Scene.blendermcp_hunyuan3d_mode
     del bpy.types.Scene.blendermcp_hunyuan3d_intl_pro
