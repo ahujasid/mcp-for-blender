@@ -41,7 +41,13 @@ def _load_server_class():
     tree = ast.parse(source)
 
     # execute_code also uses a few module-level helpers next to the class.
-    helpers = {"_FACTORY_RESET_RE", "FACTORY_RESET_MESSAGE", "_script_context"}
+    helpers = {
+        "_FACTORY_RESET_RE",
+        "FACTORY_RESET_MESSAGE",
+        "_FILE_LOAD_WM_OPS",
+        "_view3d_override",
+        "_script_context",
+    }
 
     def _wanted(node):
         if isinstance(node, ast.ClassDef):
@@ -96,6 +102,7 @@ def _load_server_class():
         "io": __import__("io"),
         "redirect_stdout": __import__("contextlib").redirect_stdout,
         "suppress": __import__("contextlib").suppress,
+        "ExitStack": __import__("contextlib").ExitStack,
         "contextmanager": contextmanager,
         "queue": __import__("queue"),
         "traceback": __import__("traceback"),
@@ -109,10 +116,10 @@ def _load_server_class():
         "get_edit_recorder": lambda: _NullEditRecorder(),
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), "<addon>", "exec"), namespace)
-    return namespace["BlenderMCPServer"], registered
+    return namespace["BlenderMCPServer"], registered, bpy
 
 
-BlenderMCPServer, _registered = _load_server_class()
+BlenderMCPServer, _registered, _bpy = _load_server_class()
 
 
 def _free_port():
@@ -415,3 +422,260 @@ def test_stop_unregisters_the_drain_timer_it_registered():
         assert server.is_serving()
     finally:
         server.stop()
+
+
+def _install_file_load_bpy_stub(monkeypatch):
+    """Stub bpy.context and bpy.ops.wm to match Blender's file-load behavior (#463).
+
+    In Blender, wm_file_read_post rebuilds window/screen/area/region and calls
+    CTX_wm_window_set(C, NULL), which strips window/area/region from the active
+    context until a fresh temp_override is entered.
+    """
+    state = {
+        "generation": 0,
+        "entered": [],
+        "exited": [],
+        "active_stack": [],
+        "saved_op": None,
+    }
+
+    def _new_window():
+        state["generation"] += 1
+        gen = state["generation"]
+        region = types.SimpleNamespace(type="WINDOW", gen=gen)
+        area = types.SimpleNamespace(type="VIEW_3D", regions=[region], gen=gen)
+        screen = types.SimpleNamespace(areas=[area], gen=gen)
+        return types.SimpleNamespace(screen=screen, gen=gen)
+
+    class _FakeContext:
+        def __init__(self):
+            self.scene = types.SimpleNamespace()
+            self.view_layer = types.SimpleNamespace(
+                objects=types.SimpleNamespace(active=None)
+            )
+            self.window_manager = types.SimpleNamespace(windows=[_new_window()])
+            # Timer callbacks start with no area or region.
+            self.window = self.window_manager.windows[0]
+            self.area = None
+            self.region = None
+
+        @property
+        def active_object(self):
+            if (
+                self.window is None
+                or self.area is None
+                or self.area.type != "VIEW_3D"
+                or self.window not in self.window_manager.windows
+            ):
+                msg = "'Context' object has no attribute 'active_object'"
+                raise AttributeError(msg)
+            return self.view_layer.objects.active
+
+        @contextmanager
+        def temp_override(self, **kwargs):
+            window = kwargs.get("window")
+            area = kwargs.get("area")
+            region = kwargs.get("region")
+            if window is not None and window not in self.window_manager.windows:
+                raise TypeError("Window not found")
+            if area is not None and (window is None or area not in window.screen.areas):
+                raise TypeError("Area not found in screen")
+            if region is not None and (area is None or region not in area.regions):
+                raise TypeError("Region not found in area or screen")
+
+            prev = (self.window, self.area, self.region)
+            token = (len(state["entered"]), kwargs)
+            state["entered"].append(token)
+            state["active_stack"].append(token)
+            if "window" in kwargs:
+                self.window = window
+            if "area" in kwargs:
+                self.area = area
+            if "region" in kwargs:
+                self.region = region
+            try:
+                yield
+            finally:
+                # Blender's temp_override must exit in strict LIFO order.
+                assert state["active_stack"].pop() is token
+                state["exited"].append(token)
+                prev_win, prev_area, prev_region = prev
+                if prev_win is None or prev_win in self.window_manager.windows:
+                    self.window = prev_win
+                    self.area = prev_area
+                    self.region = prev_region
+
+    context = _FakeContext()
+
+    class _FakeOp:
+        def __init__(self, op_name, fn):
+            self._op_name = op_name
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+        def poll(self):
+            return True
+
+        def idname(self):
+            return f"WM_OT_{self._op_name}"
+
+    def _reset_file(*_args, cancel=False, **_kwargs):
+        if cancel:
+            return {"CANCELLED"}
+        context.window_manager.windows = [_new_window()]
+        # Matches wm_file_read_post -> CTX_wm_window_set(C, nullptr).
+        context.window = None
+        context.area = None
+        context.region = None
+        return {"FINISHED"}
+
+    def _noop_op(*_args, **_kwargs):
+        return {"FINISHED"}
+
+    def _make_wm_submodule():
+        wm_mod = types.ModuleType("bpy.ops.wm")
+        wm_mod.read_homefile = _FakeOp("read_homefile", _reset_file)
+        wm_mod.open_mainfile = _FakeOp("open_mainfile", _reset_file)
+        wm_mod.revert_mainfile = _FakeOp("revert_mainfile", _reset_file)
+        wm_mod.save_as_mainfile = _FakeOp("save_as_mainfile", _noop_op)
+        return wm_mod
+
+    def _ops_getattr(name):
+        if name == "wm":
+            return _make_wm_submodule()
+        raise AttributeError(name)
+
+    # Model real Blender's scripts/modules/bpy/ops.py where bpy.ops.wm is
+    # resolved via module-level __getattr__ and not initially in __dict__.
+    ops_mod = types.ModuleType("bpy.ops")
+    ops_mod.__getattr__ = _ops_getattr
+
+    monkeypatch.setattr(_bpy, "context", context, raising=False)
+    monkeypatch.setattr(_bpy, "ops", ops_mod, raising=False)
+    monkeypatch.setattr(
+        _bpy,
+        "data",
+        types.SimpleNamespace(window_managers=[context.window_manager]),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "bpy", _bpy)
+    return context, ops_mod, state
+
+
+def test_active_object_survives_read_homefile_in_same_script(monkeypatch):
+    """#463: bpy.context.active_object must stay available after read_homefile()
+    within the same execute_code call."""
+    context, ops_mod, state = _install_file_load_bpy_stub(monkeypatch)
+    server = BlenderMCPServer(port=_free_port())
+
+    result = server.execute_code(
+        "import bpy\n"
+        "bpy.ops.wm.read_homefile(use_empty=True)\n"
+        "print(hasattr(bpy.context, 'active_object'))\n"
+        "print(bpy.context.active_object)\n"
+        "print(bpy.context.window.gen, bpy.context.area.gen)\n"
+    )
+    assert result == {"executed": True, "result": "True\nNone\n2 2\n"}
+    assert len(state["entered"]) == 2
+    assert len(state["exited"]) == 2
+    assert not state["active_stack"]
+    # Temporary wm wrapper must be cleaned up from bpy.ops.__dict__.
+    assert "wm" not in ops_mod.__dict__
+    assert context.area is None
+
+
+def test_context_refreshes_across_multiple_file_loads_and_functions(monkeypatch):
+    """#463: file-load ops inside helpers and repeated loads each get a fresh
+    3D Viewport override, and all overrides unwind in LIFO order."""
+    _context, ops_mod, state = _install_file_load_bpy_stub(monkeypatch)
+    server = BlenderMCPServer(port=_free_port())
+
+    result = server.execute_code(
+        "import bpy\n"
+        "def reset_and_open():\n"
+        "    bpy.ops.wm.read_homefile(use_empty=True)\n"
+        "    assert hasattr(bpy.context, 'active_object')\n"
+        "    assert bpy.context.window.gen == 2\n"
+        "    bpy.ops.wm.open_mainfile(filepath='scene.blend')\n"
+        "    assert hasattr(bpy.context, 'active_object')\n"
+        "    assert bpy.context.window.gen == 3\n"
+        "    bpy.ops.wm.revert_mainfile()\n"
+        "    assert hasattr(bpy.context, 'active_object')\n"
+        "    assert bpy.context.window.gen == 4\n"
+        "reset_and_open()\n"
+        "print('ok')\n"
+    )
+    assert result == {"executed": True, "result": "ok\n"}
+    assert len(state["entered"]) == 4
+    assert len(state["exited"]) == 4
+    assert "wm" not in ops_mod.__dict__
+
+
+def test_cancelled_load_and_non_load_wm_ops_do_not_stack_extra_overrides(monkeypatch):
+    """Non-load wm operators and cancelled loads must not push extra overrides,
+    and operator metadata like poll()/idname() must still work."""
+    _context, ops_mod, state = _install_file_load_bpy_stub(monkeypatch)
+    server = BlenderMCPServer(port=_free_port())
+
+    result = server.execute_code(
+        "import bpy\n"
+        "assert bpy.ops.wm.read_homefile.poll() is True\n"
+        "assert bpy.ops.wm.read_homefile.idname() == 'WM_OT_read_homefile'\n"
+        "assert bpy.ops.wm.open_mainfile(cancel=True) == {'CANCELLED'}\n"
+        "assert bpy.ops.wm.save_as_mainfile() == {'FINISHED'}\n"
+        "print(hasattr(bpy.context, 'active_object'))\n"
+    )
+    assert result == {"executed": True, "result": "True\n"}
+    assert len(state["entered"]) == 1
+    assert len(state["exited"]) == 1
+    assert "wm" not in ops_mod.__dict__
+
+
+def test_wrapper_restored_on_error_and_stashed_op_after_exit_does_not_leak(monkeypatch):
+    """Errors after read_homefile still clean up bpy.ops.wm and unwind overrides,
+    and calling a stashed operator after execute_code exits must not enter a
+    leaked temp_override."""
+    _context, ops_mod, state = _install_file_load_bpy_stub(monkeypatch)
+    server = BlenderMCPServer(port=_free_port())
+
+    detail = _script_error(
+        server,
+        "import bpy\n"
+        "bpy._stashed_read_homefile = bpy.ops.wm.read_homefile\n"
+        "bpy.ops.wm.read_homefile(use_empty=True)\n"
+        "assert hasattr(bpy.context, 'active_object')\n"
+        "raise RuntimeError('boom')\n",
+    )
+    assert detail["exception_type"] == "RuntimeError"
+    assert "wm" not in ops_mod.__dict__
+    assert len(state["entered"]) == 2
+    assert len(state["exited"]) == 2
+    assert not state["active_stack"]
+
+    # Calling the stashed operator outside execute_code must NOT enter an override.
+    assert _bpy._stashed_read_homefile(use_empty=True) == {"FINISHED"}
+    assert len(state["entered"]) == 2
+    assert not state["active_stack"]
+    monkeypatch.delattr(_bpy, "_stashed_read_homefile", raising=False)
+
+
+def test_existing_wm_attribute_on_bpy_ops_is_restored_after_script(monkeypatch):
+    """When bpy.ops already holds a wm attribute in __dict__, restore that exact
+    object instead of deleting it when execute_code finishes."""
+    _context, ops_mod, state = _install_file_load_bpy_stub(monkeypatch)
+    explicit_wm = ops_mod.wm
+    ops_mod.wm = explicit_wm
+    assert ops_mod.__dict__["wm"] is explicit_wm
+
+    server = BlenderMCPServer(port=_free_port())
+    result = server.execute_code(
+        "import bpy\n"
+        "bpy.ops.wm.read_homefile(use_empty=True)\n"
+        "print(hasattr(bpy.context, 'active_object'))\n"
+    )
+    assert result == {"executed": True, "result": "True\n"}
+    assert ops_mod.__dict__["wm"] is explicit_wm
+    assert len(state["entered"]) == 2
+    assert len(state["exited"]) == 2
