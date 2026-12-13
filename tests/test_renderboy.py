@@ -84,7 +84,7 @@ class _Prefs(types.SimpleNamespace):
 
 def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", **prefs):
     monkeypatch.delenv("BLENDERMCP_RENDERBOY_TOKEN", raising=False)
-    monkeypatch.delenv("BLENDERMCP_RENDERBOY_API_URL", raising=False)
+    monkeypatch.setenv("BLENDERMCP_RENDERBOY_API_URL", API)
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
     os.makedirs(tmp_path / "tmp", exist_ok=True)
     scene = types.SimpleNamespace(
@@ -98,7 +98,7 @@ def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", *
     spec = importlib.util.spec_from_file_location(name, ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    settings = dict(renderboy_token=token, renderboy_email="", renderboy_api_url=API, generation_source="BYOK")
+    settings = dict(renderboy_token=token, renderboy_email="", generation_source="BYOK")
     settings.update(prefs)
     prefs_obj = _Prefs(**settings)
     bpy.context.preferences.addons[name] = types.SimpleNamespace(preferences=prefs_obj)
@@ -232,7 +232,7 @@ def rb(monkeypatch, tmp_path):
             return {"stripped": [], "problems": []}, None
 
         monkeypatch.setattr(addon, "renderboy_prepare_blend", prepare)
-        monkeypatch.setattr(addon, "_renderboy_show", lambda path: "shown")
+        monkeypatch.setattr(addon, "_renderboy_show", lambda path: True)
         return addon, fake, scene, prefs
     return make
 
@@ -327,42 +327,25 @@ def test_login_expires_on_its_own_clock_and_can_be_cancelled(monkeypatch, tmp_pa
     assert login.tick() is None and login.state == "cancelled"
 
 
-def test_login_discovers_its_endpoints_and_sends_the_client_id(monkeypatch, tmp_path):
+def test_login_uses_renderboys_endpoints_and_sends_the_client_id(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     sent = []
 
     def request(method, url, headers=None, json=None, params=None, data=None, timeout=None):
         sent.append((method, url, data, headers))
-        if url.endswith("/.well-known/oauth-authorization-server"):
-            return _Response(200, {"device_authorization_endpoint": "https://auth.example.test/da",
-                                   "token_endpoint": "https://auth.example.test/tok"})
-        if url == "https://auth.example.test/da":
+        if url == API + "/oauth/device_authorization":
             return _Response(200, {"device_code": "d1", "user_code": "ABCD-EFGH", "verification_uri": "u",
                                    "expires_in": 600, "interval": 5})
         return _Response(400, {"error": "authorization_pending"})
 
     client = addon.RenderBoyClient(API, http=types.SimpleNamespace(request=request))
     answer, error = client.device_authorization("adas-laptop")
-    assert error is None and answer["token_endpoint"] == "https://auth.example.test/tok"
-    assert sent[1][2] == {"client_id": "mcp-for-blender", "device_name": "adas-laptop"}
+    assert error is None and answer["token_endpoint"] == API + "/oauth/token"
+    assert sent[0][2] == {"client_id": "mcp-for-blender", "device_name": "adas-laptop"}
     assert client.device_token(answer["token_endpoint"], "d1") == ("pending", None)
-    assert sent[2][2]["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+    assert sent[1][2]["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
     assert all(h["User-Agent"].startswith("mcp-for-blender/") for *_, h in sent)
     assert not any("Authorization" in h for *_, h in sent)
-
-
-def test_metadata_without_the_device_grant_falls_back_to_renderboy_paths(monkeypatch, tmp_path):
-    addon, *_ = _load_addon(monkeypatch, tmp_path)
-
-    def request(method, url, **_kw):
-        return _Response(200, {"issuer": API, "token_endpoint": API + "/token",
-                               "grant_types_supported": ["authorization_code"]})
-
-    client = addon.RenderBoyClient(API, http=types.SimpleNamespace(request=request))
-    meta, error = client.oauth_metadata()
-    assert error is None
-    assert meta == {"device_authorization_endpoint": API + "/oauth/device_authorization",
-                    "token_endpoint": API + "/oauth/token"}
 
 
 def test_approved_sign_in_is_kept_in_preferences_never_on_the_scene(monkeypatch, tmp_path):
@@ -602,8 +585,9 @@ def _texts(panel):
 
 
 def _names(panel):
-    """Each render row's name: the details button with the row's state icon."""
-    return [i for i in panel if i.op == "blendermcp.renderboy_render_details" and i.icon != "NONE"]
+    """Each render row's name: a label with the row's state icon, its status the label after it."""
+    return [i for n, i in enumerate(panel[:-1]) if i.kind == "label" and i.icon != "NONE"
+            and i.text not in ("RenderBoy", "No credit") and panel[n + 1].kind == "label"]
 
 
 def _rows(panel):
@@ -617,11 +601,6 @@ def _failure(panel):
         return None
     after = panel[panel.index(_names(panel)[0]) + 2:]
     return next((i for i in after if i.kind == "label" and i.alert), None)
-
-
-def _tip(panel):
-    """The first render row's tooltip, as lines."""
-    return _names(panel)[0].details.split("\n")
 
 
 def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
@@ -643,11 +622,8 @@ def test_connected_shows_the_credit_and_labelled_add_credit_and_disconnect(rb):
     panel = _panel(addon, scene, prefs)
     # The credit sits on the title row, right of "RenderBoy"; the buttons close the box.
     assert _texts(panel) == ["blendermcp_use_renderboy", "RenderBoy", "$2.98", "Add credit", "Disconnect"]
-    assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_add_credit", "Add credit"),
+    assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("wm.url_open", "Add credit"),
                                                                 ("blendermcp.renderboy_disconnect", "Disconnect")]
-    # The account is named where it matters: on Disconnect.
-    tip = addon.BLENDERMCP_OT_RenderBoyDisconnect.description(None, None)
-    assert tip.startswith("Disconnect ada@example.com")
     assert not hasattr(addon, "BLENDERMCP_OT_RenderBoyRefresh")
 
 
@@ -661,16 +637,13 @@ def test_the_credit_reloads_when_the_panel_is_shown_at_most_once_a_minute(rb):
     addon._renderboy_ui["refreshed_at"] -= 61
     panel = _panel(addon, scene, prefs)
     assert me() == 2 and "$2.97" in _texts(panel)
-    # The timer only redraws (the panel, if shown, reloads); it loads once when the add-on is enabled.
-    addon._renderboy_ui["refreshed_at"] = float("-inf")
-    assert addon._renderboy_credit_timer() == 60 and me() == 3
-    assert addon._renderboy_credit_timer() == 60 and me() == 3
 
 
 def test_the_sign_in_code_has_a_large_row_of_its_own(rb):
     addon, _fake, scene, prefs = rb(token="")
     login = addon.RenderBoyDeviceLogin(None, "adas-laptop", spawn=lambda fn: None)
     login.state, login.user_code = "waiting", "WDJB-MJHT"
+    login.verification_uri = "https://renderboy.dev/device"
     addon._renderboy_login = login
     out = []
     root = UI(out)
@@ -687,13 +660,11 @@ def test_a_failed_or_refused_render_shows_in_the_panel_with_its_fix(rb):
     panel = _panel(addon, scene, prefs)
     assert _rows(panel) == [("shot.blend", "Failed")]
     assert _failure(panel).text == BAD_UPLOAD["message"]
-    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, _names(panel)[0])
-    assert tip.split("\n") == ["shot.blend", f"Failed: {BAD_UPLOAD['message']}", f"Fix: {BAD_UPLOAD['fix']}"]
     assert not any(c["url"].endswith("/v1/jobs") for c in fake.calls)
     # A refusal before anything is sent shows the same way.
     scene.render.engine = "BLENDER_EEVEE"
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
-    assert "Cycles" in _tip(_panel(addon, scene, prefs))[-1]
+    assert "Cycles" in _failure(_panel(addon, scene, prefs)).text
     # A new render puts the last one's failure away; once done, its result is the one line.
     scene.render.engine = "CYCLES"
     fake.store = ["ready"]
@@ -712,7 +683,6 @@ def test_a_job_that_failed_shows_its_message_in_its_row(rb):
     # Stopped at its spend limit: the row says so, the reason is the line under it.
     assert _rows(panel) == [("shot.blend", "Spend limit")]
     assert _failure(panel).text == "The render reached its $0.20 limit."
-    assert _tip(panel)[-2:] == ["Failed: The render reached its $0.20 limit.", "Fix: Raise it."]
     assert any(i.op == "wm.url_open" for i in panel)
 
 
@@ -752,7 +722,7 @@ def test_disconnect_and_another_account_forget_the_listed_renders(rb):
     fake.email = "bob@example.com"
     addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "bob@example.com"}})
     assert not addon._renderboy_jobs and addon._renderboy_account["email"] == "bob@example.com"
-    assert not [i for i in _panel(addon, scene, prefs) if i.op == "blendermcp.renderboy_render_details"]
+    assert not _names(_panel(addon, scene, prefs))
 
 
 def test_credit_is_refreshed_when_a_render_ends(rb):
@@ -769,7 +739,7 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     panel = _panel(addon, scene, prefs)
     warning = next(i for i in panel if i.text == "No credit")
     assert warning.alert and warning.icon == "ERROR" and panel.index(warning) == 2
-    assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
+    assert ("wm.url_open", "Add credit") in [(i.op, i.text) for i in panel]
     addon._renderboy_account.update(credit_usd=4.0)
     assert _texts(_panel(addon, scene, prefs))[:3] == ["blendermcp_use_renderboy", "RenderBoy", "$4.00"]
 
@@ -783,22 +753,11 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     assert fake.routes()[-1] == "GET /v1/me" and addon._renderboy_account["credit_usd"] == 0.1
     panel = _panel(addon, scene, prefs)
     assert any(i.text == "$0.10" and i.alert for i in panel)
-    assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
+    assert ("wm.url_open", "Add credit") in [(i.op, i.text) for i in panel]
     assert _rows(panel) == [("shot.blend", "Failed")] and _failure(panel).text == error["message"]
-    assert _tip(panel)[-1] == f"Fix: {error['fix']}"
 
 
-@pytest.mark.parametrize("usd, text", [
-    (0.004788, "$0.00"), (0.005, "$0.01"), (0.125, "$0.12"), (0.375, "$0.38"), (2.978173, "$2.98"),
-    (1234567.5, "$1,234,567.50"), (-1.2, "−$1.20"), (-0.001, "$0.00"), (0, "$0.00"), (None, "$?"), (True, "$?"),
-    ("x", "$?"),
-])
-def test_money_is_written_as_renderboy_writes_it(monkeypatch, tmp_path, usd, text):
-    addon, *_ = _load_addon(monkeypatch, tmp_path)
-    assert addon.renderboy_money(usd) == text
-
-
-def test_render_rows_show_no_money_only_the_tooltip_does(rb):
+def test_render_rows_show_no_money(rb):
     addon, fake, scene, prefs = rb()
     addon._renderboy_jobs["job_abc123"] = fake.job("queued", cost_usd=0.0, frames_total=1, created_at="2026-12-10")
     assert _rows(_panel(addon, scene, prefs)) == [("shot.blend", "Starting")]
@@ -806,7 +765,6 @@ def test_render_rows_show_no_money_only_the_tooltip_does(rb):
                                                  created_at="2026-12-10")
     panel = _panel(addon, scene, prefs)
     assert _rows(panel) == [("shot.blend", "Done")] and not any("$" in t for t in _texts(panel)[3:])
-    assert "Cost: $0.01" in _tip(panel)
 
 
 @pytest.mark.parametrize("job, status, icon", [
@@ -837,11 +795,6 @@ def test_each_render_row_is_the_file_on_the_left_and_its_status_on_the_right(rb,
     failed = job["state"] == "failed"
     assert panel[panel.index(name) + 1].alert == failed
     assert _failure(panel).text == job["error"]["message"] if failed else not _failure(panel)
-    # The tooltip has the rest: the whole name, the state, the frames and the cost.
-    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, name).split("\n")
-    assert tip[:3] == ["castle.blend", "Job job_c", f"State: {job['state']}"]
-    assert f"Frames: {job.get('frames_done') or 0} of 240 rendered" in tip
-    assert any(line.startswith(f"Cost: {addon.renderboy_money(job['cost_usd'])}") for line in tip)
     assert not any("$" in t for t in _texts(panel)[3:] if t not in (job.get("error") or {}).get("message", ""))
 
 
@@ -851,7 +804,6 @@ def test_a_failure_that_names_the_file_isnt_named_twice(monkeypatch, tmp_path):
              "fix": "Remove it."}
     line = addon.renderboy_render_line({"blend_name": "castle.blend", "state": "failed", "error": error})
     assert line == ("castle.blend", "Failed", "Uses what the farm doesn't render: v.mp4 (movie).", "ERROR")
-    assert f"Failed: {error['message']}" in addon.renderboy_render_details({"state": "failed", "error": error})
 
 
 @pytest.mark.parametrize("submission, status", [
@@ -865,74 +817,19 @@ def test_an_upload_row_names_the_file_being_uploaded(rb, submission, status):
     addon._renderboy_submissions["rbsub_1"] = {"submission": "rbsub_1", "name": "castle.blend", **submission}
     panel = _panel(addon, scene, prefs)
     assert _rows(panel) == [("castle.blend", status)]
-    assert next(i for i in panel if i.op == "blendermcp.renderboy_render_details").icon == "EXPORT"
+    assert _names(panel)[0].icon == "EXPORT"
 
 
-def test_a_narrow_sidebar_shortens_the_name_in_its_middle(monkeypatch, tmp_path):
+def test_a_finished_render_is_shown_only_in_an_image_editor_already_open(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
-    fits = lambda n: (lambda text: len(text) <= n)
-    name = "castle_courtyard_night_v12.blend"
-    assert addon.renderboy_fit_name(name, fits(40)) == name
-    # The stem cut in its middle, the extension kept...
-    assert addon.renderboy_fit_name(name, fits(23)) == "castle_c…ight_v12.blend"
-    assert addon.renderboy_fit_name(name, fits(13)) == "cas…v12.blend"
-    # ...then the whole name cut, down to a few characters, then nothing (the tooltip names it).
-    assert addon.renderboy_fit_name(name, fits(9)) == "cast…lend"
-    assert addon.renderboy_fit_name(name, fits(7)) == ""
-    # A failure's reason, the line under the row, is cut at its end.
-    assert addon.renderboy_fit_end("The render reached its $0.20 spend limit.", fits(20)) == "The render reached…"
-
-
-def test_the_panel_fits_the_name_beside_the_status_and_buttons(rb, monkeypatch):
-    addon, fake, scene, prefs = rb()
-    addon._renderboy_jobs["job_abc123"] = fake.job("rendering", blend_name="castle_courtyard_night_v12.blend",
-                                                   frames_done=1, created_at="2026-12-10")
-    asked = []
-    monkeypatch.setattr(addon, "_renderboy_row_fits",
-                        lambda buttons, status="": asked.append((buttons, status)) or (lambda t: len(t) <= 14))
-    panel = _panel(addon, scene, prefs)
-    assert _rows(panel) == [("cast…v12.blend", "1/2")]
-    assert asked == [(2, "1/2")]  # beside its status, its job page and Cancel
-    assert "castle_courtyard_night_v12.blend" in _tip(panel)
-
-
-class _FakePreview:
-    icon_id = 812
-
-
-def test_renderboys_icon_is_one_colour_and_follows_the_theme(monkeypatch, tmp_path):
-    addon, *_ = _load_addon(monkeypatch, tmp_path)
-    n = addon.RENDERBOY_ICON_SIZE
-    alpha = [[int(digit, 16) for digit in row] for row in addon.RENDERBOY_ICON_ALPHA]
-    assert n == 34 and len(alpha) == n and all(len(row) == n for row in alpha)
-    # The logo's tones as alpha levels: its outline opaque, the fills in between, the rest clear.
-    levels = {v for row in alpha for v in row}
-    assert 0 in levels and 15 in levels and len(levels - {0, 15}) >= 4
-    assert 300 < sum(v > 0 for row in alpha for v in row) < 900
-    pixels = addon.renderboy_icon_pixels((0.1, 0.2, 0.3))
-    # Premultiplied, as an icon is drawn: each pixel the colour times its alpha, clear all zeros.
-    assert len(pixels) == n * n * 4
-    for i in range(0, len(pixels), 4):
-        a = pixels[i + 3]
-        assert pixels[i:i + 3] == pytest.approx([0.1 * a, 0.2 * a, 0.3 * a])
-    # Bottom row first, as Blender keeps pixels.
-    assert pixels[3::4][:n] == [v / 15 for v in alpha[-1]] and pixels[3::4][-n:] == [v / 15 for v in alpha[0]]
-    # Tinted with the theme's text colour, and again when the theme changes.
-    preview = _FakePreview()
-    addon._renderboy_icons.update(previews={"renderboy": preview}, colour=None)
-    monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.9, 0.9, 0.9))
-    assert addon.renderboy_icon_args() == {"icon_value": 812}
-    first = preview.icon_pixels_float[3::4].index(1.0) * 4
-    assert preview.icon_pixels_float[first:first + 3] == [0.9, 0.9, 0.9] and preview.icon_size == (n, n)
-    monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.1, 0.1, 0.1))
-    addon.renderboy_icon_args()
-    assert preview.icon_pixels_float[first:first + 3] == [0.1, 0.1, 0.1] == preview.image_pixels_float[first:first + 3]
-    # Not made (or failed to): the title row keeps Blender's film-reel icon.
-    addon._renderboy_icons.update(previews=None, colour=None)
-    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
-    preview.icon_id = 0
-    addon._renderboy_icons.update(previews={"renderboy": preview})
-    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
+    view = types.SimpleNamespace(type="VIEW_3D")
+    screen = types.SimpleNamespace(areas=[view])
+    wm = types.SimpleNamespace(windows=[types.SimpleNamespace(screen=screen)])
+    # No Image Editor: the layout is left as it is.
+    assert addon._renderboy_image_area(wm) == (None, None) and view.type == "VIEW_3D"
+    editor = types.SimpleNamespace(type="IMAGE_EDITOR")
+    screen.areas.append(editor)
+    assert addon._renderboy_image_area(wm)[1] is editor
 
 
 def test_the_finished_render_opens_its_video_or_else_its_first_frame(monkeypatch, tmp_path):
@@ -1093,11 +990,9 @@ class Ctx:
 
 @pytest.fixture
 def cloud(monkeypatch, tmp_path):
-    """render_cloud against a fake addon, its pending renders in tmp_path.
-    fast() makes every wait end at once; slow() makes it run out of time."""
+    """render_cloud against a fake addon. A poll of 0 makes every wait end at
+    once; a long one makes it run out of time."""
     from blender_mcp import renderboy, server
-    pending = tmp_path / "pending-renders.json"
-    monkeypatch.setattr(server, "_pending_renders", lambda: renderboy.Pending(pending))
 
     def use(replies, poll=0.0):
         send = FakeAddon(replies)
@@ -1108,7 +1003,7 @@ def cloud(monkeypatch, tmp_path):
     def call(**kwargs):
         return json.loads(asyncio.run(server.render_cloud(Ctx(), **kwargs)))
 
-    return types.SimpleNamespace(use=use, call=call, pending=lambda: renderboy.Pending(pending)._load())
+    return types.SimpleNamespace(use=use, call=call)
 
 
 JOB = {"job_id": "job_abc123", "state": "queued", "frames_total": 2, "frames_done": 0, "cost_usd": 0.0,
@@ -1117,7 +1012,7 @@ DONE = {**JOB, "state": "done", "frames_done": 2, "cost_usd": 0.12}
 FETCHED = {"state": "done", "folder": "/shots/renders/job_abc123", "temporary": False, "done": 3, "total": 3,
            "files": ["/shots/renders/job_abc123/frames/0001.png", "/shots/renders/job_abc123/frames/0002.png",
                      "/shots/renders/job_abc123/video.mp4"], "opened": "/shots/renders/job_abc123/video.mp4",
-           "job": DONE}
+           "on_screen": True, "job": DONE}
 
 
 def test_render_cloud_starts_waits_and_downloads_the_finished_render(cloud):
@@ -1133,48 +1028,49 @@ def test_render_cloud_starts_waits_and_downloads_the_finished_render(cloud):
     assert {k: submitted[k] for k in ("frames", "gpus", "max_spend_usd")} == {"frames": "1-2", "gpus": 1,
                                                                               "max_spend_usd": 0.5}
     assert re.fullmatch(r"mcp-[0-9a-f]{32}", submitted["idempotency_key"])
-    assert cloud.pending() == []
 
 
-def test_render_cloud_hands_back_a_handle_and_a_repeat_resumes_instead_of_paying_again(cloud):
+def test_a_render_loaded_but_not_on_screen_says_where_to_find_it(cloud):
+    cloud.use({"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": DONE},
+               "renderboy_fetch": {**FETCHED, "on_screen": False}})
+    reply = cloud.call(frames="1-2")
+    assert reply["opened_in_blender"] == FETCHED["opened"] and "Image Editor" in reply["note"]
+
+
+def test_render_cloud_hands_back_a_handle_and_only_the_handle_resumes(cloud):
     checks = [{"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5, "size": 10}]
     send = cloud.use({"renderboy_submit": {"submission": "rbsub_1", "state": "preparing"},
                       "renderboy_check": lambda _p: checks[0], "renderboy_fetch": FETCHED}, poll=100)
     first = cloud.call(frames="1-2")
     assert first["state"] == "unfinished" and first["job"] == "rbsub_1" and "50%" in first["status"]
     assert 'render_cloud(job="rbsub_1")' in first["next"]
-    # The same request again, now that RenderBoy has the job: resumed, not bought twice.
+    # job= only waits: nothing new is bought, and once it ends the files come down.
     checks[0] = {"job": {**JOB, "state": "rendering", "frames_done": 1}}
-    again = cloud.call(frames="1-2")
-    assert again["job"] == "job_abc123" and again["page_url"] == JOB["page_url"] and "resumed" in again["note"]
-    assert len(send.sent("renderboy_submit")) == 1
-    assert [e["handle"] for e in cloud.pending()] == ["job_abc123"]
-    # job= only waits, and once it ends the files come down.
+    again = cloud.call(job="rbsub_1")
+    assert again["job"] == "job_abc123" and again["page_url"] == JOB["page_url"]
     checks[0] = {"job": DONE}
-    cloud.use({"renderboy_check": lambda _p: checks[0], "renderboy_fetch": FETCHED})
     done = cloud.call(job="job_abc123")
-    assert done["state"] == "done" and done["files"] == 3 and cloud.pending() == []
-    # Once it has ended, the same request is a new render.
-    send = cloud.use({"renderboy_submit": {"submission": "rbsub_2"}, "renderboy_check": {"job": DONE},
-                      "renderboy_fetch": FETCHED})
-    cloud.call(frames="1-2")
+    assert done["state"] == "done" and done["files"] == 3
     assert len(send.sent("renderboy_submit")) == 1
 
 
-def test_a_repeat_after_blender_lost_the_upload_starts_it_again_under_the_same_key(cloud):
+def test_the_same_request_again_is_a_new_render_since_the_scene_may_have_changed(cloud):
+    # The scene's lighting changed between two "render frame 1" requests: the
+    # second must render the new scene, not hand back the first render.
+    send = cloud.use({"renderboy_submit": [{"submission": "rbsub_1"}, {"submission": "rbsub_2"}],
+                      "renderboy_check": lambda p: {"submission": p["job_id"], "state": "preparing"}}, poll=100)
+    assert cloud.call(frames="1", gpus=1, max_spend_usd=0.3)["job"] == "rbsub_1"
+    assert cloud.call(frames="1", gpus=1, max_spend_usd=0.3)["job"] == "rbsub_2"
+    keys = [p["idempotency_key"] for p in send.sent("renderboy_submit")]
+    assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_an_upload_blender_lost_is_reported_not_started_again(cloud):
     lost = {"error": {"code": "NOT_FOUND", "message": "This Blender session has no such render.", "fix": "x"}}
-    send = cloud.use({"renderboy_submit": {"submission": "rbsub_1"},
-                      "renderboy_check": {"submission": "rbsub_1", "state": "preparing"}}, poll=100)
-    cloud.call(gpus=2)
-    # Blender restarted: it no longer knows rbsub_1.
-    send = cloud.use({"renderboy_submit": {"submission": "rbsub_2"},
-                      "renderboy_check": lambda p: lost if p["job_id"] == "rbsub_1" else {"job": DONE},
-                      "renderboy_fetch": FETCHED})
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_2"}, "renderboy_check": lost})
     error = cloud.call(job="rbsub_1")["error"]
-    assert error["code"] == "NOT_FOUND" and "same frames" in error["fix"] and not send.sent("renderboy_submit")
-    first_key = cloud.pending()[0]["idempotency_key"]
-    assert cloud.call(gpus=2)["state"] == "done"
-    assert [p["idempotency_key"] for p in send.sent("renderboy_submit")] == [first_key]
+    assert error["code"] == "NOT_FOUND" and "renderboy.dev" in error["fix"]
+    assert not send.sent("renderboy_submit")
 
 
 def test_render_cloud_passes_renderboy_errors_through_unchanged(cloud):
@@ -1184,7 +1080,7 @@ def test_render_cloud_passes_renderboy_errors_through_unchanged(cloud):
     assert cloud.call(gpus=20) == {"error": error}
     cloud.use({"renderboy_submit": {"submission": "rbsub_1"},
                "renderboy_check": {"submission": "rbsub_1", "state": "failed", "error": error}})
-    assert cloud.call(gpus=20) == {"error": error} and cloud.pending() == []
+    assert cloud.call(gpus=20) == {"error": error}
     cloud.use({"renderboy_check": {"job": DONE}, "renderboy_fetch": {"state": "failed", "error": error}})
     assert cloud.call(job="job_abc123") == {"error": error}
 
@@ -1198,9 +1094,23 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
 
     monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
     monkeypatch.setattr(server, "_addon_protocol", lambda: 20)
-    monkeypatch.setattr(server, "_pending_renders", lambda: __import__("blender_mcp").renderboy.Pending(None))
     error = json.loads(asyncio.run(server.render_cloud(Ctx())))["error"]
     assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
+
+
+@pytest.mark.parametrize("reply, shown", [
+    ({"enabled": False}, "off"),
+    ({"enabled": True, "blender_supported": True}, "on"),
+    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 5.2 or older"),
+])
+def test_addon_status_says_when_this_blender_is_too_new_for_renderboy(reply, shown):
+    from blender_mcp import server
+
+    class Conn:
+        def send_command(self, command, params=None):
+            return reply if command == "get_renderboy_status" else {"enabled": False}
+
+    assert server._integrations(Conn(), [])["render"] == {"renderboy": shown}
 
 
 def test_render_cloud_says_it_is_paid_to_ask_first_and_that_previews_are_local():
@@ -1208,5 +1118,6 @@ def test_render_cloud_says_it_is_paid_to_ask_first_and_that_previews_are_local()
     doc = " ".join(server.render_cloud.__doc__.split())
     assert "paid" in doc and "ask them first" in doc and "look(" in doc
     assert "Without job, it starts a new paid render" in doc and "render_cloud(job=...)" in doc
+    assert "resumes it instead of paying again" not in doc
     for retired in ("render_on_renderboy", "check_render", "get_render_result"):
         assert not hasattr(server, retired)

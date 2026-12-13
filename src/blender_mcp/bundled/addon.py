@@ -7889,12 +7889,8 @@ RENDERBOY_NETWORK_ERROR = renderboy_error(
 
 
 def renderboy_api_url():
-    """The API's base URL: the preference, else BLENDERMCP_RENDERBOY_API_URL,
-    else RenderBoy's own. Main thread only (it reads the preferences)."""
-    prefs = _premium_prefs()
-    value = getattr(prefs, "renderboy_api_url", "") if prefs else ""
-    value = (value or os.getenv("BLENDERMCP_RENDERBOY_API_URL", "")).strip()
-    return (value or RENDERBOY_API_URL_DEFAULT).rstrip("/")
+    """The API's base URL: BLENDERMCP_RENDERBOY_API_URL, else RenderBoy's own."""
+    return (os.getenv("BLENDERMCP_RENDERBOY_API_URL", "").strip() or RENDERBOY_API_URL_DEFAULT).rstrip("/")
 
 
 def renderboy_token_source():
@@ -7998,21 +7994,6 @@ class RenderBoyClient:
                                          "Try again in a few minutes.")
         return data, None
 
-    def oauth_metadata(self):
-        """RFC 8414 metadata: where the device grant's two endpoints are. A
-        host whose metadata is another server's (one host serving every part,
-        as a local run of RenderBoy does) gets RenderBoy's own paths."""
-        data, error = self.request("GET", "/.well-known/oauth-authorization-server", auth=False)
-        if error:
-            return None, error
-        if not data.get("device_authorization_endpoint"):
-            return {"device_authorization_endpoint": self.api_url + RENDERBOY_DEVICE_AUTHORIZATION_PATH,
-                    "token_endpoint": self.api_url + RENDERBOY_TOKEN_PATH}, None
-        if not data.get("token_endpoint"):
-            return None, renderboy_error("BAD_RESPONSE", "RenderBoy's sign-in metadata has no token endpoint.",
-                                         "Check the RenderBoy API URL in the add-on preferences.")
-        return data, None
-
     def _form(self, url, fields):
         try:
             response = self._http().request("POST", url, headers=dict(RENDERBOY_HEADERS), data=fields,
@@ -8023,16 +8004,13 @@ class RenderBoyClient:
 
     def device_authorization(self, device_name):
         """Start a sign-in (RFC 8628 3.1): (answer, None) or (None, message)."""
-        meta, error = self.oauth_metadata()
-        if error:
-            return None, error["message"]
-        status, data = self._form(meta["device_authorization_endpoint"],
+        status, data = self._form(self.api_url + RENDERBOY_DEVICE_AUTHORIZATION_PATH,
                                   {"client_id": RENDERBOY_CLIENT_ID, "device_name": device_name})
         if status is None:
             return None, RENDERBOY_NETWORK_ERROR["message"]
         if status != 200 or not data.get("device_code") or not data.get("user_code"):
             return None, _renderboy_oauth_message(data) or f"RenderBoy answered HTTP {status}."
-        return {**data, "token_endpoint": meta["token_endpoint"]}, None
+        return {**data, "token_endpoint": self.api_url + RENDERBOY_TOKEN_PATH}, None
 
     def device_token(self, token_endpoint, device_code):
         """One token request (RFC 8628 3.4): see renderboy_token_reply."""
@@ -8321,20 +8299,6 @@ def renderboy_refresh_if_stale(clock=time.monotonic):
         renderboy_refresh_account()
 
 
-def _renderboy_credit_timer():
-    """Every RENDERBOY_CREDIT_REFRESH_S while the add-on is enabled: redraw the
-    sidebar, so the panel, if it is on screen, reloads a stale credit as it
-    draws. Nothing is asked of RenderBoy while the panel isn't shown."""
-    if _renderboy_stop.is_set():
-        return None
-    if _renderboy_ui.get("refreshed_at") == float("-inf"):
-        # The add-on was just enabled: load the credit now.
-        with suppress(Exception):
-            renderboy_refresh_account()
-    _premium_tag_redraw()
-    return RENDERBOY_CREDIT_REFRESH_S
-
-
 def _renderboy_logout_worker(client):
     client.request("POST", "/v1/logout")
 
@@ -8355,36 +8319,11 @@ def renderboy_disconnect():
     _renderboy_wake()
 
 
-def renderboy_money(usd):
-    """Money as RenderBoy writes it: dollars to the cent, a tie going to the
-    even cent, thousands grouped, and below zero "−$1.20" (the sign before the
-    dollar, and only when a digit isn't 0)."""
-    import decimal
-    if isinstance(usd, bool):
-        return "$?"
-    try:
-        value = decimal.Decimal(float(usd))
-    except (TypeError, ValueError):
-        return "$?"
-    if not value.is_finite():
-        return "$?"
-    text = f"{abs(value).quantize(decimal.Decimal('0.01'), rounding=decimal.ROUND_HALF_EVEN):,.2f}"
-    return f"−${text}" if value < 0 and any(c in "123456789" for c in text) else f"${text}"
-
-
 def renderboy_credit_label():
-    account = _renderboy_account
-    if account.get("credit_usd") is None:
+    try:
+        return f"${float(_renderboy_account['credit_usd']):,.2f}"
+    except (KeyError, TypeError, ValueError):
         return ""
-    return renderboy_money(account["credit_usd"])
-
-
-def renderboy_disconnect_tooltip():
-    """The Disconnect button's tooltip, which names the account."""
-    prefs = _premium_prefs()
-    email = _renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
-    return (f"Disconnect {email}" if email else "Disconnect") + \
-        ": sign this Blender out of RenderBoy and forget its token"
 
 
 def renderboy_no_credit():
@@ -8954,7 +8893,7 @@ def _renderboy_fetch_worker(client, job_id, fetch):
 
 def _renderboy_fetch_reply(fetch):
     reply = {key: fetch.get(key) for key in ("state", "folder", "temporary", "done", "total")}
-    for key in ("error", "files", "opened"):
+    for key in ("error", "files", "opened", "on_screen"):
         if fetch.get(key):
             reply[key] = fetch[key]
     if fetch.get("job"):
@@ -8963,32 +8902,13 @@ def _renderboy_fetch_reply(fetch):
 
 
 def _renderboy_image_area(wm):
-    """Where a finished render is shown: an Image Editor already on screen, else
-    an area of the main window switched to one (a second 3D View, else the left
-    half of the largest 3D View, so the sidebar stays in sight). Never a new
-    window. (window, area), or (None, None)."""
+    """An Image Editor already on screen, to show a finished render in: the
+    person's layout is never changed. (window, area), or (None, None)."""
     for window in wm.windows:
         for area in window.screen.areas:
             if area.type == "IMAGE_EDITOR":
                 return window, area
-    window = getattr(bpy.context, "window", None) or (wm.windows[0] if wm.windows else None)
-    if window is None:
-        return None, None
-    views = sorted((a for a in window.screen.areas if a.type == "VIEW_3D"), key=lambda a: a.width * a.height,
-                   reverse=True)
-    if len(views) > 1:
-        area = views[-1]
-    elif views:
-        before = set(window.screen.areas[:])
-        with bpy.context.temp_override(window=window, area=views[0]):
-            bpy.ops.screen.area_split(direction='VERTICAL', factor=0.5)
-        halves = [views[0]] + [a for a in window.screen.areas if a not in before]
-        area = min(halves, key=lambda a: a.x)
-    else:
-        area = max(window.screen.areas, key=lambda a: a.width * a.height, default=None)
-    if area is not None:
-        area.type = "IMAGE_EDITOR"
-    return window, area
+    return None, None
 
 
 def _renderboy_fit_view(window, area, tries=30):
@@ -9015,18 +8935,18 @@ def _renderboy_fit_view(window, area, tries=30):
 
 
 def _renderboy_show(path):
-    """Open an image or a video in an Image Editor, fitted to it. Main thread
-    only. The image's name, or None."""
+    """Load an image or a video into Blender, and show it fitted in an Image
+    Editor if one is open. Main thread only. True when it is on screen."""
     image = bpy.data.images.load(path, check_existing=True)
     # Shown, not part of the scene: the next render leaves it out.
     image["blendermcp_renderboy_result"] = True
     window, area = _renderboy_image_area(bpy.context.window_manager)
     if area is None:
-        return None
+        return False
     area.spaces.active.image = image
     area.tag_redraw()
     _renderboy_fit_view(window, area)
-    return image.name
+    return True
 
 
 def renderboy_shown_file(files):
@@ -9044,7 +8964,7 @@ def renderboy_shown_file(files):
 def renderboy_fetch(job_id=None):
     """Download every file of a job into renders/<job id>/ next to the .blend,
     on a worker thread. Each call says how far it got; the one that sees it
-    finish opens the video, or else the first frame, in an Image Editor."""
+    finish loads the video, or else the first frame, into Blender."""
     job_id = str(job_id or "")
     if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
         job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
@@ -9076,7 +8996,8 @@ def renderboy_fetch(job_id=None):
         fetch["opened"] = None
         if shown:
             try:
-                fetch["opened"] = _renderboy_show(shown) and shown
+                fetch["on_screen"] = _renderboy_show(shown)
+                fetch["opened"] = shown
             except Exception as e:
                 print(f"BlenderMCP: couldn't open {shown}: {e}")
     return _renderboy_fetch_reply(fetch)
@@ -9123,201 +9044,22 @@ def renderboy_shutdown():
         _renderboy_login.cancel()
         _renderboy_login = None
     with suppress(Exception):
-        for timer in (_renderboy_timer, _renderboy_credit_timer):
-            if bpy.app.timers.is_registered(timer):
-                bpy.app.timers.unregister(timer)
-
-
-# RenderBoy's icon, its propeller cap, in one colour like Blender's own icons.
-# It is RenderBoy's logo (renderboy.dev/icon-192.png) on its own pixel grid,
-# each pixel's tone kept as an alpha level: the outline opaque, the cap, its
-# seam and the two propeller blades lighter or darker. One hex digit a pixel
-# (alpha = digit / 15), top row first. It is tinted with the theme's text
-# colour, so it follows the theme as the built-in icons do.
-RENDERBOY_ICON_SIZE = 34
-RENDERBOY_ICON_ALPHA = (
-    "0000000000000000000000000000000000",
-    "0000000000000000000000000000000000",
-    "000000000000000000ffffffffffff0000",
-    "000000000fffffffffbbbbbbbbbbbbff00",
-    "0000000ffffffffffff58bbbbbbbbbbbf0",
-    "000000fffffffffffff88eeeeeeeeeff00",
-    "0000000fffffffffffffffffffffff0000",
-    "000000000ffffffffffff0000000000000",
-    "000000000000000000f88f000000000000",
-    "0000000000000ffffffffffffff0000000",
-    "00000000000ff5558888888faaaff00000",
-    "0000000000f558888888888afaaaaf0000",
-    "000000000f5888888888888aafaaaaf000",
-    "00000000f588888888888888aafaaaaf00",
-    "0000000f5888888888888888aaafaaaaf0",
-    "0000000f5888888888888888aaafaaaaf0",
-    "0000000f5888888888888888aaaafaaaf0",
-    "000000f588888888888888888aaafaaaaf",
-    "000000f588888888888888888aaafaaaaf",
-    "000000f588888888888888888aaaafaaaf",
-    "000000f588888888888888888aaaafaaaf",
-    "000000f588888888888888888aaaaafaaf",
-    "000000fff8888888888888888aaaaafaff",
-    "000000f58fffffffffffffffffffffffff",
-    "00000f588888888888888888aaaaafff00",
-    "0000f588888888888888888aaaaaf00000",
-    "000f588888888888888888aaaaaf000000",
-    "00f555588888888888888aaaaaf0000000",
-    "0f55ffffff8888888888aaaaaf00000000",
-    "f5ff000000ff888888aaaaaaf000000000",
-    "ff0000000000ff888aaaaaff0000000000",
-    "00000000000000ff8aaaaf000000000000",
-    "0000000000000000fffff0000000000000",
-    "0000000000000000000000000000000000",
-)
-_renderboy_icons = {"previews": None, "colour": None}
-
-
-def renderboy_icon_pixels(colour):
-    """The icon as RGBA floats in `colour`, bottom row first as Blender keeps
-    pixels, and premultiplied (an icon is drawn so): clear is all zeros."""
-    pixels = []
-    for row in reversed(RENDERBOY_ICON_ALPHA):
-        for digit in row:
-            alpha = int(digit, 16) / 15
-            pixels += (colour[0] * alpha, colour[1] * alpha, colour[2] * alpha, alpha)
-    return pixels
-
-
-def _renderboy_theme_text():
-    try:
-        return tuple(round(c, 3) for c in bpy.context.preferences.themes[0].user_interface.wcol_regular.text[:3])
-    except Exception:
-        return (0.9, 0.9, 0.9)
-
-
-def _renderboy_tint_icon(preview):
-    """Draw the icon in the theme's text colour, again when the theme changes."""
-    colour = _renderboy_theme_text()
-    if _renderboy_icons.get("colour") == colour:
-        return
-    pixels = renderboy_icon_pixels(colour)
-    preview.icon_size = preview.image_size = (RENDERBOY_ICON_SIZE, RENDERBOY_ICON_SIZE)
-    preview.icon_pixels_float = pixels
-    preview.image_pixels_float = pixels
-    _renderboy_icons["colour"] = colour
-
-
-def renderboy_load_icon():
-    """Make RenderBoy's icon in a preview collection. Never raises: on any
-    failure the title row keeps a built-in icon."""
-    renderboy_free_icon()
-    try:
-        import bpy.utils.previews
-        previews = bpy.utils.previews.new()
-        _renderboy_icons["previews"] = previews
-        _renderboy_tint_icon(previews.new("renderboy"))
-    except Exception as e:
-        renderboy_free_icon()
-        print(f"RenderBoy icon not loaded: {e}")
-
-
-def renderboy_free_icon():
-    previews = _renderboy_icons.get("previews")
-    _renderboy_icons.update(previews=None, colour=None)
-    if previews is not None:
-        with suppress(Exception):
-            import bpy.utils.previews
-            bpy.utils.previews.remove(previews)
-
-
-def renderboy_icon_args():
-    """The title row's icon: RenderBoy's own, in the theme's colour, else the
-    built-in film reel."""
-    with suppress(Exception):
-        preview = _renderboy_icons["previews"]["renderboy"]
-        _renderboy_tint_icon(preview)
-        if preview.icon_id:
-            return {"icon_value": preview.icon_id}
-    return {"icon": 'RENDER_ANIMATION'}
+        if bpy.app.timers.is_registered(_renderboy_timer):
+            bpy.app.timers.unregister(_renderboy_timer)
 
 
 # An upload's progress, as short as the row says it.
 RENDERBOY_PREPARING = {"preparing": "Preparing", "storing": "Storing", "creating": "Starting"}
 RENDERBOY_JOB_ICONS = {"queued": 'TIME', "preparing": 'TIME', "stopping": 'PAUSE', "done": 'CHECKMARK',
                        "cancelled": 'CANCEL', "failed": 'ERROR'}
-
-
-def _renderboy_middle(text, keep):
-    """`text` in `keep` characters, the "…" in its middle."""
-    if len(text) <= keep:
-        return text
-    head = max(1, keep // 2)
-    tail = max(0, keep - 1 - head)
-    return text[:head] + "…" + (text[len(text) - tail:] if tail else "")
-
-
-RENDERBOY_NAME_MIN = 8
-
-
-def renderboy_fit_name(name, fits):
-    """The .blend's name as it fits, `fits(text)` saying whether it does: whole;
-    then its stem cut in its middle, the extension kept ("castle…v12.blend");
-    then the whole name cut, down to a few characters; then nothing (the
-    tooltip names the file)."""
-    stem, dot, ext = name.rpartition(".")
-    shorter = [name]
-    if dot and stem and len(ext) <= 6:
-        shorter += [_renderboy_middle(stem, keep) + dot + ext for keep in range(len(stem) - 1, 3, -1)]
-    shorter += [_renderboy_middle(name, keep) for keep in range(len(name) - 1, RENDERBOY_NAME_MIN - 1, -1)]
-    return next((short for short in shorter if fits(short)), "")
-
-
-def renderboy_fit_end(text, fits):
-    """`text` as it fits, cut at its end ("Out of mem…")."""
-    if fits(text):
-        return text
-    for keep in range(len(text) - 1, 0, -1):
-        short = text[:keep].rstrip() + "…"
-        if fits(short):
-            return short
-    return "…"
-
-
-def _renderboy_text_px(text, ui_scale):
-    """How wide `text` is drawn in the sidebar, in pixels."""
-    try:
-        import blf
-        blf.size(0, bpy.context.preferences.ui_styles[0].widget.points * ui_scale)
-        return blf.dimensions(0, text)[0]
-    except Exception:
-        return len(text) * 7 * ui_scale
-
-
-def _renderboy_row_fits(buttons, status=""):
-    """Whether a row's left text fits the sidebar beside its icon, its status
-    on the right and `buttons` icon buttons; anything fits where the width
-    isn't known."""
-    try:
-        ui_scale = bpy.context.preferences.system.ui_scale
-        width = bpy.context.region.width
-    except Exception:
-        return lambda text: True
-    # The region's tab column, the panel's and the box's margins, the row's icon
-    # and the text's padding, then its icon buttons and its status (measured in
-    # Blender 5.2).
-    room = width - (92 + 21 * buttons) * ui_scale
-    if status:
-        room -= _renderboy_text_px(status, ui_scale) + 14 * ui_scale
-    return lambda text: _renderboy_text_px(text, ui_scale) <= room
-
-
 # A failure that is the render stopping at a limit says which.
 RENDERBOY_STOPPED = {"SPEND_LIMIT_REACHED": "Spend limit", "OUT_OF_CREDIT": "No credit"}
 
 
 def renderboy_render_line(job, error=None):
-    """A render's row before its name is fitted: (name, status, reason, icon).
-    The status, on the right, is the shortest word for where it is ("Starting",
-    "12/240" while rendering, "Done", "Failed"...); `reason` is a failure's
-    one line, else None. No money and no frames but while rendering: they are
-    in the tooltip."""
+    """A render's row: (name, status, reason, icon). The status, on the right,
+    is the shortest word for where it is ("Starting", "12/240" while rendering,
+    "Done", "Failed"...); `reason` is a failure's message, else None."""
     name = job.get("blend_name") or job.get("name") or "scene.blend"
     state = job.get("state") or ""
     if error is None and state == "failed" and isinstance(job.get("error"), dict):
@@ -9338,64 +9080,24 @@ def renderboy_render_line(job, error=None):
     return name, status, None, RENDERBOY_JOB_ICONS.get(state, 'RENDER_ANIMATION')
 
 
-def renderboy_render_details(job, error=None):
-    """The row's tooltip: the whole name, the state, the frames and the cost, and
-    for a failure its message and fix."""
-    name = job.get("blend_name") or job.get("name") or "scene.blend"
-    state = job.get("state") or ""
-    if error is None and state == "failed" and isinstance(job.get("error"), dict):
-        error = job["error"]
-    lines = [name]
-    if job.get("job_id"):
-        lines.append(f"Job {job['job_id']}")
-    if state:
-        lines.append(f"State: {state}")
-    if job.get("frames_total"):
-        lines.append(f"Frames: {job.get('frames_done') or 0} of {job['frames_total']} rendered")
-    if job.get("cost_usd") is not None and job.get("job_id"):
-        spent = renderboy_money(job["cost_usd"])
-        lines.append(f"Cost: {spent}" if state in RENDERBOY_FINAL_STATES else f"Cost: {spent} so far")
-    if job.get("max_spend_usd") is not None:
-        lines.append(f"Spend limit: {renderboy_money(job['max_spend_usd'])}")
-    if error:
-        lines.append(f"Failed: {error.get('message') or error.get('code') or 'Unknown error'}")
-        if error.get("fix"):
-            lines.append(f"Fix: {error['fix']}")
-    return lines
-
-
-def _renderboy_draw_row(col, name, status, icon, details, reason=None, page_url="", cancel_job=""):
-    """One row: the file's name (fitted) on the left, the status on the right,
-    then the job page and Cancel buttons. Hovering either text, or clicking it,
-    gives `details`."""
-    failed = reason is not None
-    buttons = bool(page_url) + bool(cancel_job)
+def _renderboy_draw_row(col, name, status, icon, reason=None, page_url="", cancel_job=""):
+    """One row: the file's name on the left, the status on the right, then the
+    job page and Cancel buttons; a failure's reason in red underneath."""
     row = col.row(align=True)
-    left = row.row(align=True)
-    left.alignment = 'LEFT'  # the text from the left, as a label's
-    text = renderboy_fit_name(name, _renderboy_row_fits(buttons, status))
-    op = left.operator("blendermcp.renderboy_render_details", text=text, icon=icon, emboss=False)
-    op.details, op.failed = details, failed
+    row.label(text=name, icon=icon)
     right = row.row(align=True)
     right.alignment = 'RIGHT'
-    if failed:
-        # In red, as text: an alert button would be a red block.
-        sub = right.row(align=True)
-        sub.alert = True
-        sub.label(text=status)
-    else:
-        op = right.operator("blendermcp.renderboy_render_details", text=status, emboss=False)
-        op.details, op.failed = details, failed
+    sub = right.row(align=True)
+    sub.alert = reason is not None
+    sub.label(text=status)
     if page_url:
         right.operator("wm.url_open", text="", icon='URL').url = page_url
     if cancel_job:
         right.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = cancel_job
-    if failed:
-        # The reason in one red line underneath; the name's tooltip, or a click
-        # on it, gives all of it and the fix.
+    if reason is not None:
         line = col.row(align=True)
         line.alert = True
-        line.label(text=renderboy_fit_end(reason, _renderboy_row_fits(-1)))
+        line.label(text=reason)
 
 
 def _renderboy_draw_job(col, job, error=None):
@@ -9404,8 +9106,7 @@ def _renderboy_draw_job(col, job, error=None):
     state = job.get("state") or ""
     name, status, reason, icon = renderboy_render_line(job, error)
     cancel = state not in RENDERBOY_FINAL_STATES and state != "stopping" and job.get("job_id")
-    _renderboy_draw_row(col, name, status, icon, "\n".join(renderboy_render_details(job, error)), reason,
-                        job.get("page_url") or "", cancel or "")
+    _renderboy_draw_row(col, name, status, icon, reason, job.get("page_url") or "", cancel or "")
 
 
 def renderboy_upload_status(submission):
@@ -9428,7 +9129,7 @@ def renderboy_draw_panel(layout, scene, prefs):
     box = layout.box()
     row = box.row()
     row.prop(scene, "blendermcp_use_renderboy", text="")
-    row.label(text="RenderBoy", **renderboy_icon_args())
+    row.label(text="RenderBoy", icon='RENDER_ANIMATION')
     if connected:
         # The credit, loaded again when the panel is shown and it is a minute old.
         with suppress(Exception):
@@ -9458,7 +9159,8 @@ def renderboy_draw_panel(layout, scene, prefs):
             col.label(text="Starting sign-in...", icon='TIME')
         row = col.row(align=True)
         row.scale_y = 0.9
-        row.operator("blendermcp.renderboy_open_link", text="Open link again", icon='URL')
+        if login.link:
+            row.operator("wm.url_open", text="Open link again", icon='URL').url = login.link
         row.operator("blendermcp.renderboy_cancel_connect", text="Cancel", icon='X')
         return
     if not connected:
@@ -9481,9 +9183,8 @@ def renderboy_draw_panel(layout, scene, prefs):
     if preparing or running:
         col.separator()
         for submission in preparing:
-            name, status = submission.get("name") or "scene.blend", renderboy_upload_status(submission)
-            _renderboy_draw_row(col, name, status, 'EXPORT',
-                                "\n".join(line for line in (name, status, submission.get("detail")) if line))
+            _renderboy_draw_row(col, submission.get("name") or "scene.blend", renderboy_upload_status(submission),
+                                'EXPORT')
         for job in running:
             _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
     elif error:
@@ -9493,29 +9194,18 @@ def renderboy_draw_panel(layout, scene, prefs):
             _renderboy_draw_job(col, job, error)
         else:
             name, status, reason, icon = renderboy_render_line({"name": last.get("name")}, error)
-            _renderboy_draw_row(col, name, status, icon,
-                                "\n".join(renderboy_render_details({"name": last.get("name")}, error)), reason)
+            _renderboy_draw_row(col, name, status, icon, reason)
     elif jobs:
         col.separator()
         _renderboy_draw_job(col, jobs[0])
 
-    # At the bottom of the box: Add credit and Disconnect (its tooltip names the account).
+    # At the bottom of the box: Add credit and Disconnect.
     col.separator()
     row = col.row(align=True)
-    row.operator("blendermcp.renderboy_add_credit", text="Add credit", icon='ADD')
+    row.operator("wm.url_open", text="Add credit", icon='ADD').url = \
+        _renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL
     if source == "preferences":
         row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
-
-
-def renderboy_draw_preferences(prefs, layout):
-    layout.separator()
-    layout.label(text="RenderBoy:", icon='RENDER_ANIMATION')
-    box = layout.box()
-    col = box.column()
-    col.prop(prefs, "renderboy_token", text="Token")
-    col.prop(prefs, "renderboy_email", text="Account")
-    col.prop(prefs, "renderboy_api_url", text="API URL")
-    col.label(text="Connect from the sidebar; the token is filled in for you.", icon='INFO')
 
 
 class BLENDERMCP_OT_RenderBoyConnect(bpy.types.Operator):
@@ -9543,25 +9233,10 @@ class BLENDERMCP_OT_RenderBoyCancelConnect(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BLENDERMCP_OT_RenderBoyOpenLink(bpy.types.Operator):
-    bl_idname = "blendermcp.renderboy_open_link"
-    bl_label = "Open Link Again"
-    bl_description = "Open the sign-in page in your browser again"
-
-    def execute(self, context):
-        if _renderboy_login is not None:
-            _renderboy_open_url(_renderboy_login.link)
-        return {'FINISHED'}
-
-
 class BLENDERMCP_OT_RenderBoyDisconnect(bpy.types.Operator):
     bl_idname = "blendermcp.renderboy_disconnect"
     bl_label = "Disconnect RenderBoy"
     bl_description = "Sign this Blender out of RenderBoy and forget its token"
-
-    @classmethod
-    def description(cls, context, properties):
-        return renderboy_disconnect_tooltip()
 
     def execute(self, context):
         renderboy_disconnect()
@@ -9588,50 +9263,11 @@ class BLENDERMCP_OT_RenderBoyCancelJob(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BLENDERMCP_OT_RenderBoyAddCredit(bpy.types.Operator):
-    bl_idname = "blendermcp.renderboy_add_credit"
-    bl_label = "Add RenderBoy Credit"
-    bl_description = "Add credit: buy RenderBoy credit in your browser"
-
-    def execute(self, context):
-        _renderboy_open_url(_renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL)
-        return {'FINISHED'}
-
-
-class BLENDERMCP_OT_RenderBoyRenderDetails(bpy.types.Operator):
-    bl_idname = "blendermcp.renderboy_render_details"
-    bl_label = "Render"
-    bl_description = "The render's file, state, frames and cost"
-    bl_options = {'INTERNAL'}
-
-    details: bpy.props.StringProperty()
-    failed: bpy.props.BoolProperty()
-
-    @classmethod
-    def description(cls, context, properties):
-        return properties.details
-
-    def execute(self, context):
-        lines, failed = self.details.split("\n"), self.failed
-
-        def draw(menu, _context):
-            for line in lines:
-                for part in textwrap.wrap(line, 64) or [""]:
-                    menu.layout.label(text=part)
-
-        context.window_manager.popup_menu(draw, title="Render failed" if failed else "Render",
-                                          icon='ERROR' if failed else 'RENDER_ANIMATION')
-        return {'FINISHED'}
-
-
 RENDERBOY_CLASSES = (
     BLENDERMCP_OT_RenderBoyConnect,
     BLENDERMCP_OT_RenderBoyCancelConnect,
-    BLENDERMCP_OT_RenderBoyOpenLink,
     BLENDERMCP_OT_RenderBoyDisconnect,
-    BLENDERMCP_OT_RenderBoyRenderDetails,
     BLENDERMCP_OT_RenderBoyCancelJob,
-    BLENDERMCP_OT_RenderBoyAddCredit,
 )
 #endregion
 
@@ -9774,11 +9410,6 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="The RenderBoy account this Blender is connected to",
         default=""
     )
-    renderboy_api_url: bpy.props.StringProperty(
-        name="RenderBoy API URL",
-        description="Leave empty for https://api.renderboy.dev",
-        default=""
-    )
 
     def draw(self, context):
         layout = self.layout
@@ -9859,8 +9490,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         cred_box = layout.box()
         cred_box.prop(self, "sketchfab_api_key", text="Sketchfab API Key")
         cred_box.prop(self, "polypizza_api_key", text="Poly Pizza API Key")
-
-        renderboy_draw_preferences(self, layout)
+        cred_box.prop(self, "renderboy_token", text="RenderBoy Token")
 
 # Blender UI Panel
 class BLENDERMCP_PT_Panel(bpy.types.Panel):
@@ -10613,12 +10243,9 @@ def register():
         bpy.utils.register_class(cls)
     for cls in RENDERBOY_CLASSES:
         bpy.utils.register_class(cls)
-    # The RenderBoy credit: loaded once Blender has started, then kept fresh
-    # while the panel is on screen.
+    # The RenderBoy credit loads when the panel is first drawn.
     _renderboy_stop.clear()
     _renderboy_ui["refreshed_at"] = float("-inf")
-    bpy.app.timers.register(_renderboy_credit_timer, first_interval=2.0)
-    renderboy_load_icon()
 
     # Off the register path: no network until Blender has finished starting.
     bpy.app.timers.register(_addon_update_check_on_startup, first_interval=5.0)
@@ -10650,7 +10277,6 @@ def unregister():
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     renderboy_shutdown()
-    renderboy_free_icon()
     for cls in RENDERBOY_CLASSES:
         bpy.utils.unregister_class(cls)
     for cls in PREMIUM_CLASSES:

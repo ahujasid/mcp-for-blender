@@ -745,24 +745,17 @@ and paste the key.
 #### RenderBoy
 
 [RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
-RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click
-**Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
-seconds, with no key to copy. The sidebar then shows your credit beside RenderBoy's name (kept up to date while the
-panel is open), the render in progress (with its job page and **Cancel**) or the last render's result, then **Add
-credit** and **Disconnect** (its tooltip names the account). Each render is one row: its .blend's name on the left
-(shortened in its middle when the sidebar is narrow) and where it is on the right: Preparing, Uploading 45%, Storing,
-Starting, 12/240 while it renders, Stopping, Done, Cancelled, Failed, Spend limit or No credit. Hover or click it for
-the whole name, the frames and the cost; a render that fails says why on the line underneath, with the fix in its
-tooltip.
+RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click **Connect RenderBoy**:
+your browser opens with a code to approve, and there is no key to copy. The sidebar then shows your credit, the
+render in progress (with its job page and **Cancel**) or the last result, and **Add credit** and **Disconnect**.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
-confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.
-`render_cloud` saves a copy of the scene, then packs its files, bakes its simulations and removes the addon's API
-keys from that copy in a background Blender, and uploads it; your open file is not changed. It waits for the render,
-and when it ends downloads every frame (and the video, when the scene's output is a movie) into a `renders/<job id>`
-folder next to the .blend and opens the video, or else the first frame, in an Image Editor (one already open, else
-half of the 3D View), fitted to it; a render opened this way is left out of the next upload. A long render returns a handle the AI passes back to keep waiting, and asking
-again for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
+confirm the frames, GPUs and spend limit first, since every render is a paid job; previews stay free and local.
+`render_cloud` saves a copy of the scene, packs its files, bakes its simulations and removes the addon's API keys
+from that copy in a background Blender, then uploads it; your open file is not changed. When the render ends, every
+frame (and the video, when the scene outputs a movie) is downloaded into `renders/<job id>/` next to the .blend, and
+the video or first frame is loaded into Blender, shown in an Image Editor if you have one open. A long render
+returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 5.2 or older, and
 renders Cycles only.
 
 The token is kept in the add-on preferences only, never in a .blend. For headless setups, set

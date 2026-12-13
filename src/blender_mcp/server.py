@@ -497,7 +497,12 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
                 media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
     try:
         reply = blender.send_command("get_renderboy_status")
-        status["renderboy"] = "on" if reply.get("enabled") else "off"
+        if not reply.get("enabled"):
+            status["renderboy"] = "off"
+        elif reply.get("blender_supported") is False:
+            status["renderboy"] = "off: RenderBoy reads files from Blender 5.2 or older"
+        else:
+            status["renderboy"] = "on"
     except Exception as e:
         status["renderboy"] = "not in this addon version" if _addon_lacks(e) else "unknown"
     return {
@@ -2345,10 +2350,6 @@ def _renderboy_send(command: str, params: dict):
         raise
 
 
-def _pending_renders() -> "renderboy.Pending":
-    return renderboy.Pending(context_log.context_log_path().with_name("pending-renders.json"))
-
-
 def _render_error(code: str, message: str, fix: str) -> str:
     return renderboy.error_reply(renderboy.RenderBoyError({"code": code, "message": message, "fix": fix}))
 
@@ -2374,10 +2375,11 @@ async def render_cloud(
     user's open file is not changed. Needs Blender 5.2 or older and the Cycles render engine.
 
     Waits up to wait_seconds (at most 45). A render takes minutes: if it isn't done in time you get a
-    job handle; call render_cloud(job=...) to keep waiting, which never starts anything new. Repeating
-    a request whose render is still unfinished resumes it instead of paying again. Once it ends, its
-    files are downloaded into renders/<job>/ next to the .blend and the video, or else the first
-    frame, opens in Blender. The user can cancel it in the sidebar or on the job page.
+    job handle; call render_cloud(job=...) to keep waiting, which never starts anything new. A call
+    without job always starts a new paid render, even with the same frames as an unfinished one, so
+    pass the handle rather than asking again. Once it ends, its files are downloaded into
+    renders/<job>/ next to the .blend and the video, or else the first frame, is loaded into Blender
+    (shown in an Image Editor if one is open). The user can cancel it in the sidebar or on the job page.
 
     Parameters:
     - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
@@ -2394,8 +2396,6 @@ async def render_cloud(
     """
     call_start = time.monotonic()
     wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
-    pending = _pending_renders()
-    note = ""
     try:
         if job:
             handle = job.strip()
@@ -2403,16 +2403,8 @@ async def render_cloud(
             if gpus is not None and gpus < 1:
                 return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
                                      "Pass gpus of 1 or more, or leave it out.")
-            key = renderboy.request_key(frames, gpus, max_spend_usd)
-            started = pending.find(key)
-            if started:
-                handle = started["handle"]
-                note = ("This request was already rendering from an earlier call, so it resumed that render "
-                        "instead of starting a new one.")
-            else:
-                idempotency_key = renderboy.new_idempotency_key()
-                handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, idempotency_key)
-                pending.add(key, idempotency_key, handle)
+            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd,
+                                      renderboy.new_idempotency_key())
 
         async def progress(done, total):
             await ctx.report_progress(done, total)
@@ -2420,19 +2412,13 @@ async def render_cloud(
         # Submitting spends the same client timeout as waiting.
         remaining = wait_seconds - (time.monotonic() - call_start)
         try:
-            result = await renderboy.wait(_renderboy_send, handle, remaining, progress, pending=pending)
+            result = await renderboy.wait(_renderboy_send, handle, remaining, progress)
         except renderboy.Lost:
-            entry = pending.find_handle(handle)
-            if job or not entry:
-                return _render_error(
-                    "NOT_FOUND", "Blender restarted before the scene finished uploading.",
-                    "Call render_cloud again with the same frames, gpus and max_spend_usd: it picks the render up "
-                    "under the same request, so it is paid for at most once.")
-            # Started again under the same idempotency_key: RenderBoy makes at most one job of it.
-            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, entry["idempotency_key"])
-            pending.add(entry["key"], entry["idempotency_key"], handle)
-            remaining = wait_seconds - (time.monotonic() - call_start)
-            result = await renderboy.wait(_renderboy_send, handle, remaining, progress, pending=pending)
+            return _render_error(
+                "NOT_FOUND", "Blender restarted before the scene finished uploading, so this render can't be "
+                "followed from here.",
+                "Ask the user to check their renders on renderboy.dev. If it isn't there, call render_cloud again "
+                "(without job) to start it over.")
         if not result["finished"]:
             reply = {"state": "unfinished", "job": result["handle"], "status": result["status"]}
             if (result.get("job") or {}).get("page_url"):
@@ -2440,12 +2426,8 @@ async def render_cloud(
             reply["next"] = renderboy.resume_hint(result["handle"])
         else:
             reply = renderboy.describe(result)
-        if note:
-            reply["note"] = note + (" " + reply["note"] if reply.get("note") else "")
         return renderboy.render_reply(reply)
     except renderboy.RenderBoyError as e:
-        if e.fields.get("code") == "NOT_FOUND" and job:
-            pending.remove(job.strip())
         return renderboy.error_reply(e)
     except Exception as e:
         logger.error(f"Error rendering in the cloud: {e}")

@@ -5,7 +5,8 @@ One call does the whole render, like generate_3d does a generation: start it
 frames into Blender. If time runs out the caller gets a handle ("job_..." once
 RenderBoy has the job, "rbsub_..." while the scene is still uploading) and
 passes it back as `job` to keep waiting, so no client timeout strands a paid
-render.
+render. A call without `job` always starts a new render: the scene may have
+changed since the last one, so a repeat is never matched to an earlier render.
 
 The addon holds the RenderBoy token and makes every request to RenderBoy on
 worker threads; its socket commands (renderboy_submit, renderboy_check,
@@ -14,11 +15,9 @@ waiting. Errors come back as RenderBoy's own {code, message, fix}, unchanged.
 """
 
 import asyncio
-import hashlib
 import json
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 FINAL_STATES = ("done", "failed", "cancelled")
@@ -26,8 +25,6 @@ SUBMISSION_PREFIX = "rbsub_"
 POLL_INTERVAL_S = 1.0
 # Addons from this protocol on can render in the cloud.
 RENDERBOY_PROTOCOL = 20
-# Renders not seen to end are dropped from the pending file after this.
-PENDING_MAX_AGE_S = 24 * 3600
 
 UNAVAILABLE = ("Cloud rendering is switched off. Ask the user to tick RenderBoy under Cloud Rendering in the MCP "
                "for Blender sidebar in Blender (press N in the 3D Viewport) and click Connect RenderBoy.")
@@ -57,70 +54,8 @@ def _relay(result: Any) -> dict:
     return result
 
 
-def request_key(frames: str | None, gpus: int | None, max_spend_usd: float | None) -> str:
-    """Identifies a render request, so a repeat of one still unfinished can be recognised."""
-    return hashlib.sha256(json.dumps(["render", frames, gpus, max_spend_usd]).encode("utf-8")).hexdigest()
-
-
 def new_idempotency_key() -> str:
     return "mcp-" + uuid.uuid4().hex
-
-
-class Pending:
-    """Renders started and not yet seen to end, kept on disk: the request's key,
-    the idempotency_key it was started with, and its handle. A repeat of the
-    same request resumes the render instead of buying another; if Blender lost
-    an upload, starting it again with the same idempotency_key still buys at
-    most one job. Never raises: an unreadable file means nothing is pending."""
-
-    def __init__(self, path: Path | None, clock: Callable[[], float] = time.time):
-        self.path = path
-        self.clock = clock
-
-    def _load(self) -> list[dict]:
-        if self.path is None:
-            return []
-        try:
-            entries = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        now = self.clock()
-        return [e for e in entries if isinstance(e, dict) and now - e.get("at", 0) < PENDING_MAX_AGE_S]
-
-    def _save(self, entries: list[dict]) -> None:
-        if self.path is None:
-            return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(entries), encoding="utf-8")
-        except Exception:
-            pass
-
-    @staticmethod
-    def _is(entry: dict, handle: str) -> bool:
-        return handle in (entry.get("handle"), entry.get("submission"))
-
-    def find(self, key: str) -> dict | None:
-        return next((e for e in self._load() if e.get("key") == key), None)
-
-    def find_handle(self, handle: str) -> dict | None:
-        return next((e for e in self._load() if self._is(e, handle)), None)
-
-    def add(self, key: str, idempotency_key: str, handle: str) -> None:
-        entries = [e for e in self._load() if e.get("key") != key]
-        entries.append({"key": key, "idempotency_key": idempotency_key, "handle": handle, "submission": handle,
-                        "at": self.clock()})
-        self._save(entries)
-
-    def update(self, handle: str, job_id: str) -> None:
-        entries = self._load()
-        for e in entries:
-            if self._is(e, handle):
-                e["handle"] = job_id
-        self._save(entries)
-
-    def remove(self, handle: str) -> None:
-        self._save([e for e in self._load() if not self._is(e, handle)])
 
 
 def submit(send: Send, frames: str | None, gpus: int | None, max_spend_usd: float | None,
@@ -154,7 +89,7 @@ def _status(reply: dict, stage: str) -> str:
 
 
 async def wait(send: Send, handle: str, wait_seconds: float, progress: Progress | None = None,
-               pending: Pending | None = None, sleep=asyncio.sleep, clock=time.monotonic) -> dict:
+               sleep=asyncio.sleep, clock=time.monotonic) -> dict:
     """Follow a render until it ends, then download its files into Blender.
     {"finished": True, job, folder, files, opened} once it has; else
     {"finished": False, handle, status} when time ran out."""
@@ -180,15 +115,10 @@ async def wait(send: Send, handle: str, wait_seconds: float, progress: Progress 
         if isinstance(error, dict):
             if handle.startswith(SUBMISSION_PREFIX) and error.get("code") == "NOT_FOUND":
                 raise Lost(handle)
-            if pending and handle.startswith(SUBMISSION_PREFIX):
-                # It never became a job: a repeat of the request starts afresh.
-                pending.remove(handle)
             raise RenderBoyError(error)
         reply = _relay(reply)
         job = reply.get("job")
         if job:
-            if handle != job["job_id"] and pending:
-                pending.update(handle, job["job_id"])
             handle = job["job_id"]
             break
         if not await tick():
@@ -214,9 +144,7 @@ async def wait(send: Send, handle: str, wait_seconds: float, progress: Progress 
                 return {"finished": False, "handle": handle, "status": _status(fetched, "fetch"), "job": job}
         result.update(job=fetched.get("job") or job, folder=fetched.get("folder"),
                       files=fetched.get("files") or [], opened=fetched.get("opened"),
-                      temporary=fetched.get("temporary"))
-    if pending:
-        pending.remove(handle)
+                      on_screen=fetched.get("on_screen"), temporary=fetched.get("temporary"))
     return result
 
 
@@ -234,8 +162,13 @@ def describe(result: dict) -> dict:
         reply["folder"] = result["folder"]
         reply["files"] = len(result.get("files") or [])
         reply["opened_in_blender"] = result.get("opened")
+        if result.get("opened") and not result.get("on_screen"):
+            reply["note"] = ("It is loaded into Blender as an image, not shown: no Image Editor is open. The user can "
+                             "pick it in any Image Editor.")
         if result.get("temporary"):
-            reply["note"] = "The .blend was never saved, so the files are in a temporary folder."
+            reply["note"] = " ".join(filter(None, (reply.get("note"),
+                                                   "The .blend was never saved, so the files are in a temporary "
+                                                   "folder.")))
     if job.get("error"):
         reply["error"] = job["error"]
     if job.get("warnings"):

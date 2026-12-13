@@ -269,6 +269,13 @@ def test_media_tools_work_or_ask_for_an_update(addon, tool, kwargs):
         assert addon.sent[-1] == "get_media_status"
 
 
+
+def test_render_cloud_works_or_asks_for_an_update(addon):
+    reply = _text(_run(server.render_cloud(None, frames="1", gpus=1, max_spend_usd=0.3, wait_seconds=10)))
+    assert reply and "Traceback" not in reply and "unexpected keyword" not in reply
+    if "renderboy_submit" not in addon.commands:
+        assert "install-addon" in reply, reply
+
 # ------------------------------------------------------------ any server, new addon
 
 def test_current_addon_answers_every_command_released_servers_send():
