@@ -8,7 +8,7 @@ import pytest
 from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 KEY = "tsk-super-secret-tripo"
-MODEL = "v3.1-20260211"
+MODEL = "v3.5-20261108"
 
 
 def _install_bpy_stubs(monkeypatch, prefs):
@@ -138,10 +138,16 @@ def test_tripo_status_reports_sidebar_state(monkeypatch):
     assert "API Key" in missing_key["message"]
 
     prefs.tripo_api_key = KEY
+    default_ready = server.get_tripo_status()
+    assert default_ready["enabled"] is True
+    assert default_ready["model"] == "v3.5-20261108"
+    assert "Model: H3.5." in default_ready["message"]
+
     prefs.tripo_model = "P2-20260801"
     ready = server.get_tripo_status()
     assert ready["enabled"] is True
     assert ready["model"] == "P2-20260801"
+    assert "H3.5" in ready["message"]
     assert "H3.1" in ready["message"]
     assert "P2.0" in ready["message"]
     assert KEY not in str(ready)
@@ -186,16 +192,17 @@ def test_tripo_runs_through_premium_without_a_tripo_key(monkeypatch):
     assert "task_id" not in reply["result"]
 
 
+@pytest.mark.parametrize("model", ["v3.5-20261108", "v3.1-20260211", "P2-20260801"])
 @pytest.mark.parametrize("domain", ["ai", "com"])
-def test_tripo_text_job_uses_sidebar_model(monkeypatch, domain):
-    addon, _bpy, _prefs = _ready(monkeypatch, tripo_model="P2-20260801", tripo_domain=domain)
+def test_tripo_text_job_uses_sidebar_model(monkeypatch, domain, model):
+    addon, _bpy, _prefs = _ready(monkeypatch, tripo_model=model, tripo_domain=domain)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(text_prompt="a ceramic teapot")
 
     assert result["task_id"] == "task_abc"
-    assert result["model"] == "P2-20260801"
+    assert result["model"] == model
     assert posts[0]["url"] == f"https://openapi.tripo3d.{domain}/v3/generation/text-to-model"
-    assert posts[0]["json"]["model"] == "P2-20260801"
+    assert posts[0]["json"]["model"] == model
     assert posts[0]["json"]["prompt"] == "a ceramic teapot"
     assert posts[0]["json"]["texture"] is True
     assert posts[0]["json"]["pbr"] is True
