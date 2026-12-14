@@ -668,7 +668,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `generate_gaussian_world` | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
-| `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
+| `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev/?ref=mcp-for-blender), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
 | `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
 | `get_addon_status` | Blender version, addon version, and which libraries, generators and renderers are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
@@ -744,7 +744,7 @@ and paste the key.
 
 #### RenderBoy
 
-[RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
+[RenderBoy](https://renderboy.dev/?ref=mcp-for-blender) renders the open scene with Cycles on cloud GPUs, paid from your own
 RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click **Connect RenderBoy**:
 your browser opens with a code to approve, and there is no key to copy. The sidebar then shows your credit, the
 render in progress (with its job page and **Cancel**) or the last result, and **Add credit** and **Disconnect**.
