@@ -464,9 +464,9 @@ def test_submit_refuses_without_a_token_newer_blender_or_another_engine(rb):
     addon, fake, scene, prefs = rb(token="")
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CONNECTED"
     prefs.renderboy_token = TOKEN
-    sys.modules["bpy"].app.version = (5, 3, 0)
+    sys.modules["bpy"].app.version = (5, 4, 0)
     error = addon.renderboy_submit()["error"]
-    assert error["code"] == "BLENDER_TOO_NEW" and "5.2" in error["message"] and error["fix"]
+    assert error["code"] == "BLENDER_TOO_NEW" and "5.3" in error["message"] and error["fix"]
     sys.modules["bpy"].app.version = (5, 2, 5)
     scene.render.engine = "BLENDER_EEVEE"
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
@@ -1281,7 +1281,7 @@ def test_an_addon_without_resume_or_the_new_options_asks_for_an_update(monkeypat
 @pytest.mark.parametrize("reply, shown", [
     ({"enabled": False}, "off"),
     ({"enabled": True, "blender_supported": True}, "on"),
-    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 5.2 or older"),
+    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 5.3 or older"),
 ])
 def test_addon_status_says_when_this_blender_is_too_new_for_renderboy(reply, shown):
     from blender_mcp import server

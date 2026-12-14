@@ -7832,8 +7832,8 @@ RENDERBOY_TOKEN_PATH = "/oauth/token"
 RENDERBOY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 RENDERBOY_TIMEOUT = (10, 60)
 RENDERBOY_PUT_TIMEOUT = (10, 600)
-# The farm opens files saved by Blender 5.2 or older.
-RENDERBOY_MAX_BLENDER = (5, 2)
+# The farm opens files saved by Blender 5.3 or older, each on a Blender of its own series.
+RENDERBOY_MAX_BLENDER = (5, 3)
 RENDERBOY_FINAL_STATES = ("done", "failed", "cancelled")
 # GET /v1/jobs/{id} waits up to 50 s for a change.
 RENDERBOY_WAIT_SECONDS = 50
@@ -8695,7 +8695,7 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None)
     if tuple(bpy.app.version[:2]) > RENDERBOY_MAX_BLENDER:
         return {"error": renderboy_error(
             "BLENDER_TOO_NEW", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
-            "Blender 5.2 or older.", "Open the scene in Blender 5.2 and render it from there.")}
+            "Blender 5.3 or older.", "Open the scene in Blender 5.3 or older and render it from there.")}
     scene = bpy.context.scene
     if scene.render.engine != "CYCLES":
         return {"error": renderboy_error(
