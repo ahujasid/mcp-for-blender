@@ -8194,6 +8194,21 @@ def _renderboy_open_url(url):
         print(f"BlenderMCP: couldn't open {url}: {e}")
 
 
+def _renderboy_keep_prefs():
+    """Write the preferences now that the token in them changed. A value set
+    from code doesn't mark them changed, so auto-save would skip them on quit
+    and the sign-in would be gone after a restart. With auto-save off they are
+    only marked changed: saving stays the person's choice."""
+    try:
+        preferences = bpy.context.preferences
+        if preferences.use_preferences_save:
+            bpy.ops.wm.save_userpref()
+        else:
+            preferences.is_dirty = True
+    except Exception as e:
+        print(f"BlenderMCP: couldn't save the RenderBoy sign-in in the preferences: {e}")
+
+
 def _renderboy_save_login(answer):
     """Keep an approved sign-in's token in the preferences. Main thread only."""
     prefs = _premium_prefs()
@@ -8204,6 +8219,7 @@ def _renderboy_save_login(answer):
     if prefs is not None:
         prefs.renderboy_token = answer["access_token"]
         prefs.renderboy_email = str(account.get("email") or "")
+        _renderboy_keep_prefs()
     with _renderboy_lock:
         _renderboy_account.clear()
         _renderboy_account.update(account)
@@ -8314,6 +8330,7 @@ def renderboy_disconnect():
     if prefs is not None:
         prefs.renderboy_token = ""
         prefs.renderboy_email = ""
+        _renderboy_keep_prefs()
     with _renderboy_lock:
         _renderboy_account.clear()
     _renderboy_forget_renders()

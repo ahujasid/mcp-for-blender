@@ -27,7 +27,7 @@ def _install_bpy_stubs(monkeypatch, scene, data):
     bpy = types.ModuleType("bpy")
     bpy.context = types.SimpleNamespace(
         scene=scene,
-        preferences=types.SimpleNamespace(addons={}),
+        preferences=types.SimpleNamespace(addons={}, use_preferences_save=True, is_dirty=False, saved=0),
         view_layer=types.SimpleNamespace(update=lambda: None),
     )
     bpy.types = types.SimpleNamespace(
@@ -39,7 +39,11 @@ def _install_bpy_stubs(monkeypatch, scene, data):
         with open(filepath, "wb") as f:
             f.write(b"BLENDER-v502" + b"\0" * 64)
 
-    bpy.ops = types.SimpleNamespace(wm=types.SimpleNamespace(save_as_mainfile=save_as_mainfile, url_open=lambda **_: None))
+    def save_userpref():
+        bpy.context.preferences.saved += 1
+
+    bpy.ops = types.SimpleNamespace(wm=types.SimpleNamespace(save_as_mainfile=save_as_mainfile, url_open=lambda **_: None,
+                                                             save_userpref=save_userpref))
     bpy.data = data
 
     props = types.ModuleType("bpy.props")
@@ -368,6 +372,21 @@ def test_approved_sign_in_is_kept_in_preferences_never_on_the_scene(monkeypatch,
     assert TOKEN not in json.dumps(vars(scene), default=str)
     source = ADDON.read_text(encoding="utf-8")
     assert not re.search(r"Scene\.blendermcp_renderboy_(token|key)", source)
+
+
+def test_connect_and_disconnect_are_written_to_the_preferences_file(monkeypatch, tmp_path):
+    # Set from code, the token doesn't mark the preferences changed: without a save it is gone after a restart.
+    addon, bpy, _scene, prefs = _load_addon(monkeypatch, tmp_path, token="")
+    addon.requests.request = FakeRenderBoy().request
+    preferences = bpy.context.preferences
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com"}})
+    assert preferences.saved == 1
+    addon.renderboy_disconnect()
+    assert prefs.renderboy_token == "" and preferences.saved == 2
+    # Auto-save off: only marked changed, so saving stays the person's choice.
+    preferences.use_preferences_save = False
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com"}})
+    assert preferences.saved == 2 and preferences.is_dirty is True
 
 
 # ------------------------------------------------------------------ upload: send, then wait until it is stored
