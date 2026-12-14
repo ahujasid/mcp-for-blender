@@ -8947,23 +8947,57 @@ def renderboy_job_files(items, job):
     return files
 
 
-def _renderboy_download(http, url, path, size):
+# RenderBoy serves each connection slowly (tens of KB/s at times) while several
+# at once add up, so files come down in parallel. A stalled stream gives up
+# after a minute; the next render_cloud(job=...) resumes the partial file.
+RENDERBOY_DOWNLOADS_AT_ONCE = 4
+RENDERBOY_DOWNLOAD_TIMEOUT = (10, 60)
+
+
+def _renderboy_download(http, url, path, size, moved=None):
+    """Download one file to `path`, resuming the .part an earlier try left.
+    `moved(n)` is told the bytes as they arrive, those already on disk first."""
     if size and osp.isfile(path) and osp.getsize(path) == size:
+        if moved:
+            moved(size)
         return
     os.makedirs(osp.dirname(path), exist_ok=True)
+    partial = path + ".part"
+    have = osp.getsize(partial) if osp.isfile(partial) else 0
+    if size and have > size:
+        have = 0
     # The links are signed: no token goes with them.
-    response = http.request("GET", url, headers=dict(RENDERBOY_HEADERS), stream=True,
-                            timeout=MEDIA_DOWNLOAD_TIMEOUT)
+    headers = dict(RENDERBOY_HEADERS)
+    if have:
+        headers["Range"] = f"bytes={have}-"
+    response = http.request("GET", url, headers=headers, stream=True, timeout=RENDERBOY_DOWNLOAD_TIMEOUT)
+    if response.status_code == 416 and size and have == size:
+        # The partial file was whole already.
+        os.replace(partial, path)
+        if moved:
+            moved(size)
+        return
     if response.status_code >= 400:
         raise RuntimeError(f"HTTP {response.status_code} for {osp.basename(path)}")
-    partial = path + ".part"
-    with open(partial, "wb") as f:
-        for chunk in response.iter_content(chunk_size=1024 * 1024):
+    if response.status_code != 206:
+        have = 0  # the whole file came, not the rest of it
+    if moved and have:
+        moved(have)
+    with open(partial, "ab" if have else "wb") as f:
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            if _renderboy_stop.is_set():
+                raise RuntimeError("the add-on was stopped")
             f.write(chunk)
+            if moved:
+                moved(len(chunk))
+    if size and osp.getsize(partial) != size:
+        raise RuntimeError(f"{osp.basename(path)} came down incomplete")
     os.replace(partial, path)
 
 
 def _renderboy_fetch_worker(client, job_id, fetch):
+    from concurrent.futures import ThreadPoolExecutor
+
     def update(**fields):
         with _renderboy_lock:
             fetch.update(fields)
@@ -8982,24 +9016,40 @@ def _renderboy_fetch_worker(client, job_id, fetch):
             break
     _renderboy_remember_job(job, client)
     files = renderboy_job_files(items, job)
-    update(job=job, total=len(files), done=0)
-    paths = []
+    update(job=job, total=len(files), done=0, bytes_done=0,
+           bytes_total=sum(size or 0 for _name, _url, size in files) or None)
+    http = client._http()
+
+    def moved(n):
+        with _renderboy_lock:
+            fetch["bytes_done"] = (fetch.get("bytes_done") or 0) + n
+        _renderboy_mark_dirty()
+
+    def one(file):
+        name, url, size = file
+        path = _renderboy_target(fetch["folder"], name)
+        # Progress counts the files whose size RenderBoy gave, so it never passes the total.
+        _renderboy_download(http, url, path, size, moved if size else None)
+        with _renderboy_lock:
+            fetch["done"] = (fetch.get("done") or 0) + 1
+        _renderboy_mark_dirty()
+        return path
+
     try:
-        for name, url, size in files:
-            path = _renderboy_target(fetch["folder"], name)
-            _renderboy_download(client._http(), url, path, size)
-            paths.append(path)
-            update(done=len(paths))
+        with ThreadPoolExecutor(max_workers=RENDERBOY_DOWNLOADS_AT_ONCE) as pool:
+            paths = list(pool.map(one, files))
     except Exception as e:
         error = renderboy_error("DOWNLOAD_FAILED", f"Couldn't download the render: {e}",
-                                "Call render_cloud(job=...) again; files already downloaded are kept.")
+                                "Call render_cloud(job=...) again: it resumes, and files already "
+                                "downloaded are kept.")
         _renderboy_note_error(error, job_id, client)
         return update(state="failed", error=error)
     update(state="done", files=paths)
 
 
 def _renderboy_fetch_reply(fetch):
-    reply = {key: fetch.get(key) for key in ("state", "folder", "temporary", "done", "total")}
+    reply = {key: fetch.get(key) for key in ("state", "folder", "temporary", "done", "total", "bytes_done",
+                                             "bytes_total")}
     for key in ("error", "files", "opened", "on_screen"):
         if fetch.get(key):
             reply[key] = fetch[key]

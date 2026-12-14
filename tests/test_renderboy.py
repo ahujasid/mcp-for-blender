@@ -582,6 +582,86 @@ def test_panel_cancel_stops_the_job_and_follows_it_to_cancelled(rb):
     assert addon.renderboy_cancel("nope")["code"] == "BAD_REQUEST"
 
 
+class _RangeHttp:
+    """A file host that honours Range (or not), recording each request."""
+
+    def __init__(self, body, ranges=True):
+        self.body, self.ranges, self.headers = body, ranges, []
+
+    def request(self, method, url, headers=None, stream=False, timeout=None, **_kw):
+        self.headers.append(dict(headers or {}))
+        wanted = (headers or {}).get("Range")
+        if wanted and self.ranges:
+            start = int(wanted.split("=")[1].rstrip("-"))
+            return _Response(206, body=self.body[start:])
+        return _Response(200, body=self.body)
+
+
+def test_a_download_resumes_its_partial_file(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    path = str(tmp_path / "frames" / "0001.png")
+    os.makedirs(os.path.dirname(path))
+    open(path + ".part", "wb").write(b"0123")
+    http, moved = _RangeHttp(b"0123456789"), []
+    addon._renderboy_download(http, "https://files.example.test/1.png", path, 10, moved.append)
+    assert http.headers[0]["Range"] == "bytes=4-" and "Authorization" not in http.headers[0]
+    assert open(path, "rb").read() == b"0123456789" and not os.path.exists(path + ".part")
+    # The bytes already on disk count first, then the rest as it arrives.
+    assert moved == [4, 6]
+
+
+def test_a_host_that_ignores_range_sends_the_file_again_from_the_start(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    path = str(tmp_path / "0001.png")
+    open(path + ".part", "wb").write(b"0123")
+    addon._renderboy_download(_RangeHttp(b"0123456789", ranges=False), "https://f.example.test/1", path, 10)
+    assert open(path, "rb").read() == b"0123456789"
+
+
+def test_an_incomplete_download_fails_and_the_next_try_resumes_it(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    path = str(tmp_path / "0001.png")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        addon._renderboy_download(_RangeHttp(b"01234"), "https://f.example.test/1", path, 10)
+    assert open(path + ".part", "rb").read() == b"01234" and not os.path.exists(path)
+    http = _RangeHttp(b"0123456789")
+    addon._renderboy_download(http, "https://f.example.test/1", path, 10)
+    assert http.headers[0]["Range"] == "bytes=5-" and open(path, "rb").read() == b"0123456789"
+
+
+def test_files_come_down_several_at_once_with_progress_in_bytes(rb, monkeypatch):
+    import threading
+    import time
+    addon, fake, *_ = rb()
+    active, peak, lock = [0], [0], threading.Lock()
+    request = fake.request
+
+    def slow(method, url, **kw):
+        if url.startswith("https://files.example.test/"):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.05)
+            with lock:
+                active[0] -= 1
+        return request(method, url, **kw)
+
+    addon.requests.request = slow
+    fetch = addon.renderboy_fetch("job_abc123")
+    assert fetch["state"] == "done" and fetch["done"] == fetch["total"] == 4
+    assert peak[0] > 1
+    # Three frames' files of 3 bytes each have known sizes; the video's isn't given.
+    assert fetch["bytes_total"] == fetch["bytes_done"] == 9
+
+
+def test_the_wait_says_how_many_megabytes_have_come_down():
+    from blender_mcp import renderboy
+    status = renderboy._status({"done": 1, "total": 6, "bytes_done": 45_000_000, "bytes_total": 170_000_000},
+                               "fetch")
+    assert status == "downloading, 1 of 6 files, 45 of 170 MB"
+    assert renderboy._status({"done": 0, "total": 2}, "fetch") == "downloading, 0 of 2 files"
+
+
 def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     folder = str(tmp_path / "r")

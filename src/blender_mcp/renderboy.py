@@ -102,7 +102,10 @@ def _status(reply: dict, stage: str) -> str:
         pct = f" {sent * 100 // size}%" if size else ""
         return f"{reply.get('state') or 'preparing'}{pct}: {reply.get('detail') or 'preparing the scene'}"
     if stage == "fetch":
-        return f"downloading, {reply.get('done') or 0} of {reply.get('total') or '?'} files"
+        size = ""
+        if reply.get("bytes_total"):
+            size = f", {(reply.get('bytes_done') or 0) / 1e6:.0f} of {reply['bytes_total'] / 1e6:.0f} MB"
+        return f"downloading, {reply.get('done') or 0} of {reply.get('total') or '?'} files{size}"
     job = reply.get("job") or {}
     frames = f", {job.get('frames_done') or 0}/{job['frames_total']} frames" if job.get("frames_total") else ""
     detail = f": {job['detail']}" if job.get("detail") else ""
