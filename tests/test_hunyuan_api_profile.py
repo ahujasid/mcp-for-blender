@@ -10,12 +10,12 @@ import json
 import sys
 import types
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 
-def _load_addon(monkeypatch, scene):
+def _load_addon(monkeypatch, prefs):
     bpy = types.ModuleType("bpy")
-    bpy.context = types.SimpleNamespace(scene=scene)
+    bpy.context = types.SimpleNamespace(scene=types.SimpleNamespace(), preferences=addon_preferences(prefs))
     bpy.types = types.SimpleNamespace(
         AddonPreferences=object,
         Operator=object,
@@ -63,15 +63,15 @@ def _load_addon(monkeypatch, scene):
     return addon
 
 
-def _scene(international_pro):
+def _prefs(international_pro):
     return types.SimpleNamespace(
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
-        blendermcp_use_hunyuan3d=True,
-        blendermcp_hunyuan3d_mode="OFFICIAL_API",
-        blendermcp_hunyuan3d_intl_pro=international_pro,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
+        use_hunyuan3d=True,
+        hunyuan3d_mode="OFFICIAL_API",
+        hunyuan3d_intl_pro=international_pro,
     )
 
 
@@ -102,7 +102,7 @@ def _server_with_credentials(monkeypatch, addon):
 
 
 def test_profile_defaults_to_the_mainland_ai3d_service(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(False))
+    addon = _load_addon(monkeypatch, _prefs(False))
     profile = addon.hunyuan_api_profile(False)
     assert profile["service"] == "ai3d"
     assert profile["version"] == "2025-05-13"
@@ -113,7 +113,7 @@ def test_profile_defaults_to_the_mainland_ai3d_service(monkeypatch):
 
 
 def test_profile_switches_to_the_international_pro_service(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(True))
+    addon = _load_addon(monkeypatch, _prefs(True))
     profile = addon.hunyuan_api_profile(True)
     assert profile["service"] == "hunyuan"
     assert profile["version"] == "2023-09-01"
@@ -124,13 +124,13 @@ def test_profile_switches_to_the_international_pro_service(monkeypatch):
 
 
 def test_profile_returns_a_copy_so_callers_cannot_mutate_the_table(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(True))
+    addon = _load_addon(monkeypatch, _prefs(True))
     addon.hunyuan_api_profile(True)["submit_body"]["Prompt"] = "leak"
     assert addon.hunyuan_api_profile(True)["submit_body"] == {"EnablePBR": True}
 
 
 def test_submit_uses_the_mainland_endpoint_when_the_toggle_is_off(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(False))
+    addon = _load_addon(monkeypatch, _prefs(False))
     server = _server_with_credentials(monkeypatch, addon)
     calls = _capture_post(monkeypatch, addon)
 
@@ -144,7 +144,7 @@ def test_submit_uses_the_mainland_endpoint_when_the_toggle_is_off(monkeypatch):
 
 
 def test_submit_uses_the_international_pro_endpoint_when_toggled(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(True))
+    addon = _load_addon(monkeypatch, _prefs(True))
     server = _server_with_credentials(monkeypatch, addon)
     calls = _capture_post(monkeypatch, addon)
 
@@ -158,7 +158,7 @@ def test_submit_uses_the_international_pro_endpoint_when_toggled(monkeypatch):
 
 
 def test_poll_uses_the_matching_query_profile(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(True))
+    addon = _load_addon(monkeypatch, _prefs(True))
     server = _server_with_credentials(monkeypatch, addon)
     calls = _capture_post(monkeypatch, addon)
 
@@ -170,10 +170,10 @@ def test_poll_uses_the_matching_query_profile(monkeypatch):
     assert call["body"] == {"JobId": "abc"}
 
 
-def test_scene_without_the_toggle_behaves_like_mainland(monkeypatch):
-    scene = _scene(False)
-    del scene.blendermcp_hunyuan3d_intl_pro
-    addon = _load_addon(monkeypatch, scene)
+def test_preferences_without_the_toggle_behave_like_mainland(monkeypatch):
+    prefs = _prefs(False)
+    del prefs.hunyuan3d_intl_pro
+    addon = _load_addon(monkeypatch, prefs)
     server = _server_with_credentials(monkeypatch, addon)
     calls = _capture_post(monkeypatch, addon)
 

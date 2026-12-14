@@ -8,14 +8,7 @@ from conftest import ROOT_ADDON as ADDON
 
 
 def _load_addon_module(monkeypatch, anim_utils_mod=None) -> Any:
-    scene = types.SimpleNamespace(
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
-        blendermcp_use_hunyuan3d=False,
-        objects=(),
-    )
+    scene = types.SimpleNamespace(objects=())
     bpy: Any = types.ModuleType("bpy")
     bpy.context = types.SimpleNamespace(scene=scene)
     bpy.data = types.SimpleNamespace(filepath="")
