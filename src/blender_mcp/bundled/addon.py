@@ -8675,13 +8675,13 @@ def _renderboy_blend_name():
 
 
 def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None, memory_gib=None,
-                     machine=None, max_frame_minutes=None):
+                     max_frame_minutes=None):
     """Start a render of the open scene. Saves a copy (main thread, quick), then
     a worker packs, uploads and creates the job. Answers at once with a
     submission id; renderboy_check says when it has a job id. A refusal shows
     in the panel too."""
     reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key,
-                             {"memory_gib": memory_gib, "machine": machine, "max_frame_minutes": max_frame_minutes})
+                             {"memory_gib": memory_gib, "max_frame_minutes": max_frame_minutes})
     if reply.get("error") and not reply.get("submission"):
         _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
         _renderboy_wake()
@@ -8725,7 +8725,7 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None)
     if max_spend is not None:
         # As given: RenderBoy answers a limit under its minimum with its own error.
         body["max_spend_usd"] = round(max_spend, 6)
-    # The machine, its memory and the time limit of a frame: sent as given, and
+    # Each GPU's memory and the time limit of a frame: sent as given, and
     # only when given, so RenderBoy's defaults and its own refusals apply.
     for name, value in (options or {}).items():
         if value is not None and value != "":
@@ -8822,6 +8822,9 @@ def renderboy_cancel(job_id):
 
 def _renderboy_resume_worker(client, job_id, body):
     job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/resume", body)
+    if not error:
+        # Kept before the resume counts as answered, so a check never sees the old ending.
+        _renderboy_remember_job(job, client)
     with _renderboy_lock:
         if error:
             # Relayed to the agent as RenderBoy said it; the job's row stays as it was.
@@ -8835,7 +8838,6 @@ def _renderboy_resume_worker(client, job_id, body):
                 _renderboy_last_error.clear()
         _renderboy_resuming.discard(job_id)
     if not error:
-        _renderboy_remember_job(job, client)
         _renderboy_follow(client, job_id)
     _renderboy_mark_dirty()
 

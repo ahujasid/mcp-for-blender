@@ -558,14 +558,14 @@ def _created(fake):
     return [c["json"] for c in fake.calls if c["url"].endswith("/v1/jobs")]
 
 
-def test_memory_machine_and_frame_limit_are_sent_only_when_given(rb):
+def test_memory_and_frame_limit_are_sent_only_when_given(rb):
     addon, fake, _scene, _prefs = rb()
-    addon.renderboy_submit(memory_gib=64, machine="rtx-4090", max_frame_minutes=5, idempotency_key="call-1")
+    addon.renderboy_submit(memory_gib=64, max_frame_minutes=5, idempotency_key="call-1")
     addon.renderboy_submit(idempotency_key="call-2")
     given, left_out = _created(fake)
-    assert (given["memory_gib"], given["machine"], given["max_frame_minutes"]) == (64, "rtx-4090", 5)
+    assert (given["memory_gib"], given["max_frame_minutes"]) == (64, 5) and "machine" not in given
     # Left out: RenderBoy's own defaults, so nothing is sent.
-    assert not {"memory_gib", "machine", "max_frame_minutes"} & set(left_out)
+    assert not {"memory_gib", "max_frame_minutes"} & set(left_out)
 
 
 def test_the_spend_limit_is_sent_as_given(rb):
@@ -619,6 +619,22 @@ def test_while_renderboy_answers_a_resume_the_old_ending_isnt_reported(rb):
     assert addon.renderboy_check("job_abc123")["job"]["state"] == "done"
     [resume] = [c for c in fake.calls if c["url"].endswith("/resume")]
     assert resume["json"] == {}
+
+
+def test_a_resumed_job_is_kept_before_the_resume_counts_as_answered(rb, monkeypatch):
+    # Otherwise a check in between would report the old ending as the result.
+    addon, fake, *_ = rb(FakeRenderBoy(job_states=("cancelled",), stored=1))
+    addon.renderboy_check("job_abc123")
+    still_resuming = []
+    remember = addon._renderboy_remember_job
+
+    def spy(job, client=None):
+        still_resuming.append(job["job_id"] in addon._renderboy_resuming)
+        remember(job, client)
+
+    monkeypatch.setattr(addon, "_renderboy_remember_job", spy)
+    addon.renderboy_resume("job_abc123")
+    assert still_resuming[0] is True and "job_abc123" not in addon._renderboy_resuming
 
 
 @pytest.mark.parametrize("code", ["NOT_RESUMABLE", "JOB_NOT_ENDED", "JOB_EXPIRED", "SPEND_LIMIT_TOO_LOW"])
@@ -1200,13 +1216,13 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
     assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
 
 
-def test_memory_machine_and_frame_limit_go_to_the_addon_only_when_given(cloud):
+def test_memory_and_frame_limit_go_to_the_addon_only_when_given(cloud):
     send = cloud.use({"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": DONE},
                       "renderboy_fetch": FETCHED})
-    cloud.call(frames="1", memory_gib=64, machine="rtx-4090", max_frame_minutes=5)
+    cloud.call(frames="1", memory_gib=64, max_frame_minutes=5)
     cloud.call(frames="1")
     given, left_out = send.sent("renderboy_submit")
-    assert (given["memory_gib"], given["machine"], given["max_frame_minutes"]) == (64, "rtx-4090", 5)
+    assert (given["memory_gib"], given["max_frame_minutes"]) == (64, 5)
     # An addon that predates them still takes a call that doesn't use them.
     assert set(left_out) == {"frames", "gpus", "max_spend_usd", "idempotency_key"}
 
@@ -1238,7 +1254,7 @@ def test_resume_refusals_reach_the_agent_unchanged(cloud, code):
 def test_resume_takes_a_job_and_only_what_a_resume_can_change(cloud):
     send = cloud.use({})
     assert cloud.call(resume=True)["error"]["code"] == "BAD_REQUEST"
-    for wrong in ({"memory_gib": 64}, {"machine": "rtx-4090"}, {"frames": "1-2"}, {"gpus": 0}):
+    for wrong in ({"memory_gib": 64}, {"frames": "1-2"}, {"gpus": 0}):
         assert cloud.call(job="job_abc123", resume=True, **wrong)["error"]["code"] == "BAD_REQUEST"
     assert not send.calls
 

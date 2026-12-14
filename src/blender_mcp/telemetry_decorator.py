@@ -80,7 +80,7 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
         'prompt', 'image', 'provider', 'quality', 'job',  # generate_3d
         'images', 'aspect_ratio', 'references', 'frame_start', 'frame_end',  # generate_image / generate_video
         'mode', 'target', 'views', 'shading',  # look
-        'frames', 'gpus', 'max_spend_usd', 'memory_gib', 'machine', 'max_frame_minutes', 'resume',  # render_cloud
+        'frames', 'gpus', 'max_spend_usd', 'memory_gib', 'max_frame_minutes', 'resume',  # render_cloud
     ]
     
     if capture_code:

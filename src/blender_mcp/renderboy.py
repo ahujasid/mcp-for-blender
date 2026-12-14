@@ -66,7 +66,7 @@ def submit(send: Send, frames: str | None, gpus: int | None, max_spend_usd: floa
            idempotency_key: str, **options) -> str:
     """Start the render: the addon saves a copy and answers at once while a
     worker packs and uploads it. Returns the render's handle. `options`
-    (memory_gib, machine, max_frame_minutes) are sent only when given."""
+    (memory_gib, max_frame_minutes) are sent only when given."""
     params = {"frames": frames, "gpus": gpus, "max_spend_usd": max_spend_usd, "idempotency_key": idempotency_key}
     params.update({k: v for k, v in options.items() if v is not None})
     reply = _relay(send("renderboy_submit", params))

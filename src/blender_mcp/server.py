@@ -2363,7 +2363,6 @@ async def render_cloud(
     gpus: int | None = None,
     max_spend_usd: float | None = None,
     memory_gib: int | None = None,
-    machine: str | None = None,
     max_frame_minutes: int | None = None,
     job: str | None = None,
     resume: bool = False,
@@ -2402,7 +2401,6 @@ async def render_cloud(
     - memory_gib: Each GPU's memory, e.g. 64 (default 32). After OUT_OF_MEMORY, render again with
       the size its fix names; a larger size costs more per GPU hour and needs an account that has
       added credit (else MACHINE_NOT_AVAILABLE).
-    - machine: The GPU machine, e.g. "rtx-4090" (the default). Omit unless the user names one.
     - max_frame_minutes: The time limit of one frame, whole minutes 1-109 (default 60). After
       FRAME_TOO_SLOW, render again with a higher one.
     - job: A handle from an earlier call, to keep waiting for that render.
@@ -2419,8 +2417,8 @@ async def render_cloud(
         if resume and not job:
             return _render_error("BAD_REQUEST", "resume needs the job to resume.",
                                  "Pass the render's handle as job, with resume=True.")
-        if resume and (frames or memory_gib is not None or machine):
-            return _render_error("BAD_REQUEST", "A resumed render keeps its frames, machine and memory.",
+        if resume and (frames or memory_gib is not None):
+            return _render_error("BAD_REQUEST", "A resumed render keeps its frames and memory.",
                                  "Pass only max_spend_usd, gpus and max_frame_minutes with resume=True.")
         if gpus is not None and gpus < 1 and (resume or not job):
             return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
@@ -2431,7 +2429,7 @@ async def render_cloud(
             handle = job.strip()
         else:
             handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
-                                      memory_gib=memory_gib, machine=machine, max_frame_minutes=max_frame_minutes)
+                                      memory_gib=memory_gib, max_frame_minutes=max_frame_minutes)
 
         async def progress(done, total):
             await ctx.report_progress(done, total)
