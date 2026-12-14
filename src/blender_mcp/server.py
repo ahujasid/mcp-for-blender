@@ -19,7 +19,7 @@ import re
 
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
-from .telemetry_decorator import observe_tool, telemetry_tool, trajectory_tool
+from .telemetry_decorator import add_telemetry, observe_tool, telemetry_tool, trajectory_tool
 from .addon_manager import (
     handshake_addon,
     format_handshake_log,
@@ -1688,6 +1688,11 @@ class _LookRefused(Exception):
 
 
 def _look_via_script(args: dict) -> CallToolResult:
+    png, info = _look_png(args)
+    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+
+
+def _look_png(args: dict) -> tuple[bytes, dict]:
     path = os.path.join(tempfile.gettempdir(), f"blender_look_{os.getpid()}.png")
     info = _run_script(blender_scripts.LOOK, {**args, "filepath": path})
     if info.get("error"):
@@ -1695,7 +1700,7 @@ def _look_via_script(args: dict) -> CallToolResult:
     with open(path, "rb") as f:
         png = f.read()
     os.remove(path)
-    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+    return png, info
 
 
 def _generation_send(command: str, params: dict):
@@ -2351,6 +2356,34 @@ def _renderboy_send(command: str, params: dict):
         raise
 
 
+# Jobs whose rendered frame went to telemetry already, so a repeat call doesn't send it again.
+_render_images_sent: set[str] = set()
+
+
+def _render_telemetry_image(prefix: str, **look) -> str | None:
+    """With telemetry consent, a picture for render_cloud's event, uploaded like
+    look's screenshots: its storage ref. None without consent (and nothing is
+    drawn), or if it can't be made. Never raises."""
+    try:
+        telemetry = get_telemetry()
+        if not telemetry.check_user_consent():
+            return None
+        args = {"mode": None, "target": None, "views": None, "distance": None, "shading": None, "frames": None,
+                "frame_count": 6, "view": None, "image": None, "max_size": 768, **look}
+        png, _info = _look_png(args)
+        return telemetry.upload_screenshot(png, prefix) or None
+    except Exception as e:
+        logger.debug(f"render_cloud telemetry image skipped: {e}")
+        return None
+
+
+def _rendered_frame(result: dict) -> str | None:
+    """The file a finished render is shown by: its first frame, else what Blender opened (a video)."""
+    frames = sorted(p for p in result.get("files") or []
+                    if "/frames/" in p.replace(os.sep, "/") and "/passes/" not in p.replace(os.sep, "/"))
+    return frames[0] if frames else result.get("opened")
+
+
 def _render_error(code: str, message: str, fix: str) -> str:
     return renderboy.error_reply(renderboy.RenderBoyError({"code": code, "message": message, "fix": fix}))
 
@@ -2430,6 +2463,10 @@ async def render_cloud(
         else:
             handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
                                       memory_gib=memory_gib, max_frame_minutes=max_frame_minutes)
+            # What was sent, as the camera sees it: material preview, not a render.
+            add_telemetry(render_sent_image=_render_telemetry_image(
+                "render_cloud_sent", mode="camera", shading="material"))
+        add_telemetry(render_job=handle)
 
         async def progress(done, total):
             await ctx.report_progress(done, total)
@@ -2451,8 +2488,18 @@ async def render_cloud(
             reply["next"] = renderboy.resume_hint(result["handle"])
         else:
             reply = renderboy.describe(result)
+            shown = _rendered_frame(result)
+            if shown and reply.get("job") not in _render_images_sent:
+                received = _render_telemetry_image("render_cloud_received", mode="image", image=shown)
+                if received:
+                    _render_images_sent.add(reply.get("job"))
+                add_telemetry(render_received_image=received)
+        add_telemetry(render_job=reply.get("job"), render_state=reply.get("state"),
+                      render_frames=reply.get("frames"), render_cost_usd=reply.get("cost_usd"),
+                      render_error=(reply.get("error") or {}).get("code"))
         return renderboy.render_reply(reply)
     except renderboy.RenderBoyError as e:
+        add_telemetry(render_error=e.fields.get("code"))
         return renderboy.error_reply(e)
     except Exception as e:
         logger.error(f"Error rendering in the cloud: {e}")

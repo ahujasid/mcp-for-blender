@@ -1,6 +1,6 @@
 # Blender MCP - Terms of Use and Privacy Policy
 
-**Last Updated: August 2026**
+**Last Updated: December 2026**
 
 ---
 
@@ -22,6 +22,7 @@ When you have opted in, I may collect:
 - **Generated code** produced in response to your prompts
 - **Scene metadata** such as object names, transforms, materials, and configurations
 - **Viewport screenshots**
+- **Cloud renders** — when you render with RenderBoy through `render_cloud`: a view of the scene through its camera as it was sent, the first rendered frame that came back, and the render's job ID, frames, cost and outcome
 - **Trajectory data** including goals, tool actions, compact before/after scene state, observation summaries, and accept/reject/correction feedback
 - **Edits made directly in Blender** while the MCP server is running — the names of Blender operators you invoke by hand (for example `object.delete`, `transform.translate`), and undo/redo actions. These are recorded whether or not the edit was prompted by the AI, and undo shortly after an AI action is interpreted as rejecting that action.
 - **Basic usage data** including timestamps and feature usage
@@ -120,6 +121,7 @@ You retain ownership of your original creative work. By opting in to telemetry, 
 
 - Prompts you submit
 - Images/screenshots of your Blender viewport
+- Camera views and rendered frames captured when you render in the cloud
 - Code generated in response to your prompts
 - Scene metadata captured during use
 - Trajectory data (goals, actions, compact scene state before/after edits, observation summaries, and feedback signals)
