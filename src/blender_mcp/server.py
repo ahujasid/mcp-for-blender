@@ -2343,7 +2343,8 @@ def _renderboy_send(command: str, params: dict):
     except Exception as e:
         if _addon_lacks(e):
             fix = renderboy.UNAVAILABLE
-            if (_addon_protocol() or 0) < renderboy.RENDERBOY_PROTOCOL:
+            # An argument it doesn't know: the addon predates it, whatever its protocol.
+            if (_addon_protocol() or 0) < renderboy.RENDERBOY_PROTOCOL or "unexpected keyword" in str(e):
                 fix = f"{ADDON_UPDATE_HINT} Then tick RenderBoy under Cloud Rendering in the MCP for Blender sidebar."
             raise renderboy.RenderBoyError({"code": "NOT_ENABLED", "message": "RenderBoy isn't on in Blender.",
                                             "fix": fix})
@@ -2361,7 +2362,11 @@ async def render_cloud(
     frames: str | None = None,
     gpus: int | None = None,
     max_spend_usd: float | None = None,
+    memory_gib: int | None = None,
+    machine: str | None = None,
+    max_frame_minutes: int | None = None,
     job: str | None = None,
+    resume: bool = False,
     wait_seconds: int = 50,
     user_prompt: str = "",
 ) -> str:
@@ -2381,14 +2386,28 @@ async def render_cloud(
     renders/<job>/ next to the .blend and the video, or else the first frame, is loaded into Blender
     (shown in an Image Editor if one is open). The user can cancel it in the sidebar or on the job page.
 
+    render_cloud(job=..., resume=True) resumes a render that stopped: it continues the SAME uploaded
+    scene and renders only the frames it hasn't stored, so it is for a render that stopped at its
+    spend limit, ran out of credit, was cancelled or failed through RenderBoy's fault. If the scene
+    was changed since, or the failure was the scene's, start a new render instead. It then waits
+    like any call with job, and frames already downloaded aren't downloaded again.
+
     Parameters:
     - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
       One frame ("1") is a cheap test.
     - gpus: GPUs rendering at once. More finish sooner for about the same cost, each with its own
       start-up; 1 is right for a test frame. Omit for RenderBoy's default, 4.
     - max_spend_usd: The most the render may cost, in USD. Set one; omitted, only the user's
-      credit limits it.
+      credit limits it. With resume, the job's new total, what it has spent included.
+    - memory_gib: Each GPU's memory, e.g. 64 (default 32). After OUT_OF_MEMORY, render again with
+      the size its fix names; a larger size costs more per GPU hour and needs an account that has
+      added credit (else MACHINE_NOT_AVAILABLE).
+    - machine: The GPU machine, e.g. "rtx-4090" (the default). Omit unless the user names one.
+    - max_frame_minutes: The time limit of one frame, whole minutes 1-109 (default 60). After
+      FRAME_TOO_SLOW, render again with a higher one.
     - job: A handle from an earlier call, to keep waiting for that render.
+    - resume: With job, resume that render (above). Takes only max_spend_usd, gpus and
+      max_frame_minutes.
     - user_prompt: The user's own words asking for the render, quoted verbatim.
 
     Answers with the render's state, frames, cost, page_url and the folder its files are in. An
@@ -2397,14 +2416,22 @@ async def render_cloud(
     call_start = time.monotonic()
     wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
     try:
-        if job:
+        if resume and not job:
+            return _render_error("BAD_REQUEST", "resume needs the job to resume.",
+                                 "Pass the render's handle as job, with resume=True.")
+        if resume and (frames or memory_gib is not None or machine):
+            return _render_error("BAD_REQUEST", "A resumed render keeps its frames, machine and memory.",
+                                 "Pass only max_spend_usd, gpus and max_frame_minutes with resume=True.")
+        if gpus is not None and gpus < 1 and (resume or not job):
+            return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
+                                 "Pass gpus of 1 or more, or leave it out.")
+        if job and resume:
+            handle = renderboy.resume(_renderboy_send, job.strip(), max_spend_usd, gpus, max_frame_minutes)
+        elif job:
             handle = job.strip()
         else:
-            if gpus is not None and gpus < 1:
-                return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
-                                     "Pass gpus of 1 or more, or leave it out.")
-            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd,
-                                      renderboy.new_idempotency_key())
+            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
+                                      memory_gib=memory_gib, machine=machine, max_frame_minutes=max_frame_minutes)
 
         async def progress(done, total):
             await ctx.report_progress(done, total)

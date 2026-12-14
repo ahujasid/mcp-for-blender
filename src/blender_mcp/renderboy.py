@@ -7,11 +7,15 @@ RenderBoy has the job, "rbsub_..." while the scene is still uploading) and
 passes it back as `job` to keep waiting, so no client timeout strands a paid
 render. A call without `job` always starts a new render: the scene may have
 changed since the last one, so a repeat is never matched to an earlier render.
+With `job` and `resume`, a render that stopped (its spend limit, the credit, a
+cancel, a fault of RenderBoy's) is resumed: the same uploaded scene, only the
+frames it hasn't stored.
 
 The addon holds the RenderBoy token and makes every request to RenderBoy on
 worker threads; its socket commands (renderboy_submit, renderboy_check,
-renderboy_fetch) only start work or say where it is, so this module does the
-waiting. Errors come back as RenderBoy's own {code, message, fix}, unchanged.
+renderboy_fetch, renderboy_resume) only start work or say where it is, so this
+module does the waiting. Errors come back as RenderBoy's own {code, message,
+fix}, unchanged.
 """
 
 import asyncio
@@ -59,18 +63,35 @@ def new_idempotency_key() -> str:
 
 
 def submit(send: Send, frames: str | None, gpus: int | None, max_spend_usd: float | None,
-           idempotency_key: str) -> str:
+           idempotency_key: str, **options) -> str:
     """Start the render: the addon saves a copy and answers at once while a
-    worker packs and uploads it. Returns the render's handle."""
-    reply = _relay(send("renderboy_submit", {"frames": frames, "gpus": gpus, "max_spend_usd": max_spend_usd,
-                                            "idempotency_key": idempotency_key}))
+    worker packs and uploads it. Returns the render's handle. `options`
+    (memory_gib, machine, max_frame_minutes) are sent only when given."""
+    params = {"frames": frames, "gpus": gpus, "max_spend_usd": max_spend_usd, "idempotency_key": idempotency_key}
+    params.update({k: v for k, v in options.items() if v is not None})
+    reply = _relay(send("renderboy_submit", params))
     job = reply.get("job") or {}
     return job.get("job_id") or reply["submission"]
+
+
+def resume(send: Send, handle: str, max_spend_usd: float | None, gpus: int | None,
+           max_frame_minutes: int | None) -> str:
+    """Ask RenderBoy to resume a job that stopped; `wait` then follows it.
+    Only the values given are sent. Returns the job's id."""
+    params = {"job_id": handle, "max_spend_usd": max_spend_usd, "gpus": gpus, "max_frame_minutes": max_frame_minutes}
+    reply = _relay(send("renderboy_resume", {k: v for k, v in params.items() if v is not None}))
+    return reply.get("job_id") or handle
 
 
 def resume_hint(handle: str) -> str:
     return (f'Call render_cloud(job="{handle}") to keep waiting; it downloads the frames into Blender when the '
             "render ends. Don't start a new render.")
+
+
+def resumable_hint(handle: str) -> str:
+    return (f'RenderBoy can resume this render: render_cloud(job="{handle}", resume=True) renders only the frames '
+            "it hasn't stored, from the scene as it was uploaded (add max_spend_usd, the new total, if it stopped "
+            "at its spend limit). Ask the user first; if the scene has changed since, start a new render instead.")
 
 
 def _status(reply: dict, stage: str) -> str:
@@ -173,6 +194,9 @@ def describe(result: dict) -> dict:
         reply["error"] = job["error"]
     if job.get("warnings"):
         reply["warnings"] = job["warnings"]
+    if job.get("state") in ("failed", "cancelled") and job.get("resumable") and job.get("job_id"):
+        # Its error's fix names RenderBoy's REST route; here it is this call.
+        reply["next"] = resumable_hint(job["job_id"])
     return reply
 
 

@@ -7863,6 +7863,7 @@ _renderboy_followers = {}     # job id -> the thread long-polling it
 _renderboy_submissions = {}   # submission id -> how far its preparing and upload got
 _renderboy_keys = {}          # idempotency key -> submission id
 _renderboy_fetches = {}       # job id -> its download
+_renderboy_resuming = set()   # job ids whose resume RenderBoy hasn't answered yet
 _renderboy_threads = set()
 # The last render's failure or refusal, for the panel: {"error": {code, message,
 # fix}, "job_id": the job it stopped, if any}.
@@ -7928,7 +7929,7 @@ def _renderboy_forget_renders():
     with _renderboy_lock:
         _renderboy_ui["epoch"] += 1
         for registry in (_renderboy_jobs, _renderboy_job_errors, _renderboy_followers, _renderboy_submissions,
-                         _renderboy_keys, _renderboy_fetches, _renderboy_last_error):
+                         _renderboy_keys, _renderboy_fetches, _renderboy_resuming, _renderboy_last_error):
             registry.clear()
     _renderboy_mark_dirty()
 
@@ -8673,19 +8674,21 @@ def _renderboy_blend_name():
     return name if name.lower().endswith(".blend") else name + ".blend"
 
 
-def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None):
+def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None, memory_gib=None,
+                     machine=None, max_frame_minutes=None):
     """Start a render of the open scene. Saves a copy (main thread, quick), then
     a worker packs, uploads and creates the job. Answers at once with a
     submission id; renderboy_check says when it has a job id. A refusal shows
     in the panel too."""
-    reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key)
+    reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key,
+                             {"memory_gib": memory_gib, "machine": machine, "max_frame_minutes": max_frame_minutes})
     if reply.get("error") and not reply.get("submission"):
         _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
         _renderboy_wake()
     return reply
 
 
-def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key):
+def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None):
     client = renderboy_client()
     if not client.token:
         return {"error": dict(RENDERBOY_NOT_CONNECTED)}
@@ -8720,7 +8723,13 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key):
     if gpus:
         body["gpus"] = gpus
     if max_spend is not None:
-        body["max_spend_usd"] = round(max_spend, 2)
+        # As given: RenderBoy answers a limit under its minimum with its own error.
+        body["max_spend_usd"] = round(max_spend, 6)
+    # The machine, its memory and the time limit of a frame: sent as given, and
+    # only when given, so RenderBoy's defaults and its own refusals apply.
+    for name, value in (options or {}).items():
+        if value is not None and value != "":
+            body[name] = value
 
     workdir = tempfile.mkdtemp(prefix="renderboy_")
     source = osp.join(workdir, "scene.blend")
@@ -8773,6 +8782,9 @@ def renderboy_check(job_id=None):
     if not client.token:
         return {"error": dict(RENDERBOY_NOT_CONNECTED)}
     with _renderboy_lock:
+        if job_id in _renderboy_resuming:
+            # RenderBoy hasn't answered the resume yet: the job it had ended is old news.
+            return {"job": None, "detail": "Resuming the render."}
         error = _renderboy_job_errors.pop(job_id, None)
         job = _renderboy_jobs.get(job_id)
     if error:
@@ -8806,6 +8818,60 @@ def renderboy_cancel(job_id):
     _renderboy_spawn(_renderboy_cancel_worker, client, job_id)
     _renderboy_wake()
     return None
+
+
+def _renderboy_resume_worker(client, job_id, body):
+    job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/resume", body)
+    with _renderboy_lock:
+        if error:
+            # Relayed to the agent as RenderBoy said it; the job's row stays as it was.
+            _renderboy_job_errors[job_id] = error
+        else:
+            # Its frames stored since are fetched when it ends, the ones on disk kept.
+            fetch = _renderboy_fetches.get(job_id)
+            if fetch is not None:
+                fetch["stale"] = True
+            if _renderboy_last_error.get("job_id") == job_id:
+                _renderboy_last_error.clear()
+        _renderboy_resuming.discard(job_id)
+    if not error:
+        _renderboy_remember_job(job, client)
+        _renderboy_follow(client, job_id)
+    _renderboy_mark_dirty()
+
+
+def renderboy_resume(job_id=None, max_spend_usd=None, gpus=None, max_frame_minutes=None):
+    """Ask RenderBoy to resume a job that stopped (POST /v1/jobs/{id}/resume),
+    on a worker: it renders only the frames the job hasn't stored, from the
+    scene it was given. Answers at once; renderboy_check follows it, and says
+    RenderBoy's refusal if it refused."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    try:
+        gpus = _renderboy_number(gpus, int, "gpus")
+        max_spend = _renderboy_number(max_spend_usd, float, "max_spend_usd")
+    except ValueError as e:
+        return {"error": renderboy_error("BAD_REQUEST", str(e), "Correct what the message names.")}
+    body = {}
+    if max_spend is not None:
+        body["max_spend_usd"] = round(max_spend, 6)
+    if gpus:
+        body["gpus"] = gpus
+    if max_frame_minutes is not None and max_frame_minutes != "":
+        body["max_frame_minutes"] = max_frame_minutes
+    with _renderboy_lock:
+        _renderboy_job_errors.pop(job_id, None)
+        _renderboy_resuming.add(job_id)
+    _renderboy_spawn(_renderboy_resume_worker, client, job_id, body)
+    _renderboy_wake()
+    return {"job_id": job_id, "resuming": True}
 
 
 def renderboy_output_dir(job_id):
@@ -8977,9 +9043,11 @@ def renderboy_fetch(job_id=None):
     with _renderboy_lock:
         fetch = _renderboy_fetches.get(job_id)
     # A download already reported is done again when it failed, or when the
-    # job had not ended then: frames stored since are fetched, the rest kept.
-    again = fetch is not None and fetch.get("reported") and (
-        fetch["state"] == "failed" or (fetch.get("job") or {}).get("state") not in RENDERBOY_FINAL_STATES)
+    # job had not ended then, and any finished one once the job was resumed:
+    # frames stored since are fetched, the ones on disk kept.
+    again = fetch is not None and fetch["state"] != "downloading" and (
+        fetch.get("stale") or fetch.get("reported") and (
+            fetch["state"] == "failed" or (fetch.get("job") or {}).get("state") not in RENDERBOY_FINAL_STATES))
     if fetch is None or again:
         folder, temporary = renderboy_output_dir(job_id)
         fetch = {"state": "downloading", "folder": folder, "temporary": temporary, "done": 0, "total": None}
@@ -9033,6 +9101,7 @@ def renderboy_handlers():
         "renderboy_submit": renderboy_submit,
         "renderboy_check": renderboy_check,
         "renderboy_fetch": renderboy_fetch,
+        "renderboy_resume": renderboy_resume,
     }
 
 

@@ -137,7 +137,7 @@ class FakeRenderBoy:
     file the account holds."""
 
     def __init__(self, held=False, store=("ready",), job_states=("queued", "rendering", "done"), job_error=None,
-                 failure=None, credit=(12.3,), email="ada@example.com"):
+                 failure=None, credit=(12.3,), email="ada@example.com", stored=2, resume_error=None):
         self.calls = []
         self.upload = "ready" if held else "new"
         self.store = list(store)
@@ -147,10 +147,14 @@ class FakeRenderBoy:
         self.credit = list(credit)
         self.email = email
         self.put_bodies = []
+        # Frames stored so far: a job that stopped holds fewer than its 2.
+        self.stored = stored
+        self.resume_error = resume_error
 
     def job(self, state="queued", **extra):
         return {"job_id": "job_abc123", "state": state, "detail": f"{state}.", "blend_name": "shot.blend", "frames_total": 2,
-                "frames_done": 2 if state == "done" else 0, "page_url": "https://renderboy.dev/jobs/job_abc123",
+                "frames_done": 2 if state == "done" else min(self.stored, 2) if state == "cancelled" else 0,
+                "resumable": state == "cancelled", "page_url": "https://renderboy.dev/jobs/job_abc123",
                 "video_url": "https://files.example.test/v.mp4" if state == "done" else None,
                 "contact_sheet_url": None, "cost_usd": 0.12,
                 "error": self.failure if state == "failed" else None, **extra}
@@ -192,6 +196,12 @@ class FakeRenderBoy:
         if method == "POST" and path == "/v1/jobs/job_abc123/cancel":
             self.job_states = ["cancelled"]
             return _Response(200, self.job("stopping"))
+        if method == "POST" and path == "/v1/jobs/job_abc123/resume":
+            if self.resume_error:
+                return _Response(409, {"error": self.resume_error})
+            # The rest of its frames render; those stored stay.
+            self.job_states, self.stored = ["queued", "rendering", "done"], 2
+            return _Response(200, self.job("queued"))
         if method == "GET" and path == "/v1/jobs/job_abc123":
             state = self.job_states.pop(0) if len(self.job_states) > 1 else self.job_states[0]
             return _Response(200, self.job(state))
@@ -201,7 +211,9 @@ class FakeRenderBoy:
                       "seconds": 1.0, "url": f"https://files.example.test/{after + 1}.png",
                       "files": [] if after else [{"name": "frames/passes/depth_0001.exr", "size": 3,
                                                   "url": "https://files.example.test/d.exr"}]}]
-            return _Response(200, {"job": self.job("done"), "items": items, "next": after + 1, "more": after == 0})
+            more = after + 1 < self.stored
+            state = "done" if self.stored >= 2 else self.job_states[0]
+            return _Response(200, {"job": self.job(state), "items": items, "next": after + 1, "more": more})
         if method == "GET" and url.startswith("https://files.example.test/"):
             return _Response(200, body=b"img")
         if method == "GET" and path == "/v1/me":
@@ -540,6 +552,96 @@ def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
     folder = str(tmp_path / "r")
     assert addon._renderboy_target(folder, "../../x.png") == os.path.join(folder, "x.png")
     assert addon._renderboy_target(folder, "frames/0001.png") == os.path.join(folder, "frames", "0001.png")
+
+
+def _created(fake):
+    return [c["json"] for c in fake.calls if c["url"].endswith("/v1/jobs")]
+
+
+def test_memory_machine_and_frame_limit_are_sent_only_when_given(rb):
+    addon, fake, _scene, _prefs = rb()
+    addon.renderboy_submit(memory_gib=64, machine="rtx-4090", max_frame_minutes=5, idempotency_key="call-1")
+    addon.renderboy_submit(idempotency_key="call-2")
+    given, left_out = _created(fake)
+    assert (given["memory_gib"], given["machine"], given["max_frame_minutes"]) == (64, "rtx-4090", 5)
+    # Left out: RenderBoy's own defaults, so nothing is sent.
+    assert not {"memory_gib", "machine", "max_frame_minutes"} & set(left_out)
+
+
+def test_the_spend_limit_is_sent_as_given(rb):
+    addon, fake, _scene, _prefs = rb()
+    addon.renderboy_submit(max_spend_usd=0.001, idempotency_key="call-1")
+    addon.renderboy_submit(max_spend_usd=0.12345678, idempotency_key="call-2")
+    # RenderBoy answers a limit under its minimum with its own error.
+    assert [body["max_spend_usd"] for body in _created(fake)] == [0.001, 0.123457]
+
+
+def _downloads(fake):
+    return [c["url"] for c in fake.calls if c["url"].startswith("https://files.example.test/")]
+
+
+def test_resume_renders_the_rest_and_downloads_only_the_new_files(rb, tmp_path):
+    addon, fake, *_ = rb(FakeRenderBoy(job_states=("cancelled",), stored=1))
+    first = addon.renderboy_fetch("job_abc123")
+    assert first["state"] == "done" and len(first["files"]) == 2 and first["job"]["state"] == "cancelled"
+    assert len(_downloads(fake)) == 2
+    assert addon.renderboy_resume("job_abc123", max_spend_usd=0.5, max_frame_minutes=5) == {
+        "job_id": "job_abc123", "resuming": True}
+    [resume] = [c for c in fake.calls if c["url"].endswith("/resume")]
+    assert resume["method"] == "POST" and resume["json"] == {"max_spend_usd": 0.5, "max_frame_minutes": 5}
+    assert resume["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    # Followed to its end like any render, then its files fetched again: those
+    # on disk are kept, only the frame rendered since and the video come down.
+    assert addon.renderboy_check("job_abc123")["job"]["state"] == "done"
+    before = len(_downloads(fake))
+    second = addon.renderboy_fetch("job_abc123")
+    assert second["state"] == "done" and second["job"]["state"] == "done"
+    assert sorted(os.path.relpath(p, second["folder"]) for p in second["files"]) == [
+        os.path.join("frames", "0001.png"), os.path.join("frames", "0002.png"),
+        os.path.join("frames", "passes", "depth_0001.exr"), "video.mp4"]
+    assert sorted(_downloads(fake)[before:]) == ["https://files.example.test/2.png",
+                                                 "https://files.example.test/v.mp4"]
+    assert fake.routes().count("POST /v1/jobs/job_abc123/resume") == 1
+
+
+def test_while_renderboy_answers_a_resume_the_old_ending_isnt_reported(rb):
+    addon, fake, *_ = rb(FakeRenderBoy(job_states=("cancelled",), stored=1))
+    addon.renderboy_check("job_abc123")
+    assert addon._renderboy_jobs["job_abc123"]["state"] == "cancelled"
+    waiting = []
+    addon._renderboy_spawn = lambda fn, *args: waiting.append((fn, args))
+    addon.renderboy_resume("job_abc123")
+    # The job ended "cancelled": until RenderBoy answers, that is not the news.
+    assert addon.renderboy_check("job_abc123") == {"job": None, "detail": "Resuming the render."}
+    addon._renderboy_spawn = lambda fn, *args: fn(*args)
+    fn, args = waiting.pop(0)
+    fn(*args)
+    assert addon.renderboy_check("job_abc123")["job"]["state"] == "done"
+    [resume] = [c for c in fake.calls if c["url"].endswith("/resume")]
+    assert resume["json"] == {}
+
+
+@pytest.mark.parametrize("code", ["NOT_RESUMABLE", "JOB_NOT_ENDED", "JOB_EXPIRED", "SPEND_LIMIT_TOO_LOW"])
+def test_resume_refusals_are_relayed_unchanged_and_the_row_stays(rb, code):
+    error = {"code": code, "message": "job_abc123 is done: every frame is stored.",
+             "fix": "Nothing to resume: to render it again, submit a new job.", "min_max_spend_usd": 0.31}
+    addon, fake, scene, prefs = rb(FakeRenderBoy(job_states=("done",), resume_error=error))
+    addon.renderboy_check("job_abc123")
+    addon.renderboy_resume("job_abc123")
+    assert addon.renderboy_check("job_abc123") == {"error": error}
+    # The refusal is the agent's to tell: the job's row says what the job is.
+    panel = _panel(addon, scene, prefs)
+    assert _rows(panel) == [("shot.blend", "Done")] and _failure(panel) is None
+
+
+def test_resume_needs_a_job_and_a_connection(rb):
+    addon, fake, _scene, prefs = rb()
+    assert addon.renderboy_resume("nope")["error"]["code"] == "BAD_REQUEST"
+    assert addon.renderboy_resume("job_abc123", gpus=0)["error"]["code"] == "BAD_REQUEST"
+    prefs.renderboy_token = ""
+    assert addon.renderboy_resume("job_abc123")["error"]["code"] == "NOT_CONNECTED"
+    assert not fake.calls
+    assert addon.renderboy_handlers()["renderboy_resume"] is addon.renderboy_resume
 
 
 # ------------------------------------------------------------------ the panel
@@ -1098,6 +1200,84 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
     assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
 
 
+def test_memory_machine_and_frame_limit_go_to_the_addon_only_when_given(cloud):
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": DONE},
+                      "renderboy_fetch": FETCHED})
+    cloud.call(frames="1", memory_gib=64, machine="rtx-4090", max_frame_minutes=5)
+    cloud.call(frames="1")
+    given, left_out = send.sent("renderboy_submit")
+    assert (given["memory_gib"], given["machine"], given["max_frame_minutes"]) == (64, "rtx-4090", 5)
+    # An addon that predates them still takes a call that doesn't use them.
+    assert set(left_out) == {"frames", "gpus", "max_spend_usd", "idempotency_key"}
+
+
+def test_resume_asks_renderboy_then_waits_like_any_call_with_job(cloud):
+    send = cloud.use({"renderboy_resume": {"job_id": "job_abc123", "resuming": True},
+                      "renderboy_check": [{"job": None}, {"job": {**JOB, "state": "rendering"}}, {"job": DONE}],
+                      "renderboy_fetch": FETCHED})
+    reply = cloud.call(job="job_abc123", resume=True, max_spend_usd=1.0, gpus=2)
+    assert reply["state"] == "done" and reply["files"] == 3 and "next" not in reply
+    assert send.sent("renderboy_resume") == [{"job_id": "job_abc123", "max_spend_usd": 1.0, "gpus": 2}]
+    assert not send.sent("renderboy_submit")
+
+
+def test_without_resume_a_call_with_job_only_waits(cloud):
+    send = cloud.use({"renderboy_check": {"job": DONE}, "renderboy_fetch": FETCHED})
+    assert cloud.call(job="job_abc123", max_spend_usd=1.0)["state"] == "done"
+    assert [c for c, _p in send.calls] == ["renderboy_check", "renderboy_fetch"]
+
+
+@pytest.mark.parametrize("code", ["NOT_RESUMABLE", "JOB_NOT_ENDED", "JOB_EXPIRED", "SPEND_LIMIT_TOO_LOW"])
+def test_resume_refusals_reach_the_agent_unchanged(cloud, code):
+    error = {"code": code, "message": "job_abc123 can't be resumed.", "fix": "Submit a new job."}
+    cloud.use({"renderboy_resume": {"job_id": "job_abc123", "resuming": True},
+               "renderboy_check": {"error": error}})
+    assert cloud.call(job="job_abc123", resume=True) == {"error": error}
+
+
+def test_resume_takes_a_job_and_only_what_a_resume_can_change(cloud):
+    send = cloud.use({})
+    assert cloud.call(resume=True)["error"]["code"] == "BAD_REQUEST"
+    for wrong in ({"memory_gib": 64}, {"machine": "rtx-4090"}, {"frames": "1-2"}, {"gpus": 0}):
+        assert cloud.call(job="job_abc123", resume=True, **wrong)["error"]["code"] == "BAD_REQUEST"
+    assert not send.calls
+
+
+@pytest.mark.parametrize("job, hinted", [
+    ({**JOB, "state": "cancelled", "frames_done": 1, "resumable": True,
+      "error": {"code": "CANCELLED", "message": "Cancelled.", "fix": "POST /v1/jobs/job_abc123/resume."}}, True),
+    ({**JOB, "state": "failed", "frames_done": 1, "resumable": True,
+      "error": {"code": "SPEND_LIMIT_REACHED", "message": "It reached its limit.", "fix": "Resume it."}}, True),
+    ({**JOB, "state": "failed", "resumable": False,
+      "error": {"code": "RENDER_FAILED", "message": "Blender crashed.", "fix": "Fix the scene."}}, False),
+    (DONE, False),
+])
+def test_a_render_that_can_be_resumed_says_how(cloud, job, hinted):
+    cloud.use({"renderboy_check": {"job": job}, "renderboy_fetch": {**FETCHED, "job": job}})
+    reply = cloud.call(job="job_abc123")
+    assert ('render_cloud(job="job_abc123", resume=True)' in reply.get("next", "")) == hinted
+    # RenderBoy's error is relayed as it is, beside the hint.
+    assert reply.get("error") == job.get("error")
+
+
+@pytest.mark.parametrize("protocol, failure", [
+    (19, "Unknown command type: renderboy_resume"),
+    (20, "Communication error with Blender: renderboy_submit() got an unexpected keyword argument 'memory_gib'"),
+])
+def test_an_addon_without_resume_or_the_new_options_asks_for_an_update(monkeypatch, protocol, failure):
+    from blender_mcp import server
+
+    class Conn:
+        def send_command(self, command, params=None):
+            raise Exception(failure)
+
+    monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
+    monkeypatch.setattr(server, "_addon_protocol", lambda: protocol)
+    kwargs = {"job": "job_abc123", "resume": True} if protocol == 19 else {"memory_gib": 64}
+    error = json.loads(asyncio.run(server.render_cloud(Ctx(), **kwargs)))["error"]
+    assert error["code"] == "NOT_ENABLED" and "install-addon" in error["fix"]
+
+
 @pytest.mark.parametrize("reply, shown", [
     ({"enabled": False}, "off"),
     ({"enabled": True, "blender_supported": True}, "on"),
@@ -1119,5 +1299,9 @@ def test_render_cloud_says_it_is_paid_to_ask_first_and_that_previews_are_local()
     assert "paid" in doc and "ask them first" in doc and "look(" in doc
     assert "Without job, it starts a new paid render" in doc and "render_cloud(job=...)" in doc
     assert "resumes it instead of paying again" not in doc
+    # Resume continues the uploaded scene; a changed scene or the scene's own failure is a new render.
+    assert "resume=True" in doc and "SAME uploaded scene" in doc and "start a new render instead" in doc
+    for code in ("OUT_OF_MEMORY", "FRAME_TOO_SLOW", "MACHINE_NOT_AVAILABLE"):
+        assert code in doc
     for retired in ("render_on_renderboy", "check_render", "get_render_result"):
         assert not hasattr(server, retired)

@@ -47,7 +47,7 @@ If you added the server by hand before (`claude mcp add blender …`), remove th
 | `generate_gaussian_world` | Generates a Gaussian-splat world with World Labs |
 | `generate_image` | Generates an image with Nano Banana, or finishes the camera's shot into a realistic still, saved as a file |
 | `generate_video` | Turns the camera's animation into a realistic video with MiniMax H3, saved as a file |
-| `render_cloud` | Renders the scene with Cycles on RenderBoy's cloud GPUs, paid from your RenderBoy credit, and downloads the frames next to the .blend |
+| `render_cloud` | Renders the scene with Cycles on RenderBoy's cloud GPUs, paid from your RenderBoy credit, and downloads the frames next to the .blend. It can ask for more memory or a longer time limit per frame, and resume a render that stopped, rendering only its missing frames |
 | `record_trajectory_feedback` | Records your feedback on a session, only if you opted in to sharing |
 | `disable_telemetry` | Stops sharing prompts, code, screenshots and scene data, if you opted in |
 

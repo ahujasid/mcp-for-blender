@@ -758,6 +758,12 @@ the video or first frame is loaded into Blender, shown in an Image Editor if you
 returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 5.2 or older, and
 renders Cycles only.
 
+A scene that runs out of memory can be rendered again with more memory per GPU (`memory_gib`, at a higher rate per
+GPU hour, for accounts that have added credit), and one whose frames take too long with a higher time limit per
+frame (`max_frame_minutes`). A render that stopped at its spend limit, ran out of credit, was cancelled or failed
+through RenderBoy's fault can be resumed: it continues the same uploaded scene and renders only the frames it hasn't
+stored, and the frames already downloaded aren't downloaded again.
+
 The token is kept in the add-on preferences only, never in a .blend. For headless setups, set
 `BLENDERMCP_RENDERBOY_TOKEN` to a token made on RenderBoy's Settings page.
 

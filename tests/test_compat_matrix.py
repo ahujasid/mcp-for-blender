@@ -276,6 +276,13 @@ def test_render_cloud_works_or_asks_for_an_update(addon):
     if "renderboy_submit" not in addon.commands:
         assert "install-addon" in reply, reply
 
+
+def test_render_cloud_resume_asks_an_older_addon_for_an_update(addon):
+    if "renderboy_resume" in addon.commands:
+        return  # this checkout: resume is tested against a fake RenderBoy in test_renderboy.py
+    reply = _text(_run(server.render_cloud(None, job="job_abc123", resume=True, wait_seconds=10)))
+    assert "install-addon" in reply and "Traceback" not in reply, reply
+
 # ------------------------------------------------------------ any server, new addon
 
 def test_current_addon_answers_every_command_released_servers_send():
