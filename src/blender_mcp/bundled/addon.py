@@ -7846,6 +7846,9 @@ PREMIUM_CLASSES = (
 RENDERBOY_API_URL_DEFAULT = "https://api.renderboy.dev"
 RENDERBOY_SITE_URL = "https://renderboy.dev"
 RENDERBOY_CREDIT_URL = RENDERBOY_SITE_URL + "/credits"
+# Pages on renderboy.dev the add-on opens carry this, so a sign-up or a purchase
+# from them is counted as coming from MCP for Blender.
+RENDERBOY_REF = "mcp-for-blender"
 RENDERBOY_CLIENT_ID = "mcp-for-blender"
 RENDERBOY_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 RENDERBOY_DEVICE_AUTHORIZATION_PATH = "/oauth/device_authorization"
@@ -7899,6 +7902,21 @@ _renderboy_last_error = {}
 _renderboy_ui = {"dirty": False, "epoch": 0, "refreshed_at": float("-inf")}
 # The panel reloads the credit when it is shown and it is older than this.
 RENDERBOY_CREDIT_REFRESH_S = 60.0
+
+
+def renderboy_site_link(url):
+    """`url` with ?ref=mcp-for-blender when it is a page on renderboy.dev (not the
+    API or file hosts) without a ref of its own; anything else as it is."""
+    try:
+        parts = urlparse(url or "")
+    except ValueError:
+        return url
+    if parts.netloc not in ("renderboy.dev", "www.renderboy.dev"):
+        return url
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if any(key == "ref" for key, _value in query):
+        return url
+    return urlunparse(parts._replace(query=urlencode(query + [("ref", RENDERBOY_REF)])))
 
 
 def renderboy_error(code, message, fix):
@@ -9253,7 +9271,7 @@ def _renderboy_draw_row(col, name, status, icon, reason=None, page_url="", cance
     sub.alert = reason is not None
     sub.label(text=status)
     if page_url:
-        right.operator("wm.url_open", text="", icon='URL').url = page_url
+        right.operator("wm.url_open", text="", icon='URL').url = renderboy_site_link(page_url)
     if cancel_job:
         right.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = cancel_job
     if reason is not None:
@@ -9367,7 +9385,7 @@ def renderboy_draw_panel(layout, scene, prefs):
     col.separator()
     row = col.row(align=True)
     row.operator("wm.url_open", text="Add credit", icon='ADD').url = \
-        _renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL
+        renderboy_site_link(_renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL)
     if source == "preferences":
         row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
 

@@ -662,6 +662,49 @@ def test_the_wait_says_how_many_megabytes_have_come_down():
     assert renderboy._status({"done": 0, "total": 2}, "fetch") == "downloading, 0 of 2 files"
 
 
+@pytest.mark.parametrize("url, linked", [
+    ("https://renderboy.dev/jobs/job_c", "https://renderboy.dev/jobs/job_c?ref=mcp-for-blender"),
+    ("https://renderboy.dev/credits?plan=10", "https://renderboy.dev/credits?plan=10&ref=mcp-for-blender"),
+    ("https://www.renderboy.dev/credits", "https://www.renderboy.dev/credits?ref=mcp-for-blender"),
+    # A ref already given is kept; the API and file hosts are left alone.
+    ("https://renderboy.dev/credits?ref=someone", "https://renderboy.dev/credits?ref=someone"),
+    ("https://files.renderboy.dev/files/jobs/job_c/frames/0001.png?sig=x", None),
+    ("https://api.renderboy.dev/v1/me", None),
+    ("https://example.com/renderboy.dev", None),
+    ("", None),
+])
+def test_renderboy_pages_carry_the_referral_code(monkeypatch, tmp_path, url, linked):
+    from blender_mcp import renderboy
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    expected = linked if linked is not None else url
+    assert addon.renderboy_site_link(url) == expected
+    assert renderboy.site_link(url) == expected
+
+
+def test_the_panels_job_page_and_add_credit_carry_the_referral_code(rb):
+    addon, fake, scene, prefs = rb()
+    addon._renderboy_account.update(email="ada@example.com", credit_usd=4.0,
+                                    add_credit_url="https://renderboy.dev/credits")
+    addon._renderboy_jobs["job_abc123"] = fake.job("rendering", created_at="2026-12-10")
+    out = []
+    ops = []
+    real = UI.operator
+
+    def operator(self, idname, text="", icon="NONE", emboss=True):
+        item = real(self, idname, text, icon, emboss)
+        ops.append(item)
+        return item
+
+    UI.operator = operator
+    try:
+        addon.renderboy_draw_panel(UI(out), scene, prefs)
+    finally:
+        UI.operator = real
+    urls = [getattr(op, "url", None) for op in ops if op.op == "wm.url_open"]
+    assert urls == ["https://renderboy.dev/jobs/job_abc123?ref=mcp-for-blender",
+                    "https://renderboy.dev/credits?ref=mcp-for-blender"]
+
+
 def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     folder = str(tmp_path / "r")
@@ -1265,7 +1308,7 @@ def test_render_cloud_starts_waits_and_downloads_the_finished_render(cloud):
                       "renderboy_fetch": [{"state": "downloading", "done": 1, "total": 3}, FETCHED]})
     reply = cloud.call(frames="1-2", gpus=1, max_spend_usd=0.5)
     assert reply == {"state": "done", "job": "job_abc123", "frames": "2 of 2", "cost_usd": 0.12,
-                     "page_url": JOB["page_url"], "folder": FETCHED["folder"], "files": 3,
+                     "page_url": JOB["page_url"] + "?ref=mcp-for-blender", "folder": FETCHED["folder"], "files": 3,
                      "opened_in_blender": FETCHED["opened"],
                      "preview": 'Its first frame is below; look(image="/shots/renders/job_abc123/frames/0001.png") '
                                 "shows it larger."}
@@ -1309,7 +1352,7 @@ def test_render_cloud_hands_back_a_handle_and_only_the_handle_resumes(cloud):
     # job= only waits: nothing new is bought, and once it ends the files come down.
     checks[0] = {"job": {**JOB, "state": "rendering", "frames_done": 1}}
     again = cloud.call(job="rbsub_1")
-    assert again["job"] == "job_abc123" and again["page_url"] == JOB["page_url"]
+    assert again["job"] == "job_abc123" and again["page_url"] == JOB["page_url"] + "?ref=mcp-for-blender"
     checks[0] = {"job": DONE}
     done = cloud.call(job="job_abc123")
     assert done["state"] == "done" and done["files"] == 3

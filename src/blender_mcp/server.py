@@ -2495,7 +2495,7 @@ async def render_cloud(
         if not result["finished"]:
             reply = {"state": "unfinished", "job": result["handle"], "status": result["status"]}
             if (result.get("job") or {}).get("page_url"):
-                reply["page_url"] = result["job"]["page_url"]
+                reply["page_url"] = renderboy.site_link(result["job"]["page_url"])
             reply["next"] = renderboy.resume_hint(result["handle"])
         preview = []
         if result["finished"]:

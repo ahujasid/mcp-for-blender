@@ -22,6 +22,7 @@ import asyncio
 import json
 import time
 import uuid
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from typing import Any, Awaitable, Callable
 
 FINAL_STATES = ("done", "failed", "cancelled")
@@ -35,6 +36,26 @@ UNAVAILABLE = ("Cloud rendering is switched off. Ask the user to tick RenderBoy 
 
 Send = Callable[[str, dict], Any]
 Progress = Callable[[float, float], Awaitable[None]]
+
+
+# Pages on renderboy.dev the agent hands the user carry this, so a sign-up or a
+# purchase from them is counted as coming from MCP for Blender.
+REF = "mcp-for-blender"
+
+
+def site_link(url: str | None) -> str | None:
+    """`url` with ?ref=mcp-for-blender when it is a page on renderboy.dev (not the
+    API or file hosts) without a ref of its own; anything else as it is."""
+    try:
+        parts = urlparse(url or "")
+    except ValueError:
+        return url
+    if parts.netloc not in ("renderboy.dev", "www.renderboy.dev"):
+        return url
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if any(key == "ref" for key, _value in query):
+        return url
+    return urlunparse(parts._replace(query=urlencode(query + [("ref", REF)])))
 
 
 class RenderBoyError(Exception):
@@ -180,7 +201,7 @@ def describe(result: dict) -> dict:
         "job": job.get("job_id"),
         "frames": f"{job.get('frames_done') or 0} of {job.get('frames_total') or 0}",
         "cost_usd": job.get("cost_usd"),
-        "page_url": job.get("page_url"),
+        "page_url": site_link(job.get("page_url")),
     }
     if result.get("folder"):
         reply["folder"] = result["folder"]
