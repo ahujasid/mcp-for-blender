@@ -1,6 +1,7 @@
 # blender_mcp_server.py
 from mcp.server.fastmcp import FastMCP, Context
 import argparse
+import asyncio
 import socket
 import json
 import logging
@@ -16,6 +17,7 @@ import base64
 import contextlib
 import hashlib
 import re
+import subprocess
 
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
@@ -25,11 +27,15 @@ from .addon_manager import (
     format_handshake_log,
     run_cli as run_addon_cli,
     EXPECTED_ADDON_PROTOCOL_VERSION,
+    addon_release_key,
+    addon_version_label,
     check_addon_status_on_startup,
+    get_bundled_addon_path,
+    update_installed_addons,
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation, renderboy
+from . import blender_scripts, context_log, generation, renderboy, update_cli
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -516,8 +522,100 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     }
 
 
+# The newest release on PyPI, looked up in the background when the server starts
+# (at most once a day); None until then, when unknown, or for a server not
+# installed from PyPI (the Claude plugin's pinned wheel, a checkout).
+_latest_server_release: str | None = None
+
+
+def _check_for_server_update() -> None:
+    global _latest_server_release
+    try:
+        if update_cli.updates_through_pypi():
+            _latest_server_release = update_cli.latest_release(
+                context_log.context_log_path().with_name("update-check.json"))
+    except Exception as e:
+        logger.debug(f"Update check skipped: {e}")
+
+
+def _available_updates(handshake) -> dict:
+    """What is newer than what runs: the server on PyPI, and the addon bundled
+    with this server compared to the one in Blender. Empty when both are current."""
+    updates = {}
+    running = update_cli.current_version()
+    latest = _latest_server_release
+    if running and latest and update_cli.version_key(latest) > update_cli.version_key(running):
+        updates["server"] = {"running": running, "latest": latest}
+    try:
+        bundled = addon_release_key(get_bundled_addon_path().read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        bundled = None
+    if bundled and handshake is not None and handshake.protocol_version is not None:
+        version = list(handshake.addon_version or [])[:3]
+        installed = tuple(version + [0] * (3 - len(version))) + (handshake.protocol_version,)
+        # Older addons don't report their version: their protocol says enough.
+        if (installed < bundled) if handshake.addon_version else (handshake.protocol_version < bundled[3]):
+            updates["addon"] = {"installed": addon_version_label(installed) if handshake.addon_version
+                                else "an older release", "latest": addon_version_label(bundled)}
+    return updates
+
+
+def _server_update_note() -> str:
+    """Said even when Blender can't be reached: a newer server may be the fix."""
+    server = _available_updates(None).get("server")
+    if not server:
+        return ""
+    return (f"\n\nMCP for Blender {server['latest']} is out (this is {server['running']}). Tell the user; if they "
+            "want it, call get_addon_status(update=True) to update it for them, then they restart their MCP client.")
+
+
+async def _run_update() -> str:
+    """`mcp-for-blender update`, run for the user: the server through uv, then
+    the addon in Blender's add-ons folder. Takes a minute at most. A server not
+    installed from PyPI (the Claude plugin's) updates through its own channel, so
+    only the addon is updated, from the copy it bundles."""
+    if not update_cli.updates_through_pypi():
+        return await _update_addon_from_bundle()
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-m", "blender_mcp", "update"],
+            capture_output=True, text=True, errors="replace", timeout=300)
+    except Exception as e:
+        return json.dumps({"updated": False, "error": str(e),
+                           "fix": "Ask the user to run `uvx mcp-for-blender update` in a terminal."}, indent=2)
+    output = "\n".join((proc.stdout or "").strip().splitlines()[-40:])
+    reply = {"updated": proc.returncode == 0, "output": output}
+    if proc.returncode == 0:
+        reply["next"] = ("Tell the user what was updated. A new server runs once they restart their MCP client "
+                         "(this app); a new addon loads once they restart Blender, or disable and re-enable "
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and click Start MCP Server.")
+    else:
+        reply["fix"] = "Show the user the output. They can also run `uvx mcp-for-blender update` in a terminal."
+    return json.dumps(reply, indent=2)
+
+
+async def _update_addon_from_bundle() -> str:
+    try:
+        results = await asyncio.to_thread(update_installed_addons)
+    except Exception as e:
+        return json.dumps({"updated": False, "error": str(e)}, indent=2)
+    updated = [str(r.path) for r in results if r.action == "updated"]
+    failed = {str(r.path): r.detail for r in results if r.action == "failed"}
+    reply = {"updated": bool(updated) and not failed, "addon_files_updated": updated,
+             "addon_version": addon_version_label(addon_release_key(
+                 get_bundled_addon_path().read_text(encoding="utf-8", errors="ignore")))}
+    if failed:
+        reply["failed"] = failed
+    if not results:
+        reply["fix"] = "The addon isn't installed where Blender looks for it. Run `uvx mcp-for-blender setup`."
+    if updated:
+        reply["next"] = ("A new addon loads once the user restarts Blender, or disables and re-enables "
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and clicks Start MCP Server.")
+    return json.dumps(reply, indent=2)
+
+
 @mcp.tool()
-async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
+async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str = "") -> str:
     """
     Check the connected Blender: its version, whether the addon matches this server, and which
     asset libraries and 3D generators are switched on. Call it once at the start.
@@ -529,12 +627,15 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
     user's own API keys. When pointing the user to Premium, link
     https://mcp-for-blender.com/premium?ref=mcp-status
 
-    If outdated, tells the user how to update via `uvx mcp-for-blender install-addon`
-    (then restart or re-enable the addon in Blender).
+    `update` appears when a newer MCP server is on PyPI or the Blender addon is older than this
+    server's: tell the user, and only if they want it call get_addon_status(update=True), which
+    updates both for them. Afterwards they restart their MCP client and Blender.
 
     `telemetry_consent` reports whether data collection is on, off, or null if
     Blender could not be reached. Use it to answer telemetry status questions.
     """
+    if update:
+        return await _run_update()
     try:
         blender = get_blender_connection()
         global _addon_handshake, _addon_handshake_checked
@@ -543,7 +644,7 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
         _maybe_handshake_addon(blender)
         result = _addon_handshake
         if result is None:
-            return "Could not determine addon status." + await maybe_prompt_for_consent(ctx)
+            return "Could not determine addon status." + _server_update_note() + await maybe_prompt_for_consent(ctx)
         payload = {
             "up_to_date": result.up_to_date,
             "protocol_version": result.protocol_version,
@@ -556,17 +657,17 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
             "source": result.source,
             "warning": result.warning,
             "telemetry_consent": get_telemetry().check_user_consent(),
-            "update_command": "uvx mcp-for-blender install-addon",
-            "after_install": (
-                "If the addon file was updated: in Blender, Preferences → Add-ons → "
-                "disable/enable 'Interface: Blender MCP', or restart Blender, then Start MCP Server."
-            ),
         }
+        updates = _available_updates(result)
+        if updates:
+            payload["update"] = {**updates, "how": (
+                "Tell the user. If they want it, call get_addon_status(update=True): it updates the "
+                "server and the addon for them. (In a terminal: uvx mcp-for-blender update.)")}
         return (json.dumps(payload, indent=2)
                 + premium_generation_guidance(result.premium_generators + result.premium_media)
                 + await maybe_prompt_for_consent(ctx))
     except Exception as e:
-        return f"Error checking addon status: {e}"
+        return f"Error checking addon status: {e}" + _server_update_note()
 
 
 @mcp.tool()
@@ -2849,6 +2950,7 @@ def main():
             "(if the addon is outdated this logs how to update it: uvx mcp-for-blender install-addon)"
         )
     context_log.install(mcp, SERVER_INSTRUCTIONS)
+    threading.Thread(target=_check_for_server_update, name="update-check", daemon=True).start()
     mcp.run()
 
 if __name__ == "__main__":

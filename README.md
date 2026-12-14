@@ -617,7 +617,11 @@ Then open the **MCP for Blender** tab in Blender's sidebar (press `N` in the 3D 
 
 > For newcomers, go straight to [Quickstart](#quickstart). For existing users, see below.
 
-**1.** Run:
+The server checks PyPI for a newer release once a day, in the background, and the AI tells you when the
+server or the Blender addon has an update. Say yes and it runs the update below for you; then do steps 2
+and 3. Set `BLENDERMCP_NO_UPDATE_CHECK=1` to switch the check off.
+
+**1.** Or run it yourself:
 
 ```bash
 uvx mcp-for-blender@latest update
@@ -633,7 +637,7 @@ This updates the MCP server (refreshing uv's cached copy, or upgrading a `uv too
 
 If a client is still set up with the old `blender-mcp` package name, `update` says so; `uvx mcp-for-blender setup` switches it over.
 
-> **Note:** the MCP server never modifies your Blender addon files on its own. When it starts, it checks whether the installed addon is behind the bundled copy and logs how to update; `update` and `install-addon` are what actually write. Trajectory capture still works on older loaded addons via an `execute_code` fallback.
+> **Note:** the MCP server never modifies your Blender addon files on its own. When it starts, it checks whether the installed addon is behind the bundled copy and logs how to update; `update` and `install-addon` are what actually write, and the AI runs `update` only when you ask it to. Trajectory capture still works on older loaded addons via an `execute_code` fallback.
 
 ---
 
