@@ -757,7 +757,7 @@ from that copy in a background Blender, then uploads it; your open file is not c
 frame (and the video, when the scene outputs a movie) is downloaded into `renders/<job id>/` next to the .blend, and
 the video or first frame is loaded into Blender, shown in an Image Editor if you have one open. The AI gets a
 preview of the first frame in the chat. A long render
-returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 5.3 or older, and
+returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 4.0 to 5.3, and
 renders Cycles only.
 
 A scene that runs out of memory can be rendered again with more memory per GPU (`memory_gib`, at a higher rate per

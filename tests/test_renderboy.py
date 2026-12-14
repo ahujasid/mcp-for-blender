@@ -482,17 +482,29 @@ def test_handlers_exist_only_while_the_box_is_ticked(rb):
     assert not hasattr(scene, "blendermcp_use_renderboy")
 
 
-def test_submit_refuses_without_a_token_newer_blender_or_another_engine(rb):
+def test_submit_refuses_without_a_token_newer_or_older_blender_or_another_engine(rb):
     addon, fake, scene, prefs = rb(token="")
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CONNECTED"
     prefs.renderboy_token = TOKEN
     sys.modules["bpy"].app.version = (5, 4, 0)
     error = addon.renderboy_submit()["error"]
     assert error["code"] == "BLENDER_TOO_NEW" and "5.3" in error["message"] and error["fix"]
+    sys.modules["bpy"].app.version = (3, 6, 23)
+    error = addon.renderboy_submit()["error"]
+    assert error["code"] == "BLENDER_TOO_OLD" and "4.0" in error["message"] and error["fix"]
     sys.modules["bpy"].app.version = (5, 2, 5)
     scene.render.engine = "BLENDER_EEVEE"
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
     assert not fake.calls
+
+
+@pytest.mark.parametrize("version, supported", [
+    ((3, 6, 23), False), ((4, 0, 2), True), ((4, 5, 5), True), ((5, 3, 1), True), ((5, 4, 0), False),
+])
+def test_the_status_says_whether_renderboy_reads_this_blenders_files(rb, version, supported):
+    addon, _fake, _scene, _prefs = rb()
+    sys.modules["bpy"].app.version = version
+    assert addon.get_renderboy_status()["blender_supported"] is supported
 
 
 def test_submit_uploads_creates_one_job_and_check_follows_it(rb):
@@ -1346,9 +1358,9 @@ def test_an_addon_without_resume_or_the_new_options_asks_for_an_update(monkeypat
 @pytest.mark.parametrize("reply, shown", [
     ({"enabled": False}, "off"),
     ({"enabled": True, "blender_supported": True}, "on"),
-    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 5.3 or older"),
+    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 4.0 to 5.3"),
 ])
-def test_addon_status_says_when_this_blender_is_too_new_for_renderboy(reply, shown):
+def test_addon_status_says_when_this_blender_is_too_new_or_too_old_for_renderboy(reply, shown):
     from blender_mcp import server
 
     class Conn:

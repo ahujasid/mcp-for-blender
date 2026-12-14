@@ -7832,8 +7832,12 @@ RENDERBOY_TOKEN_PATH = "/oauth/token"
 RENDERBOY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 RENDERBOY_TIMEOUT = (10, 60)
 RENDERBOY_PUT_TIMEOUT = (10, 600)
-# The farm opens files saved by Blender 5.3 or older, each on a Blender of its own series.
+# The farm renders files saved by Blender 4.0 to 5.3, each on a Blender of its own series. A file of
+# an older Blender is refused: 4.0 changed how materials and lights render, so it would not look
+# as it does here.
+RENDERBOY_MIN_BLENDER = (4, 0)
 RENDERBOY_MAX_BLENDER = (5, 3)
+RENDERBOY_BLENDERS = "Blender {}.{} to {}.{}".format(*RENDERBOY_MIN_BLENDER, *RENDERBOY_MAX_BLENDER)
 RENDERBOY_FINAL_STATES = ("done", "failed", "cancelled")
 # GET /v1/jobs/{id} waits up to 50 s for a change.
 RENDERBOY_WAIT_SECONDS = 50
@@ -8718,7 +8722,13 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None)
     if tuple(bpy.app.version[:2]) > RENDERBOY_MAX_BLENDER:
         return {"error": renderboy_error(
             "BLENDER_TOO_NEW", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
-            "Blender 5.3 or older.", "Open the scene in Blender 5.3 or older and render it from there.")}
+            f"{RENDERBOY_BLENDERS}.", f"Open the scene in {RENDERBOY_BLENDERS} and render it from there.")}
+    if tuple(bpy.app.version[:2]) < RENDERBOY_MIN_BLENDER:
+        return {"error": renderboy_error(
+            "BLENDER_TOO_OLD", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
+            f"{RENDERBOY_BLENDERS}: Blender {RENDERBOY_MIN_BLENDER[0]}.{RENDERBOY_MIN_BLENDER[1]} changed how "
+            "materials and lights render, so the farm would not render this scene as it looks here.",
+            f"Open the scene in {RENDERBOY_BLENDERS}, check that it looks right, save it, and render it from there.")}
     scene = bpy.context.scene
     if scene.render.engine != "CYCLES":
         return {"error": renderboy_error(
@@ -9110,7 +9120,7 @@ def get_renderboy_status():
     status = {
         "enabled": True,
         "message": "RenderBoy is connected.",
-        "blender_supported": tuple(bpy.app.version[:2]) <= RENDERBOY_MAX_BLENDER,
+        "blender_supported": RENDERBOY_MIN_BLENDER <= tuple(bpy.app.version[:2]) <= RENDERBOY_MAX_BLENDER,
         "engine": scene.render.engine,
     }
     if _renderboy_account.get("email"):
