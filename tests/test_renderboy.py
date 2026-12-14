@@ -5,6 +5,7 @@ The token lives in the add-on preferences only, and every RenderBoy error
 reaches the model as RenderBoy's own {code, message, fix}.
 """
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -92,7 +93,7 @@ def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", *
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
     os.makedirs(tmp_path / "tmp", exist_ok=True)
     scene = types.SimpleNamespace(
-        blendermcp_use_renderboy=use, blendermcp_use_polyhaven=False, blendermcp_use_hyper3d=False,
+        blendermcp_use_polyhaven=False, blendermcp_use_hyper3d=False,
         blendermcp_use_sketchfab=False, blendermcp_use_polypizza=False, blendermcp_use_hunyuan3d=False,
         render=types.SimpleNamespace(engine=engine),
     )
@@ -102,7 +103,7 @@ def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", *
     spec = importlib.util.spec_from_file_location(name, ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    settings = dict(renderboy_token=token, renderboy_email="", generation_source="BYOK")
+    settings = dict(use_renderboy=use, renderboy_token=token, renderboy_email="", generation_source="BYOK")
     settings.update(prefs)
     prefs_obj = _Prefs(**settings)
     bpy.context.preferences.addons[name] = types.SimpleNamespace(preferences=prefs_obj)
@@ -469,14 +470,16 @@ def test_upload_reads_from_disk_part_by_part(monkeypatch, tmp_path):
 # ------------------------------------------------------------------ submit / check / fetch
 
 def test_handlers_exist_only_while_the_box_is_ticked(rb):
-    addon, _fake, scene, _prefs = rb(use=False)
+    addon, _fake, scene, prefs = rb(use=False)
     server = addon.BlenderMCPServer()
     reply = server._execute_command_internal({"type": "renderboy_submit", "params": {}})
     assert reply["status"] == "error" and "Unknown command type" in reply["message"]
     assert server.get_addon_info()  # base handlers still fine
     assert addon.get_renderboy_status()["enabled"] is False
-    scene.blendermcp_use_renderboy = True
+    # A preference, not saved per .blend: another file keeps it on.
+    prefs.use_renderboy = True
     assert addon.get_renderboy_status()["enabled"] is True
+    assert not hasattr(scene, "blendermcp_use_renderboy")
 
 
 def test_submit_refuses_without_a_token_newer_blender_or_another_engine(rb):
@@ -742,14 +745,14 @@ def _failure(panel):
 
 def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
     addon, _fake, scene, prefs = rb(token="")
-    scene.blendermcp_use_renderboy = False
-    assert _texts(_panel(addon, scene, prefs)) == ["blendermcp_use_renderboy", "RenderBoy"]
-    scene.blendermcp_use_renderboy = True
+    prefs.use_renderboy = False
+    assert _texts(_panel(addon, scene, prefs)) == ["use_renderboy", "RenderBoy"]
+    prefs.use_renderboy = True
     panel = _panel(addon, scene, prefs)
     assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_connect",
                                                                  "Connect RenderBoy")]
     # Not connected: no credit on the title row.
-    assert _texts(panel) == ["blendermcp_use_renderboy", "RenderBoy", "Connect RenderBoy"]
+    assert _texts(panel) == ["use_renderboy", "RenderBoy", "Connect RenderBoy"]
     assert not any("GPU" in t or "spend" in t.lower() for t in _texts(panel))
 
 
@@ -758,7 +761,7 @@ def test_connected_shows_the_credit_and_labelled_add_credit_and_disconnect(rb):
     addon._renderboy_account.update(email="ada@example.com")
     panel = _panel(addon, scene, prefs)
     # The credit sits on the title row, right of "RenderBoy"; the buttons close the box.
-    assert _texts(panel) == ["blendermcp_use_renderboy", "RenderBoy", "$2.98", "Add credit", "Disconnect"]
+    assert _texts(panel) == ["use_renderboy", "RenderBoy", "$2.98", "Add credit", "Disconnect"]
     assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("wm.url_open", "Add credit"),
                                                                 ("blendermcp.renderboy_disconnect", "Disconnect")]
     assert not hasattr(addon, "BLENDERMCP_OT_RenderBoyRefresh")
@@ -878,7 +881,7 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     assert warning.alert and warning.icon == "ERROR" and panel.index(warning) == 2
     assert ("wm.url_open", "Add credit") in [(i.op, i.text) for i in panel]
     addon._renderboy_account.update(credit_usd=4.0)
-    assert _texts(_panel(addon, scene, prefs))[:3] == ["blendermcp_use_renderboy", "RenderBoy", "$4.00"]
+    assert _texts(_panel(addon, scene, prefs))[:3] == ["use_renderboy", "RenderBoy", "$4.00"]
 
     # render_cloud refused for credit: the panel says so, with the button, and the credit is reloaded.
     error = {"code": "NOT_ENOUGH_CREDIT", "message": "Your spare credit is $0.10, which does not cover $0.30.",
@@ -992,7 +995,7 @@ def test_every_credential_on_a_scene_matches_the_strip_pattern(monkeypatch, tmp_
                if re.search(r"key|secret", label, re.IGNORECASE)]
     assert len(secrets) >= 9
     assert all(pattern.match(name) for name in secrets)
-    for kept in ("blendermcp_use_renderboy", "blendermcp_meshy_model", "blendermcp_hunyuan3d_api_url",
+    for kept in ("blendermcp_use_tripo", "blendermcp_meshy_model", "blendermcp_hunyuan3d_api_url",
                  "blendermcp_port", "blendermcp_hyper3d_mode"):
         assert not pattern.match(kept)
 
@@ -1125,11 +1128,19 @@ class Ctx:
         pass
 
 
+def _reply(result):
+    """render_cloud's answer: the JSON in its text."""
+    return json.loads(result.content[0].text)
+
+
 @pytest.fixture
 def cloud(monkeypatch, tmp_path):
     """render_cloud against a fake addon. A poll of 0 makes every wait end at
     once; a long one makes it run out of time."""
     from blender_mcp import renderboy, server
+
+    # The finished frame's preview, without a Blender to draw it.
+    monkeypatch.setattr(server, "_image_preview", lambda path: [server._png_content(b"\x89PNG " + path.encode())])
 
     def use(replies, poll=0.0):
         send = FakeAddon(replies)
@@ -1138,7 +1149,7 @@ def cloud(monkeypatch, tmp_path):
         return send
 
     def call(**kwargs):
-        return json.loads(asyncio.run(server.render_cloud(Ctx(), **kwargs)))
+        return _reply(asyncio.run(server.render_cloud(Ctx(), **kwargs)))
 
     return types.SimpleNamespace(use=use, call=call)
 
@@ -1160,11 +1171,30 @@ def test_render_cloud_starts_waits_and_downloads_the_finished_render(cloud):
     reply = cloud.call(frames="1-2", gpus=1, max_spend_usd=0.5)
     assert reply == {"state": "done", "job": "job_abc123", "frames": "2 of 2", "cost_usd": 0.12,
                      "page_url": JOB["page_url"], "folder": FETCHED["folder"], "files": 3,
-                     "opened_in_blender": FETCHED["opened"]}
+                     "opened_in_blender": FETCHED["opened"],
+                     "preview": 'Its first frame is below; look(image="/shots/renders/job_abc123/frames/0001.png") '
+                                "shows it larger."}
     [submitted] = send.sent("renderboy_submit")
     assert {k: submitted[k] for k in ("frames", "gpus", "max_spend_usd")} == {"frames": "1-2", "gpus": 1,
                                                                               "max_spend_usd": 0.5}
     assert re.fullmatch(r"mcp-[0-9a-f]{32}", submitted["idempotency_key"])
+
+
+def test_a_finished_render_shows_its_first_frame_in_the_chat(cloud):
+    from blender_mcp import server
+    cloud.use({"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": DONE},
+               "renderboy_fetch": FETCHED})
+    result = asyncio.run(server.render_cloud(Ctx(), frames="1-2"))
+    text, image = result.content
+    assert not result.isError and image.type == "image" and image.mimeType == "image/png"
+    assert base64.b64decode(image.data) == b"\x89PNG /shots/renders/job_abc123/frames/0001.png"
+    assert 'look(image="/shots/renders/job_abc123/frames/0001.png")' in json.loads(text.text)["preview"]
+    # An unfinished render has nothing to show yet; an error is flagged as one.
+    cloud.use({"renderboy_submit": {"submission": "rbsub_1"},
+               "renderboy_check": {"submission": "rbsub_1", "state": "preparing"}}, poll=100)
+    assert len(asyncio.run(server.render_cloud(Ctx(), frames="1")).content) == 1
+    cloud.use({"renderboy_submit": {"error": {"code": "NOT_CYCLES", "message": "m", "fix": "f"}}})
+    assert asyncio.run(server.render_cloud(Ctx(), frames="1")).isError
 
 
 def test_a_render_loaded_but_not_on_screen_says_where_to_find_it(cloud):
@@ -1231,7 +1261,7 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
 
     monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
     monkeypatch.setattr(server, "_addon_protocol", lambda: 20)
-    error = json.loads(asyncio.run(server.render_cloud(Ctx())))["error"]
+    error = _reply(asyncio.run(server.render_cloud(Ctx())))["error"]
     assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
 
 
@@ -1309,7 +1339,7 @@ def test_an_addon_without_resume_or_the_new_options_asks_for_an_update(monkeypat
     monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
     monkeypatch.setattr(server, "_addon_protocol", lambda: protocol)
     kwargs = {"job": "job_abc123", "resume": True} if protocol == 19 else {"memory_gib": 64}
-    error = json.loads(asyncio.run(server.render_cloud(Ctx(), **kwargs)))["error"]
+    error = _reply(asyncio.run(server.render_cloud(Ctx(), **kwargs)))["error"]
     assert error["code"] == "NOT_ENABLED" and "install-addon" in error["fix"]
 
 

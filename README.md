@@ -746,7 +746,8 @@ and paste the key.
 
 [RenderBoy](https://renderboy.dev/?ref=mcp-for-blender) renders the open scene with Cycles on cloud GPUs, paid from your own
 RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click **Connect RenderBoy**:
-your browser opens with a code to approve, and there is no key to copy. The sidebar then shows your credit, the
+your browser opens with a code to approve, and there is no key to copy. The switch and the sign-in are kept in the
+add-on preferences, so they hold for every .blend you open. The sidebar then shows your credit, the
 render in progress (with its job page and **Cancel**) or the last result, and **Add credit** and **Disconnect**.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
@@ -754,7 +755,8 @@ confirm the frames, GPUs and spend limit first, since every render is a paid job
 `render_cloud` saves a copy of the scene, packs its files, bakes its simulations and removes the addon's API keys
 from that copy in a background Blender, then uploads it; your open file is not changed. When the render ends, every
 frame (and the video, when the scene outputs a movie) is downloaded into `renders/<job id>/` next to the .blend, and
-the video or first frame is loaded into Blender, shown in an Image Editor if you have one open. A long render
+the video or first frame is loaded into Blender, shown in an Image Editor if you have one open. The AI gets a
+preview of the first frame in the chat. A long render
 returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 5.3 or older, and
 renders Cycles only.
 

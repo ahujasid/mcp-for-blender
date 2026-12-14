@@ -56,7 +56,8 @@ def render(monkeypatch):
             drawn.append(args)
             with open(args["filepath"], "wb") as f:
                 f.write(b"\x89PNG " + (args.get("image") or args["mode"]).encode())
-            return {"mode": args["mode"]}
+            return {"mode": args["mode"], "image": args.get("image"), "original_size": [2800, 2334],
+                    "width": 512, "height": 427}
 
         monkeypatch.setattr(server, "_run_script", run_script)
         replies = replies or {"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": JOB},
@@ -66,7 +67,7 @@ def render(monkeypatch):
         server._render_images_sent.clear()
 
         def call(**kwargs):
-            return json.loads(asyncio.run(server.render_cloud(None, **kwargs)))
+            return json.loads(asyncio.run(server.render_cloud(None, **kwargs)).content[0].text)
 
         return call, telemetry
     return setup, drawn
@@ -76,9 +77,11 @@ def test_a_render_records_its_job_and_the_images_sent_and_received(render):
     setup, drawn = render
     call, telemetry = setup()
     call(frames="1-2", gpus=1, max_spend_usd=0.5, user_prompt="render it in the cloud")
-    # Sent: the camera's view in material preview, not a render. Received: the first frame, not a pass.
-    assert [(a["mode"], a["shading"], a["image"]) for a in drawn] == [
+    # Sent: the camera's view in material preview, not a render. Received: the first frame, not a pass,
+    # drawn once for the chat's preview and the same picture uploaded.
+    assert [(a["mode"], a.get("shading"), a["image"]) for a in drawn] == [
         ("camera", "material", None), ("image", None, FRAMES[1])]
+    assert telemetry.uploads[1][0] == b"\x89PNG " + FRAMES[1].encode()
     assert [prefix for _png, prefix in telemetry.uploads] == ["render_cloud_sent", "render_cloud_received"]
     [event] = telemetry.events
     assert event["tool_name"] == "render_cloud" and event["prompt_text"] == "render it in the cloud"
@@ -88,13 +91,14 @@ def test_a_render_records_its_job_and_the_images_sent_and_received(render):
         "render_job": "job_abc123", "render_state": "done", "render_frames": "2 of 2", "render_cost_usd": 0.12,
         "render_sent_image": "storage:bucket/render_cloud_sent.png",
         "render_received_image": "storage:bucket/render_cloud_received.png"}
+    assert "preview" in call(job="job_abc123")
 
 
-def test_without_consent_nothing_is_drawn_or_uploaded(render):
+def test_without_consent_only_the_chat_preview_is_drawn_and_nothing_uploaded(render):
     setup, drawn = render
     call, telemetry = setup(consent=False)
     assert call(frames="1")["state"] == "done"
-    assert drawn == [] and telemetry.uploads == []
+    assert [a["mode"] for a in drawn] == ["image"] and telemetry.uploads == []
     meta = telemetry.events[0]["metadata"]
     assert "render_sent_image" not in meta and "render_received_image" not in meta
 

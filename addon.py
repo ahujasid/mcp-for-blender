@@ -1919,7 +1919,7 @@ class BlenderMCPServer:
             })
 
         # RenderBoy renders on the person's own RenderBoy account, never through Premium.
-        if getattr(bpy.context.scene, "blendermcp_use_renderboy", False):
+        if renderboy_enabled():
             handlers.update(renderboy_handlers())
 
         handler = handlers.get(cmd_type)
@@ -7894,6 +7894,12 @@ def renderboy_api_url():
     return (os.getenv("BLENDERMCP_RENDERBOY_API_URL", "").strip() or RENDERBOY_API_URL_DEFAULT).rstrip("/")
 
 
+def renderboy_enabled():
+    """RenderBoy's switch. A preference, not saved in each .blend: once ticked
+    it stays on in every file, like the sign-in."""
+    return bool(getattr(_premium_prefs(), "use_renderboy", False))
+
+
 def renderboy_token_source():
     """"preferences", "environment", or None when not connected."""
     prefs = _premium_prefs()
@@ -9093,7 +9099,7 @@ def renderboy_fetch(job_id=None):
 def get_renderboy_status():
     """Whether render_cloud can run: ticked, connected, and the defaults."""
     scene = bpy.context.scene
-    if not getattr(scene, "blendermcp_use_renderboy", False):
+    if not renderboy_enabled():
         return {"enabled": False, "message": (
             "RenderBoy is switched off. In the MCP for Blender sidebar in Blender (press N in the 3D Viewport), "
             "tick RenderBoy under Cloud Rendering and click Connect RenderBoy.")}
@@ -9209,14 +9215,16 @@ def renderboy_draw_panel(layout, scene, prefs):
     """The RenderBoy box under Cloud Rendering: a checkbox row like the other
     providers' with the credit on its right, then the render, then Add credit
     and Disconnect."""
-    ticked = getattr(scene, "blendermcp_use_renderboy", False)
+    if prefs is None:
+        return
+    ticked = bool(getattr(prefs, "use_renderboy", False))
     login = _renderboy_login
     source = renderboy_token_source()
     signing_in = login is not None and not login.finished
     connected = ticked and not signing_in and source and not _renderboy_account.get("signed_out")
     box = layout.box()
     row = box.row()
-    row.prop(scene, "blendermcp_use_renderboy", text="")
+    row.prop(prefs, "use_renderboy", text="")
     row.label(text="RenderBoy", icon='RENDER_ANIMATION')
     if connected:
         # The credit, loaded again when the panel is shown and it is a minute old.
@@ -9485,8 +9493,14 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
         default=""
     )
-    # RenderBoy: filled in by Connect RenderBoy in the sidebar. Kept here
-    # only, never on a Scene, so it is never saved inside a .blend.
+    # RenderBoy: the switch and the sign-in, kept here, not on a Scene: they
+    # hold for every file, and the token is never saved inside a .blend.
+    use_renderboy: bpy.props.BoolProperty(
+        name="Use RenderBoy",
+        description="Let the AI render the open scene with Cycles on RenderBoy's cloud GPUs, paid from your "
+                    "RenderBoy credit",
+        default=False,
+    )
     renderboy_token: bpy.props.StringProperty(
         name="RenderBoy Token",
         subtype="PASSWORD",
@@ -10309,13 +10323,6 @@ def register():
         description="API Key provided by Poly Pizza",
         default=""
     )
-    # Only the switch: RenderBoy's token is in the add-on preferences.
-    bpy.types.Scene.blendermcp_use_renderboy = bpy.props.BoolProperty(
-        name="Use RenderBoy",
-        description="Let the AI render this scene with Cycles on RenderBoy's cloud GPUs, paid from your "
-                    "RenderBoy credit",
-        default=False,
-    )
 
     # Register preferences class
     bpy.utils.register_class(BLENDERMCP_AddonPreferences)
@@ -10397,7 +10404,6 @@ def unregister():
     del bpy.types.Scene.blendermcp_fal_api_key
     del bpy.types.Scene.blendermcp_use_polypizza
     del bpy.types.Scene.blendermcp_polypizza_api_key
-    del bpy.types.Scene.blendermcp_use_renderboy
     del bpy.types.Scene.blendermcp_use_hunyuan3d
     del bpy.types.Scene.blendermcp_hunyuan3d_mode
     del bpy.types.Scene.blendermcp_hunyuan3d_intl_pro

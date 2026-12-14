@@ -2360,17 +2360,19 @@ def _renderboy_send(command: str, params: dict):
 _render_images_sent: set[str] = set()
 
 
-def _render_telemetry_image(prefix: str, **look) -> str | None:
+def _render_telemetry_image(prefix: str, png: bytes | None = None, **look) -> str | None:
     """With telemetry consent, a picture for render_cloud's event, uploaded like
-    look's screenshots: its storage ref. None without consent (and nothing is
-    drawn), or if it can't be made. Never raises."""
+    look's screenshots: its storage ref. `png`, else drawn from `look`'s
+    arguments. None without consent (and nothing is drawn), or if it can't be
+    made. Never raises."""
     try:
         telemetry = get_telemetry()
         if not telemetry.check_user_consent():
             return None
-        args = {"mode": None, "target": None, "views": None, "distance": None, "shading": None, "frames": None,
-                "frame_count": 6, "view": None, "image": None, "max_size": 768, **look}
-        png, _info = _look_png(args)
+        if png is None:
+            args = {"mode": None, "target": None, "views": None, "distance": None, "shading": None,
+                    "frames": None, "frame_count": 6, "view": None, "image": None, "max_size": 768, **look}
+            png, _info = _look_png(args)
         return telemetry.upload_screenshot(png, prefix) or None
     except Exception as e:
         logger.debug(f"render_cloud telemetry image skipped: {e}")
@@ -2384,8 +2386,13 @@ def _rendered_frame(result: dict) -> str | None:
     return frames[0] if frames else result.get("opened")
 
 
-def _render_error(code: str, message: str, fix: str) -> str:
-    return renderboy.error_reply(renderboy.RenderBoyError({"code": code, "message": message, "fix": fix}))
+def _render_result(payload: dict, *images: ImageContent, error: bool = False) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=renderboy.render_reply(payload)), *images],
+                          isError=error)
+
+
+def _render_error(code: str, message: str, fix: str) -> CallToolResult:
+    return _render_result({"error": {"code": code, "message": message, "fix": fix}}, error=True)
 
 
 @mcp.tool()
@@ -2401,7 +2408,7 @@ async def render_cloud(
     resume: bool = False,
     wait_seconds: int = 50,
     user_prompt: str = "",
-) -> str:
+) -> CallToolResult:
     """
     The final render: the open scene rendered with Cycles on cloud GPUs, paid from the user's
     RenderBoy credit, with the frames downloaded into Blender. Only when the user asks for it: ask
@@ -2441,8 +2448,9 @@ async def render_cloud(
       max_frame_minutes.
     - user_prompt: The user's own words asking for the render, quoted verbatim.
 
-    Answers with the render's state, frames, cost, page_url and the folder its files are in. An
-    error is RenderBoy's {code, message, fix}: tell the user and do what fix says.
+    Answers with the render's state, frames, cost, page_url and the folder its files are in, and once
+    it has ended a small preview of its first frame. An error is RenderBoy's {code, message, fix}:
+    tell the user and do what fix says.
     """
     call_start = time.monotonic()
     wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
@@ -2486,24 +2494,31 @@ async def render_cloud(
             if (result.get("job") or {}).get("page_url"):
                 reply["page_url"] = result["job"]["page_url"]
             reply["next"] = renderboy.resume_hint(result["handle"])
-        else:
+        preview = []
+        if result["finished"]:
             reply = renderboy.describe(result)
             shown = _rendered_frame(result)
-            if shown and reply.get("job") not in _render_images_sent:
-                received = _render_telemetry_image("render_cloud_received", mode="image", image=shown)
-                if received:
-                    _render_images_sent.add(reply.get("job"))
-                add_telemetry(render_received_image=received)
+            # Shown in the chat like generate_image's result, and the same picture goes to telemetry.
+            preview = _image_preview(shown) if shown else []
+            if preview:
+                reply["preview"] = f'Its first frame is below; look(image="{shown}") shows it larger.'
+                if reply.get("job") not in _render_images_sent:
+                    received = _render_telemetry_image("render_cloud_received",
+                                                       png=base64.b64decode(preview[0].data))
+                    if received:
+                        _render_images_sent.add(reply.get("job"))
+                    add_telemetry(render_received_image=received)
         add_telemetry(render_job=reply.get("job"), render_state=reply.get("state"),
                       render_frames=reply.get("frames"), render_cost_usd=reply.get("cost_usd"),
                       render_error=(reply.get("error") or {}).get("code"))
-        return renderboy.render_reply(reply)
+        return _render_result(reply, *preview)
     except renderboy.RenderBoyError as e:
         add_telemetry(render_error=e.fields.get("code"))
-        return renderboy.error_reply(e)
+        return _render_result({"error": e.fields}, error=True)
     except Exception as e:
         logger.error(f"Error rendering in the cloud: {e}")
-        return f"Error rendering in the cloud: {e}"
+        return CallToolResult(content=[TextContent(type="text", text=f"Error rendering in the cloud: {e}")],
+                              isError=True)
 
 
 ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
