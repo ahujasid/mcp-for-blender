@@ -226,7 +226,7 @@ def test_mentioned_names_round_trip_through_the_uri(monkeypatch):
 
 
 def test_addon_lists_and_ranks_scene_items(monkeypatch):
-    from test_polypizza import _load_addon, _scene
+    from test_polypizza import _load_addon, _prefs
 
     def obj(name, kind, collection, *materials):
         return types.SimpleNamespace(
@@ -237,9 +237,9 @@ def test_addon_lists_and_ranks_scene_items(monkeypatch):
 
     brass = types.SimpleNamespace(name="Brass")
     lampshade = types.SimpleNamespace(name="Lampshade")
-    scene = _scene()
+    addon = _load_addon(monkeypatch, _prefs())
+    scene = addon.bpy.context.scene
     scene.objects = [obj("Desk Lamp", "MESH", "Props", brass, lampshade), obj("Floor Lamp", "MESH", "Props", brass)]
-    addon = _load_addon(monkeypatch, scene)
     addon.bpy.data = types.SimpleNamespace(
         materials=[brass, lampshade, types.SimpleNamespace(name="Unused")],
         collections=[types.SimpleNamespace(name="Props", all_objects=scene.objects)],

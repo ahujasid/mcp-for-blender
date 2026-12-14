@@ -12,7 +12,7 @@ import importlib.util
 import sys
 import types
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 API_KEY = "test-key-not-a-real-one"
 
@@ -71,10 +71,11 @@ class FakeResponse:
         return self._payload
 
 
-def _load_addon(monkeypatch, scene, selected_objects=()):
+def _load_addon(monkeypatch, prefs, selected_objects=()):
     bpy = types.ModuleType("bpy")
     bpy.context = types.SimpleNamespace(
-        scene=scene,
+        scene=types.SimpleNamespace(),
+        preferences=addon_preferences(prefs),
         selected_objects=list(selected_objects),
         view_layer=types.SimpleNamespace(update=lambda: None),
     )
@@ -128,18 +129,18 @@ def _load_addon(monkeypatch, scene, selected_objects=()):
     return addon
 
 
-def _scene(polypizza_enabled=True):
+def _prefs(polypizza_enabled=True):
     return types.SimpleNamespace(
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=polypizza_enabled,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=polypizza_enabled,
     )
 
 
 def _server(monkeypatch, selected_objects=(), polypizza_enabled=True):
-    addon = _load_addon(monkeypatch, _scene(polypizza_enabled), selected_objects)
+    addon = _load_addon(monkeypatch, _prefs(polypizza_enabled), selected_objects)
     server = addon.BlenderMCPServer()
     monkeypatch.setattr(server, "_get_polypizza_api_key", lambda: API_KEY)
     return addon, server

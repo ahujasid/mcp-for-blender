@@ -179,6 +179,9 @@ _fal_results = {}
 # Set when the user disconnects so opening another blend file does not restart
 # the server behind their back. A manual connect or add-on reload clears it.
 _user_stopped_server = False
+# Set by "Set Free Trial API Key" when a private Hyper3D key is saved: the
+# trial then applies until Blender quits, and the saved key is kept.
+_hyper3d_session_trial = False
 
 
 def _blendermcp_bind_address(context=None):
@@ -224,7 +227,7 @@ def _blendermcp_ensure_server_running():
         return 0.5
 
     server = getattr(bpy.types, "blendermcp_server", None)
-    if not scene.blendermcp_auto_start_server or _user_stopped_server:
+    if not addon_setting("auto_start_server", True) or _user_stopped_server:
         scene.blendermcp_server_running = bool(server is not None and server.running)
         return None
 
@@ -244,7 +247,7 @@ def _blendermcp_ensure_server_running():
         print(f"BlenderMCP: auto-start skipped: {exc}")
         return None
 
-    port = scene.blendermcp_port
+    port = addon_setting("port", 9876)
     if server is None:
         if _blendermcp_port_has_listener(host, port):
             scene.blendermcp_server_running = False
@@ -254,8 +257,8 @@ def _blendermcp_ensure_server_running():
         bpy.types.blendermcp_server = server
 
     if not server.running:
-        # Safe while stopped and necessary when a newly loaded scene selects a
-        # different port or the preferences select a different bind address.
+        # Safe while stopped and necessary when the preferences select a
+        # different port or bind address.
         # Never retarget an active connection.
         server.host = host
         server.port = port
@@ -1291,12 +1294,45 @@ def get_blendermcp_addon_preferences(context=None):
     return addon.preferences if addon else None
 
 
+def addon_setting(name, default=None):
+    """One add-on preference, or default when there are no preferences to read
+    (a background run, or the add-on loaded under another module name)."""
+    try:
+        prefs = get_blendermcp_addon_preferences()
+    except AttributeError:
+        prefs = None
+    if prefs is None:
+        return default
+    return getattr(prefs, name, default)
+
+
+def save_addon_preferences():
+    """Keep preferences the add-on changed itself.
+
+    Blender saves preferences on quit only when they're marked changed, and a
+    change made from Python doesn't mark them, so it would be lost.
+    """
+    try:
+        preferences = bpy.context.preferences
+        # A background run (a render farm, a script) or a factory-settings
+        # session mustn't rewrite the user's preferences file.
+        if (preferences.use_preferences_save and not bpy.app.background
+                and not getattr(bpy.app, "factory_startup", False)):
+            bpy.ops.wm.save_userpref()
+            return
+    except Exception as exc:
+        print(f"BlenderMCP: could not save preferences: {exc}")
+    try:
+        bpy.context.preferences.is_dirty = True
+    except Exception as exc:
+        print(f"BlenderMCP: could not mark preferences changed: {exc}")
+
+
 def tripo_endpoints(context=None, preferences=None):
     """Resolve the same domain for the sidebar, developer links and API calls."""
     context = context or bpy.context
     prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
-    domain = (getattr(prefs, "tripo_domain", "ai") if prefs is not None else
-              getattr(context.scene, "blendermcp_tripo_domain", "ai"))
+    domain = getattr(prefs, "tripo_domain", "ai")
     domain = domain if domain in ("ai", "com") else "ai"
     portal = f"https://developers.tripo3d.{domain}/{'zh' if domain == 'com' else 'en'}"
     return {
@@ -1410,17 +1446,11 @@ class BlenderMCPServer:
         self._clients = set()
         self._clients_lock = threading.Lock()
 
-    def _get_config_value(self, scene_attr, pref_attr=None, env_var=None):
-        """Read config in order: addon preferences -> scene -> env var."""
-        prefs = get_blendermcp_addon_preferences()
-        if prefs and pref_attr:
-            pref_value = getattr(prefs, pref_attr, "")
-            if pref_value:
-                return pref_value
-
-        scene_value = getattr(bpy.context.scene, scene_attr, "")
-        if scene_value:
-            return scene_value
+    def _get_config_value(self, pref_attr, env_var=None):
+        """Read config in order: addon preferences -> env var."""
+        pref_value = addon_setting(pref_attr, "")
+        if pref_value:
+            return pref_value
 
         if env_var:
             env_value = os.getenv(env_var, "")
@@ -1431,12 +1461,10 @@ class BlenderMCPServer:
     def _get_hyper3d_api_key(self):
         # The trial key is only valid on the main site. Keep a session trial
         # override from masking a saved private fal.ai key after switching modes.
-        main_site = bpy.context.scene.blendermcp_hyper3d_mode == 'MAIN_SITE'
-        scene_value = getattr(bpy.context.scene, "blendermcp_hyper3d_api_key", "")
-        if main_site and scene_value == RODIN_FREE_TRIAL_KEY:
-            return scene_value
+        main_site = addon_setting("hyper3d_mode", "MAIN_SITE") == 'MAIN_SITE'
+        if main_site and _hyper3d_session_trial:
+            return RODIN_FREE_TRIAL_KEY
         api_key = self._get_config_value(
-            "blendermcp_hyper3d_api_key",
             "hyper3d_api_key",
             "BLENDERMCP_HYPER3D_API_KEY",
         )
@@ -1446,81 +1474,72 @@ class BlenderMCPServer:
 
     def _get_sketchfab_api_key(self):
         return self._get_config_value(
-            "blendermcp_sketchfab_api_key",
             "sketchfab_api_key",
             "BLENDERMCP_SKETCHFAB_API_KEY",
         )
 
     def _get_polypizza_api_key(self):
         return self._get_config_value(
-            "blendermcp_polypizza_api_key",
             "polypizza_api_key",
             "BLENDERMCP_POLYPIZZA_API_KEY",
         )
 
     def _get_hunyuan3d_secret_id(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_secret_id",
             "hunyuan3d_secret_id",
             "BLENDERMCP_HUNYUAN3D_SECRET_ID",
         )
 
     def _get_hunyuan3d_secret_key(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_secret_key",
             "hunyuan3d_secret_key",
             "BLENDERMCP_HUNYUAN3D_SECRET_KEY",
         )
 
     def _get_hunyuan3d_api_url(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_api_url",
             "hunyuan3d_api_url",
             "BLENDERMCP_HUNYUAN3D_API_URL",
         ) or "http://localhost:8081"
 
     def _get_meshy_api_key(self):
         return self._get_config_value(
-            "blendermcp_meshy_api_key",
             "meshy_api_key",
             "BLENDERMCP_MESHY_API_KEY",
         )
 
     def _resolve_meshy_model(self):
-        model = getattr(bpy.context.scene, "blendermcp_meshy_model", MESHY_DEFAULT_MODEL) or MESHY_DEFAULT_MODEL
+        model = addon_setting("meshy_model", MESHY_DEFAULT_MODEL) or MESHY_DEFAULT_MODEL
         if model not in MESHY_MODELS:
             return None, {"error": f"Unknown Meshy model. Choose one of: {', '.join(MESHY_MODELS)}"}
         return model, None
 
     def _get_worldlabs_api_key(self):
         return self._get_config_value(
-            "blendermcp_worldlabs_api_key",
             "worldlabs_api_key",
             "BLENDERMCP_WORLDLABS_API_KEY",
         )
 
     def _resolve_worldlabs_model(self):
-        """The sidebar's model. One no longer offered (the draft model, saved
-        in an older file) falls back to the default."""
-        model = getattr(bpy.context.scene, "blendermcp_worldlabs_model", WORLDLABS_DEFAULT_MODEL)
+        """The sidebar's model. One no longer offered (the draft model, kept
+        from an older version) falls back to the default."""
+        model = addon_setting("worldlabs_model", WORLDLABS_DEFAULT_MODEL)
         return (model if model in WORLDLABS_MODELS else WORLDLABS_DEFAULT_MODEL), None
 
     def _get_fal_api_key(self):
         return self._get_config_value(
-            "blendermcp_fal_api_key",
             "fal_api_key",
             "BLENDERMCP_FAL_API_KEY",
         )
 
     def _get_tripo_api_key(self):
         return self._get_config_value(
-            "blendermcp_tripo_api_key",
             "tripo_api_key",
             "BLENDERMCP_TRIPO_API_KEY",
         )
 
     def _resolve_tripo_model(self):
-        model = getattr(bpy.context.scene, "blendermcp_tripo_model", TRIPO_DEFAULT_MODEL) or TRIPO_DEFAULT_MODEL
+        model = addon_setting("tripo_model", TRIPO_DEFAULT_MODEL) or TRIPO_DEFAULT_MODEL
         if model not in TRIPO_MODELS:
             return None, {"error": f"Unknown Tripo model. Choose one of: {', '.join(TRIPO_MODELS)}"}
         return model, None
@@ -1839,7 +1858,7 @@ class BlenderMCPServer:
         }
 
         # Add Polyhaven handlers only if enabled
-        if bpy.context.scene.blendermcp_use_polyhaven:
+        if addon_setting("use_polyhaven", False):
             polyhaven_handlers = {
                 "get_polyhaven_categories": self.get_polyhaven_categories,
                 "search_polyhaven_assets": self.search_polyhaven_assets,
@@ -1850,7 +1869,7 @@ class BlenderMCPServer:
             handlers.update(polyhaven_handlers)
 
         # Add Hyper3d handlers only if enabled
-        if bpy.context.scene.blendermcp_use_hyper3d:
+        if addon_setting("use_hyper3d", False):
             polyhaven_handlers = {
                 "create_rodin_job": self.create_rodin_job,
                 "poll_rodin_job_status": self.poll_rodin_job_status,
@@ -1859,7 +1878,7 @@ class BlenderMCPServer:
             handlers.update(polyhaven_handlers)
 
         # Add Sketchfab handlers only if enabled
-        if bpy.context.scene.blendermcp_use_sketchfab:
+        if addon_setting("use_sketchfab", False):
             sketchfab_handlers = {
                 "search_sketchfab_models": self.search_sketchfab_models,
                 "get_sketchfab_model_preview": self.get_sketchfab_model_preview,
@@ -1868,7 +1887,7 @@ class BlenderMCPServer:
             handlers.update(sketchfab_handlers)
 
         # Add Poly Pizza handlers only if enabled
-        if bpy.context.scene.blendermcp_use_polypizza:
+        if addon_setting("use_polypizza", False):
             polypizza_handlers = {
                 "search_polypizza_models": self.search_polypizza_models,
                 "download_polypizza_model": self.download_polypizza_model,
@@ -1876,7 +1895,7 @@ class BlenderMCPServer:
             handlers.update(polypizza_handlers)
 
         # Add Hunyuan3d handlers only if enabled
-        if bpy.context.scene.blendermcp_use_hunyuan3d:
+        if addon_setting("use_hunyuan3d", False):
             hunyuan_handlers = {
                 "create_hunyuan_job": self.create_hunyuan_job,
                 "poll_hunyuan_job_status": self.poll_hunyuan_job_status,
@@ -1885,10 +1904,10 @@ class BlenderMCPServer:
             handlers.update(hunyuan_handlers)
 
         # Tripo runs through Premium when it's the generation source, else on
-        # the user's own key. getattr so scenes from before Tripo still dispatch.
-        if getattr(bpy.context.scene, "blendermcp_use_tripo", False) and premium_active():
+        # the user's own key.
+        if addon_setting("use_tripo", False) and premium_active():
             handlers.update(premium_tripo_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_tripo", False):
+        elif addon_setting("use_tripo", False):
             handlers.update({
                 "create_tripo_job": self.create_tripo_job,
                 "poll_tripo_job_status": self.poll_tripo_job_status,
@@ -1896,10 +1915,10 @@ class BlenderMCPServer:
             })
 
         # Meshy runs through Premium when it's the generation source, else on
-        # the user's own key. getattr so scenes from before Meshy still dispatch.
-        if getattr(bpy.context.scene, "blendermcp_use_meshy", False) and premium_active():
+        # the user's own key.
+        if addon_setting("use_meshy", False) and premium_active():
             handlers.update(premium_meshy_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_meshy", False):
+        elif addon_setting("use_meshy", False):
             handlers.update({
                 "create_meshy_job": self.create_meshy_job,
                 "refine_meshy_job": self.refine_meshy_job,
@@ -1908,9 +1927,9 @@ class BlenderMCPServer:
             })
 
         # World Labs likewise, through Premium or on the user's own key.
-        if getattr(bpy.context.scene, "blendermcp_use_worldlabs", False) and premium_active():
+        if addon_setting("use_worldlabs", False) and premium_active():
             handlers.update(premium_worldlabs_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_worldlabs", False):
+        elif addon_setting("use_worldlabs", False):
             handlers.update({
                 "create_worldlabs_job": self.create_worldlabs_job,
                 "poll_worldlabs_job": self.poll_worldlabs_job,
@@ -3810,7 +3829,7 @@ class BlenderMCPServer:
 
     def get_polyhaven_status(self):
         """Get the current status of PolyHaven integration"""
-        enabled = bpy.context.scene.blendermcp_use_polyhaven
+        enabled = addon_setting("use_polyhaven", False)
         if enabled:
             return {"enabled": True, "message": "PolyHaven integration is enabled and ready to use."}
         else:
@@ -3826,8 +3845,8 @@ class BlenderMCPServer:
     def get_hyper3d_status(self):
         """Get the current status of Hyper3D Rodin integration"""
         if premium_active():
-            return premium_integration_status("hyper3d", bpy.context.scene.blendermcp_use_hyper3d)
-        enabled = bpy.context.scene.blendermcp_use_hyper3d
+            return premium_integration_status("hyper3d", addon_setting("use_hyper3d", False))
+        enabled = addon_setting("use_hyper3d", False)
         hyper3d_api_key = self._get_hyper3d_api_key()
         if enabled:
             if not hyper3d_api_key:
@@ -3839,7 +3858,7 @@ class BlenderMCPServer:
                                 3. Choose the right plaform and fill in the API Key
                                 4. Restart the connection to Claude"""
                 }
-            mode = bpy.context.scene.blendermcp_hyper3d_mode
+            mode = addon_setting("hyper3d_mode", "MAIN_SITE")
             message = f"Hyper3D Rodin integration is enabled and ready to use. Mode: {mode}. " + \
                 f"Key type: {'private' if hyper3d_api_key != RODIN_FREE_TRIAL_KEY else 'free_trial'}"
             return {
@@ -3858,7 +3877,7 @@ class BlenderMCPServer:
     def create_rodin_job(self, *args, **kwargs):
         if premium_active():
             return premium_create_rodin_job(*args, **kwargs)
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.create_rodin_job_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -3945,7 +3964,7 @@ class BlenderMCPServer:
     def poll_rodin_job_status(self, *args, **kwargs):
         if premium_active():
             return premium_poll_fal_job(kwargs.get("request_id") or kwargs.get("subscription_key"))
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.poll_rodin_job_status_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -4058,7 +4077,7 @@ class BlenderMCPServer:
     def import_generated_asset(self, *args, **kwargs):
         if premium_active():
             return premium_import_job(kwargs.get("request_id") or kwargs.get("task_uuid"), kwargs.get("name"))
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.import_generated_asset_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -4202,7 +4221,7 @@ class BlenderMCPServer:
     #region Sketchfab API
     def get_sketchfab_status(self):
         """Get the current status of Sketchfab integration"""
-        enabled = bpy.context.scene.blendermcp_use_sketchfab
+        enabled = addon_setting("use_sketchfab", False)
         api_key = self._get_sketchfab_api_key()
 
         # Test the API key if present
@@ -4637,7 +4656,7 @@ class BlenderMCPServer:
     #region Poly Pizza API
     def get_polypizza_status(self):
         """Get the current status of Poly Pizza integration"""
-        enabled = bpy.context.scene.blendermcp_use_polypizza
+        enabled = addon_setting("use_polypizza", False)
         api_key = self._get_polypizza_api_key()
 
         if enabled and api_key:
@@ -4961,9 +4980,9 @@ class BlenderMCPServer:
     def get_hunyuan3d_status(self):
         """Get the current status of Hunyuan3D integration"""
         if premium_active():
-            return premium_integration_status("hunyuan3d", bpy.context.scene.blendermcp_use_hunyuan3d)
-        enabled = bpy.context.scene.blendermcp_use_hunyuan3d
-        hunyuan3d_mode = bpy.context.scene.blendermcp_hunyuan3d_mode
+            return premium_integration_status("hunyuan3d", addon_setting("use_hunyuan3d", False))
+        enabled = addon_setting("use_hunyuan3d", False)
+        hunyuan3d_mode = addon_setting("hunyuan3d_mode", "LOCAL_API")
         secret_id = self._get_hunyuan3d_secret_id()
         secret_key = self._get_hunyuan3d_secret_key()
         api_url = self._get_hunyuan3d_api_url()
@@ -5094,7 +5113,7 @@ class BlenderMCPServer:
         # quality is Premium-only; your own Tencent key has no such option.
         if premium_active():
             return premium_create_hunyuan_job(*args, quality=quality, **kwargs)
-        match bpy.context.scene.blendermcp_hunyuan3d_mode:
+        match addon_setting("hunyuan3d_mode", "LOCAL_API"):
             case "OFFICIAL_API":
                 return self.create_hunyuan_job_main_site(*args, **kwargs)
             case "LOCAL_API":
@@ -5120,7 +5139,7 @@ class BlenderMCPServer:
             if text_prompt and image:
                 return {"error": "Prompt and Image cannot be provided simultaneously"}
             profile = hunyuan_api_profile(
-                getattr(bpy.context.scene, "blendermcp_hunyuan3d_intl_pro", False))
+                addon_setting("hunyuan3d_intl_pro", False))
             service = profile["service"]
             action = profile["submit_action"]
             version = profile["version"]
@@ -5177,10 +5196,10 @@ class BlenderMCPServer:
         image: str = None):
         try:
             base_url = self._get_hunyuan3d_api_url().rstrip('/')
-            octree_resolution = bpy.context.scene.blendermcp_hunyuan3d_octree_resolution
-            num_inference_steps = bpy.context.scene.blendermcp_hunyuan3d_num_inference_steps
-            guidance_scale = bpy.context.scene.blendermcp_hunyuan3d_guidance_scale
-            texture = bpy.context.scene.blendermcp_hunyuan3d_texture
+            octree_resolution = addon_setting("hunyuan3d_octree_resolution", 256)
+            num_inference_steps = addon_setting("hunyuan3d_num_inference_steps", 20)
+            guidance_scale = addon_setting("hunyuan3d_guidance_scale", 5.5)
+            texture = addon_setting("hunyuan3d_texture", False)
 
             if not base_url:
                 return {"error": "API URL is not given"}
@@ -5268,7 +5287,7 @@ class BlenderMCPServer:
                 return {"error": "JobId is required"}
             
             profile = hunyuan_api_profile(
-                getattr(bpy.context.scene, "blendermcp_hunyuan3d_intl_pro", False))
+                addon_setting("hunyuan3d_intl_pro", False))
             service = profile["service"]
             action = profile["query_action"]
             version = profile["version"]
@@ -5414,8 +5433,8 @@ class BlenderMCPServer:
     def get_tripo_status(self):
         """Get the current status of Tripo integration."""
         if premium_active():
-            return premium_integration_status("tripo", getattr(bpy.context.scene, "blendermcp_use_tripo", False))
-        if not getattr(bpy.context.scene, "blendermcp_use_tripo", False):
+            return premium_integration_status("tripo", addon_setting("use_tripo", False))
+        if not addon_setting("use_tripo", False):
             return {
                 "enabled": False,
                 "message": """Tripo integration is currently disabled. To enable it:
@@ -5641,8 +5660,8 @@ class BlenderMCPServer:
     def get_meshy_status(self):
         """Get the current status of Meshy integration."""
         if premium_active():
-            return premium_integration_status("meshy", getattr(bpy.context.scene, "blendermcp_use_meshy", False))
-        if not getattr(bpy.context.scene, "blendermcp_use_meshy", False):
+            return premium_integration_status("meshy", addon_setting("use_meshy", False))
+        if not addon_setting("use_meshy", False):
             return {
                 "enabled": False,
                 "message": """Meshy integration is currently disabled. To enable it:
@@ -5923,7 +5942,7 @@ class BlenderMCPServer:
     #region World Labs
     def get_worldlabs_status(self):
         """Get the current status of World Labs integration."""
-        enabled = getattr(bpy.context.scene, "blendermcp_use_worldlabs", False)
+        enabled = addon_setting("use_worldlabs", False)
         if not worldlabs_supported():
             return {"enabled": False, "message": worldlabs_needs_blender()}
         if premium_active():
@@ -6069,7 +6088,7 @@ class BlenderMCPServer:
         steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
                  f"2. Under 3D Blockout to Video, check {label} "
                  "3. Fill in the fal.ai API Key (from fal.ai/dashboard/keys)")
-        if not getattr(bpy.context.scene, prop, False):
+        if not addon_setting(prop, False):
             return {"enabled": False, "mode": "BYOK", "message": (
                 f"{what} generation is turned off. To turn it on: {steps}. Or use MCP for Blender Premium, "
                 f"which needs no key: {PREMIUM_PRICING_URL}?ref=mcp-media")}
@@ -6120,7 +6139,7 @@ class BlenderMCPServer:
         if media not in ("image", "video"):
             return {"error": "media must be 'image' or 'video'"}
         label, prop = PREMIUM_INTEGRATIONS[media]
-        if not getattr(bpy.context.scene, prop, False):
+        if not addon_setting(prop, False):
             return {"error": f"{label} is turned off. Tick it under 3D Blockout to Video in the MCP for Blender "
                              "sidebar (press N in the 3D Viewport)."}
         if resolution is not None and resolution not in FAL_VIDEO_RESOLUTIONS:
@@ -6298,13 +6317,13 @@ def upload_media(sources, kind, initiate):
 
 
 def fal_image_model():
-    model = getattr(bpy.context.scene, "blendermcp_fal_image_model", FAL_IMAGE_DEFAULT_MODEL)
+    model = addon_setting("fal_image_model", FAL_IMAGE_DEFAULT_MODEL)
     return model if model in FAL_IMAGE_MODELS else FAL_IMAGE_DEFAULT_MODEL
 
 
 def media_video_resolution():
     """The sidebar's video resolution, in both modes."""
-    value = getattr(bpy.context.scene, "blendermcp_fal_video_resolution", FAL_VIDEO_DEFAULT_RESOLUTION)
+    value = addon_setting("fal_video_resolution", FAL_VIDEO_DEFAULT_RESOLUTION)
     return value if value in FAL_VIDEO_RESOLUTIONS else FAL_VIDEO_DEFAULT_RESOLUTION
 
 
@@ -6765,15 +6784,15 @@ PREMIUM_ERROR_MESSAGES = {
 PREMIUM_SERVER_MODELS = {"meshy": "meshy", "hyper3d": "rodin", "hunyuan3d": "hunyuan", "tripo": "tripo",
                          "worldlabs": "worldlabs"}
 
-# The scene checkboxes that turn each generator on, in both modes.
+# The preference checkboxes that turn each generator on, in both modes.
 PREMIUM_INTEGRATIONS = {
-    "meshy": ("Meshy", "blendermcp_use_meshy"),
-    "hyper3d": ("Hyper3D Rodin", "blendermcp_use_hyper3d"),
-    "hunyuan3d": ("Hunyuan3D", "blendermcp_use_hunyuan3d"),
-    "tripo": ("Tripo", "blendermcp_use_tripo"),
-    "worldlabs": ("World Labs", "blendermcp_use_worldlabs"),
-    "image": ("Images (Nano Banana)", "blendermcp_use_fal_image"),
-    "video": ("Video (H3)", "blendermcp_use_fal_video"),
+    "meshy": ("Meshy", "use_meshy"),
+    "hyper3d": ("Hyper3D Rodin", "use_hyper3d"),
+    "hunyuan3d": ("Hunyuan3D", "use_hunyuan3d"),
+    "tripo": ("Tripo", "use_tripo"),
+    "worldlabs": ("World Labs", "use_worldlabs"),
+    "image": ("Images (Nano Banana)", "use_fal_image"),
+    "video": ("Video (H3)", "use_fal_video"),
 }
 
 # Last usage summary the server sent. draw() reads only this, never the network.
@@ -6874,9 +6893,8 @@ def premium_enabled_generators():
     try:
         if not premium_active():
             return []
-        scene = bpy.context.scene
         return [name for name, (_label, prop) in PREMIUM_INTEGRATIONS.items()
-                if name not in PREMIUM_MEDIA_MODELS and getattr(scene, prop, False)
+                if name not in PREMIUM_MEDIA_MODELS and addon_setting(prop, False)
                 and (name != "worldlabs" or worldlabs_supported())]
     except Exception:
         return []
@@ -6887,8 +6905,7 @@ def premium_enabled_media():
     try:
         if not premium_active():
             return []
-        scene = bpy.context.scene
-        return [name for name in PREMIUM_MEDIA_MODELS if getattr(scene, PREMIUM_INTEGRATIONS[name][1], False)]
+        return [name for name in PREMIUM_MEDIA_MODELS if addon_setting(PREMIUM_INTEGRATIONS[name][1], False)]
     except Exception:
         return []
 
@@ -7284,7 +7301,7 @@ def premium_create_tripo_job(text_prompt=None, image=None, quality=None):
 
 def premium_tripo_handlers():
     """Tripo commands, registered in Premium mode when its checkbox is on."""
-    if not (premium_active() and getattr(bpy.context.scene, "blendermcp_use_tripo", False)):
+    if not (premium_active() and addon_setting("use_tripo", False)):
         return {}
     return {
         "create_tripo_job": premium_create_tripo_job,
@@ -7439,12 +7456,11 @@ def _premium_media_reply(result, media):
 
 def premium_media_status():
     """get_media_status in Premium mode: one /status call covers both."""
-    scene = bpy.context.scene
     replies = {}
     status = None
     for media in ("image", "video"):
         label, prop = PREMIUM_INTEGRATIONS[media]
-        if not getattr(scene, prop, False):
+        if not addon_setting(prop, False):
             replies[media] = {"enabled": False, "mode": "PREMIUM", "message": (
                 f"{label} is turned off. To use it through Premium, check '{label}' under 3D Blockout to Video in "
                 "the MCP for Blender sidebar (press N in the 3D Viewport).")}
@@ -7678,10 +7694,11 @@ class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
         prefs.generation_source = "PREMIUM"
         # Model costs and credit packs come with /status, not /activate.
         premium_request("GET", "/status")
-        # Premium covers every generator, so switch them all on in this scene.
+        # Premium covers every generator, so switch them all on.
         for _label, prop in PREMIUM_INTEGRATIONS.values():
             with suppress(Exception):
-                setattr(context.scene, prop, True)
+                setattr(prefs, prop, True)
+        save_addon_preferences()
         _premium_tag_redraw()
         self.report({'INFO'}, premium_summary())
         return {'FINISHED'}
@@ -7704,6 +7721,7 @@ class BLENDERMCP_OT_PremiumDeactivate(bpy.types.Operator):
             # Without an activation Premium can't generate, so go back to own keys.
             # The license key stays filled in, so reactivating is one click.
             prefs.generation_source = "BYOK"
+            save_addon_preferences()
         _premium_status.clear()
         # Deactivate runs from Preferences; the 3D Viewport sidebar won't redraw on its own.
         _premium_tag_redraw()
@@ -7802,6 +7820,25 @@ PREMIUM_CLASSES = (
     BLENDERMCP_OT_PremiumOpenAccount,
 )
 #endregion
+
+# The sidebar's menus. Module-level so the migration below can turn the number
+# an older .blend stored back into an identifier.
+HYPER3D_MODE_ITEMS = [
+    ("MAIN_SITE", "hyper3d.ai", "hyper3d.ai"),
+    ("FAL_AI", "fal.ai", "fal.ai"),
+]
+HUNYUAN3D_MODE_ITEMS = [
+    ("LOCAL_API", "local api", "local api"),
+    ("OFFICIAL_API", "official api", "official api"),
+]
+TRIPO_MODEL_ITEMS = [(ident, label, f"{label} model") for ident, label in TRIPO_MODELS.items()]
+MESHY_MODEL_ITEMS = [(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident])
+                     for ident, label in MESHY_MODELS.items()]
+WORLDLABS_MODEL_ITEMS = [(ident, label, f"{label} model") for ident, label in WORLDLABS_MODELS.items()]
+FAL_IMAGE_MODEL_ITEMS = [(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()]
+FAL_VIDEO_RESOLUTION_ITEMS = [(res, res, f"{res}; through Premium, {credits} credits per video")
+                              for res, credits in PREMIUM_VIDEO_CREDITS.items()]
+
 
 # Blender Addon Preferences
 class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
@@ -7930,6 +7967,153 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         default=""
     )
 
+    # The sidebar's settings. They used to be saved in each .blend, so opening
+    # another file switched providers off behind the user's back.
+    port: IntProperty(
+        name="Port",
+        description="Port for the MCP for Blender server",
+        default=9876,
+        min=1024,
+        max=65535
+    )
+    auto_start_server: bpy.props.BoolProperty(
+        name="Auto-Start Server",
+        description="Automatically start the MCP server when Blender loads",
+        default=True
+    )
+    use_polyhaven: bpy.props.BoolProperty(
+        name="Use Poly Haven",
+        description="Enable Poly Haven asset integration",
+        default=False
+    )
+    use_hyper3d: bpy.props.BoolProperty(
+        name="Use Hyper3D Rodin",
+        description="Enable Hyper3D Rodin generatino integration",
+        default=False
+    )
+    hyper3d_mode: bpy.props.EnumProperty(
+        name="Rodin Mode",
+        description="Choose the platform used to call Rodin APIs",
+        items=HYPER3D_MODE_ITEMS,
+        default="MAIN_SITE"
+    )
+    use_hunyuan3d: bpy.props.BoolProperty(
+        name="Use Hunyuan 3D",
+        description="Enable Hunyuan asset integration",
+        default=False
+    )
+    hunyuan3d_mode: bpy.props.EnumProperty(
+        name="Hunyuan3D Mode",
+        description="Choose a local or official APIs",
+        items=HUNYUAN3D_MODE_ITEMS,
+        default="LOCAL_API"
+    )
+    hunyuan3d_intl_pro: bpy.props.BoolProperty(
+        name="International (Pro)",
+        description="Use the Tencent Cloud International 'Hunyuan-to-3D (Professional)' service "
+                    "(hunyuan API, region ap-singapore, PBR enabled). Enable this when your SecretId/"
+                    "SecretKey come from tencentcloud.com; leave it off for mainland AI3D 3.0 accounts",
+        default=False
+    )
+    hunyuan3d_octree_resolution: bpy.props.IntProperty(
+        name="Octree Resolution",
+        description="Octree resolution for the 3D generation",
+        default=256,
+        min=128,
+        max=512,
+    )
+    hunyuan3d_num_inference_steps: bpy.props.IntProperty(
+        name="Number of Inference Steps",
+        description="Number of inference steps for the 3D generation",
+        default=20,
+        min=20,
+        max=50,
+    )
+    hunyuan3d_guidance_scale: bpy.props.FloatProperty(
+        name="Guidance Scale",
+        description="Guidance scale for the 3D generation",
+        default=5.5,
+        min=1.0,
+        max=10.0,
+    )
+    hunyuan3d_texture: bpy.props.BoolProperty(
+        name="Generate Texture",
+        description="Whether to generate texture for the 3D model",
+        default=False,
+    )
+    use_sketchfab: bpy.props.BoolProperty(
+        name="Use Sketchfab",
+        description="Enable Sketchfab asset integration",
+        default=False
+    )
+    use_tripo: bpy.props.BoolProperty(
+        name="Use Tripo",
+        description="Enable Tripo model generation",
+        default=False,
+    )
+    tripo_model: bpy.props.EnumProperty(
+        name="Tripo Model",
+        description="Tripo model used for each generation",
+        items=TRIPO_MODEL_ITEMS,
+        default=TRIPO_DEFAULT_MODEL,
+    )
+    use_meshy: bpy.props.BoolProperty(
+        name="Use Meshy",
+        description="Enable Meshy model generation",
+        default=False,
+    )
+    meshy_model: bpy.props.EnumProperty(
+        name="Meshy Model",
+        description="Meshy model used for each generation",
+        items=MESHY_MODEL_ITEMS,
+        default=MESHY_DEFAULT_MODEL,
+    )
+    use_worldlabs: bpy.props.BoolProperty(
+        name="Use World Labs",
+        description="Enable World Labs world generation (needs Blender 5.3 or newer)",
+        default=False,
+    )
+    worldlabs_model: bpy.props.EnumProperty(
+        name="World Labs Model",
+        description="World Labs model used for each world",
+        items=WORLDLABS_MODEL_ITEMS,
+        default=WORLDLABS_DEFAULT_MODEL,
+    )
+    use_fal_image: bpy.props.BoolProperty(
+        name="Use image generation",
+        description="Let the AI generate images with Nano Banana (fal.ai), saved as files",
+        default=False,
+    )
+    use_fal_video: bpy.props.BoolProperty(
+        name="Use video generation",
+        description="Let the AI turn the camera's animation into a video with MiniMax H3 (fal.ai), saved as a file",
+        default=False,
+    )
+    fal_image_model: bpy.props.EnumProperty(
+        name="Image Model",
+        description="Nano Banana model used for each image on your own fal.ai key",
+        items=FAL_IMAGE_MODEL_ITEMS,
+        default=FAL_IMAGE_DEFAULT_MODEL,
+    )
+    fal_video_resolution: bpy.props.EnumProperty(
+        name="Video Resolution",
+        description="Resolution of generated videos unless the AI is asked for another. Higher costs more",
+        items=FAL_VIDEO_RESOLUTION_ITEMS,
+        default=FAL_VIDEO_DEFAULT_RESOLUTION,
+    )
+    use_polypizza: bpy.props.BoolProperty(
+        name="Use Poly Pizza",
+        description="Enable Poly Pizza asset integration",
+        default=False
+    )
+    # Set once the sidebar settings of an older version's scenes were copied
+    # here, so a later file can't overwrite what the user has chosen since.
+    settings_migrated: bpy.props.BoolProperty(
+        name="Settings Migrated",
+        default=False,
+        options={'HIDDEN'},
+    )
+
     def draw(self, context):
         layout = self.layout
 
@@ -8018,20 +8202,20 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'MCP for Blender'
 
-    def _integration_header(self, layout, scene, prop_name, title, icon):
+    def _integration_header(self, layout, prefs, prop_name, title, icon):
         """Draw an integration as a box with a checkbox header row.
         Returns the box if the integration is enabled (for settings), else None."""
         box = layout.box()
         row = box.row()
-        row.prop(scene, prop_name, text="")
+        # Without preferences (the add-on loaded under another name) there is
+        # no switch to show, only the integration's name.
+        if prefs is not None:
+            row.prop(prefs, prop_name, text="")
         row.label(text=title, icon=icon)
-        return box if getattr(scene, prop_name) else None
+        return box if getattr(prefs, prop_name, False) else None
 
-    def _draw_fal_key(self, box, col, scene, prefs):
-        if prefs:
-            col.prop(prefs, "fal_api_key", text="API Key")
-        else:
-            col.prop(scene, "blendermcp_fal_api_key", text="API Key")
+    def _draw_fal_key(self, box, col, prefs):
+        col.prop(prefs, "fal_api_key", text="API Key")
         box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
     def draw(self, context):
@@ -8045,12 +8229,13 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         if scene.blendermcp_server_running:
             server = getattr(bpy.types, "blendermcp_server", None)
             running_host = getattr(server, "host", "localhost")
-            running_port = getattr(server, "port", scene.blendermcp_port)
+            running_port = getattr(server, "port", addon_setting("port", 9876))
             col.label(text=f"Connected on {running_host}:{running_port}", icon='CHECKMARK')
             col.operator("blendermcp.stop_server", text="Disconnect", icon='X')
         else:
             col.label(text="Not connected", icon='RADIOBUT_OFF')
-            col.prop(scene, "blendermcp_port")
+            if prefs is not None:
+                col.prop(prefs, "port")
             col.operator("blendermcp.start_server", text="Connect to MCP server", icon='PLAY')
 
         # Asset libraries
@@ -8058,29 +8243,23 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         layout.label(text="Asset Libraries", icon='ASSET_MANAGER')
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_polyhaven", "Poly Haven", 'WORLD')
+            layout, prefs, "use_polyhaven", "Poly Haven", 'WORLD')
         if sub:
             col = sub.column(align=True)
             col.label(text="Free CC0 HDRIs, textures and models")
             col.operator("wm.url_open", text="polyhaven.com", icon='URL').url = POLYHAVEN_SITE
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_sketchfab", "Sketchfab", 'MESH_MONKEY')
+            layout, prefs, "use_sketchfab", "Sketchfab", 'MESH_MONKEY')
         if sub:
             col = sub.column(align=True)
-            if prefs:
-                col.prop(prefs, "sketchfab_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_sketchfab_api_key", text="API Key")
+            col.prop(prefs, "sketchfab_api_key", text="API Key")
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_polypizza", "Poly Pizza", 'MESH_ICOSPHERE')
+            layout, prefs, "use_polypizza", "Poly Pizza", 'MESH_ICOSPHERE')
         if sub:
             col = sub.column(align=True)
-            if prefs:
-                col.prop(prefs, "polypizza_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_polypizza_api_key", text="API Key")
+            col.prop(prefs, "polypizza_api_key", text="API Key")
 
         # AI model generation
         layout.separator()
@@ -8092,77 +8271,59 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             premium_draw_upsell(layout)
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_hyper3d", "Hyper3D Rodin", 'MESH_UVSPHERE')
+            layout, prefs, "use_hyper3d", "Hyper3D Rodin", 'MESH_UVSPHERE')
         if sub and premium:
             sub.label(text=premium_cost_label("rodin"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_hyper3d_mode", text="Mode")
-            if prefs:
-                col.prop(prefs, "hyper3d_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_hyper3d_api_key", text="API Key")
-            if scene.blendermcp_hyper3d_mode == 'MAIN_SITE':
+            col.prop(prefs, "hyper3d_mode", text="Mode")
+            col.prop(prefs, "hyper3d_api_key", text="API Key")
+            if prefs.hyper3d_mode == 'MAIN_SITE':
                 sub.operator("blendermcp.set_hyper3d_free_trial_api_key",
                              text="Set Free Trial API Key", icon='KEYINGSET')
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_hunyuan3d", "Tencent Hunyuan 3D", 'MESH_CUBE')
+            layout, prefs, "use_hunyuan3d", "Tencent Hunyuan 3D", 'MESH_CUBE')
         if sub and premium:
             sub.label(text=premium_cost_label("hunyuan"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_hunyuan3d_mode", text="Mode")
-            if scene.blendermcp_hunyuan3d_mode == 'OFFICIAL_API':
-                if prefs:
-                    col.prop(prefs, "hunyuan3d_secret_id", text="SecretId")
-                    col.prop(prefs, "hunyuan3d_secret_key", text="SecretKey")
-                else:
-                    col.prop(scene, "blendermcp_hunyuan3d_secret_id", text="SecretId")
-                    col.prop(scene, "blendermcp_hunyuan3d_secret_key", text="SecretKey")
-                col.prop(scene, "blendermcp_hunyuan3d_intl_pro", text="International (Pro) account")
-            if scene.blendermcp_hunyuan3d_mode == 'LOCAL_API':
-                if prefs:
-                    col.prop(prefs, "hunyuan3d_api_url", text="API URL")
-                else:
-                    col.prop(scene, "blendermcp_hunyuan3d_api_url", text="API URL")
+            col.prop(prefs, "hunyuan3d_mode", text="Mode")
+            if prefs.hunyuan3d_mode == 'OFFICIAL_API':
+                col.prop(prefs, "hunyuan3d_secret_id", text="SecretId")
+                col.prop(prefs, "hunyuan3d_secret_key", text="SecretKey")
+                col.prop(prefs, "hunyuan3d_intl_pro", text="International (Pro) account")
+            if prefs.hunyuan3d_mode == 'LOCAL_API':
+                col.prop(prefs, "hunyuan3d_api_url", text="API URL")
                 col.separator()
-                col.prop(scene, "blendermcp_hunyuan3d_octree_resolution", text="Octree Resolution")
-                col.prop(scene, "blendermcp_hunyuan3d_num_inference_steps", text="Inference Steps")
-                col.prop(scene, "blendermcp_hunyuan3d_guidance_scale", text="Guidance Scale")
-                col.prop(scene, "blendermcp_hunyuan3d_texture", text="Generate Texture")
+                col.prop(prefs, "hunyuan3d_octree_resolution", text="Octree Resolution")
+                col.prop(prefs, "hunyuan3d_num_inference_steps", text="Inference Steps")
+                col.prop(prefs, "hunyuan3d_guidance_scale", text="Guidance Scale")
+                col.prop(prefs, "hunyuan3d_texture", text="Generate Texture")
 
-        sub = self._integration_header(layout, scene, "blendermcp_use_tripo", "Tripo", 'OUTLINER_OB_MESH')
+        sub = self._integration_header(layout, prefs, "use_tripo", "Tripo", 'OUTLINER_OB_MESH')
         if sub and premium:
             sub.label(text=premium_cost_label("tripo"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_tripo_model", text="Model")
+            col.prop(prefs, "tripo_model", text="Model")
             endpoints = tripo_endpoints(context)
             # The domain picker only matters for tripo3d.com (China) accounts, so
             # the sidebar shows it for a Chinese UI or once it is set; it is
             # always in the add-on preferences.
             show_domain = endpoints["domain"] == "com" or bpy.app.translations.locale.startswith("zh")
-            if prefs:
-                if show_domain:
-                    col.prop(prefs, "tripo_domain", text="Domain", translate=False)
-                col.prop(prefs, "tripo_api_key", text="API Key")
-            else:
-                if show_domain:
-                    col.prop(scene, "blendermcp_tripo_domain", text="Domain", translate=False)
-                col.prop(scene, "blendermcp_tripo_api_key", text="API Key")
+            if show_domain:
+                col.prop(prefs, "tripo_domain", text="Domain", translate=False)
+            col.prop(prefs, "tripo_api_key", text="API Key")
             sub.operator("wm.url_open", text="Get Tripo API Key", icon='KEYINGSET').url = endpoints["keys"]
 
-        sub = self._integration_header(layout, scene, "blendermcp_use_meshy", "Meshy", 'OUTLINER_OB_MESH')
+        sub = self._integration_header(layout, prefs, "use_meshy", "Meshy", 'OUTLINER_OB_MESH')
         if sub and premium:
             sub.label(text=premium_cost_label("meshy"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_meshy_model", text="Model")
-            if prefs:
-                col.prop(prefs, "meshy_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_meshy_api_key", text="API Key")
+            col.prop(prefs, "meshy_model", text="Model")
+            col.prop(prefs, "meshy_api_key", text="API Key")
             sub.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
 
         # Gaussian worlds
@@ -8173,47 +8334,45 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             box = layout.box()
             row = box.row()
             row.enabled = False
-            row.prop(scene, "blendermcp_use_worldlabs", text="")
+            if prefs is not None:
+                row.prop(prefs, "use_worldlabs", text="")
             row.label(text="World Labs", icon='WORLD')
             box.label(text="Needs Blender 5.3 or newer", icon='INFO')
         else:
-            sub = self._integration_header(layout, scene, "blendermcp_use_worldlabs", "World Labs", 'WORLD')
+            sub = self._integration_header(layout, prefs, "use_worldlabs", "World Labs", 'WORLD')
             if sub and premium:
                 sub.label(text=premium_cost_label("worldlabs"))
             elif sub:
                 col = sub.column(align=True)
-                col.prop(scene, "blendermcp_worldlabs_model", text="Model")
-                if prefs:
-                    col.prop(prefs, "worldlabs_api_key", text="API Key")
-                else:
-                    col.prop(scene, "blendermcp_worldlabs_api_key", text="API Key")
+                col.prop(prefs, "worldlabs_model", text="Model")
+                col.prop(prefs, "worldlabs_api_key", text="API Key")
                 sub.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
 
         # Images and video, saved as files
         layout.separator()
         layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
-        use_image = getattr(scene, "blendermcp_use_fal_image", False)
-        sub = self._integration_header(layout, scene, "blendermcp_use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
+        use_image = getattr(prefs, "use_fal_image", False)
+        sub = self._integration_header(layout, prefs, "use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
         if sub and premium:
             sub.label(text=premium_cost_label("nano-banana-pro", "image"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_fal_image_model", text="Model")
-            self._draw_fal_key(sub, col, scene, prefs)
-        sub = self._integration_header(layout, scene, "blendermcp_use_fal_video", "Video (H3)", 'FILE_MOVIE')
+            col.prop(prefs, "fal_image_model", text="Model")
+            self._draw_fal_key(sub, col, prefs)
+        sub = self._integration_header(layout, prefs, "use_fal_video", "Video (H3)", 'FILE_MOVIE')
         if sub:
             col = sub.column(align=True)
             # A label of its own, since "Resolution" doesn't fit beside the menu.
             row = col.row(align=True)
             row.label(text="Resolution")
-            row.prop(scene, "blendermcp_fal_video_resolution", text="")
+            row.prop(prefs, "fal_video_resolution", text="")
             if premium:
                 credits = premium_video_credits().get(media_video_resolution())
                 col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
             elif not use_image:
                 # One key serves both, so it's shown once.
-                self._draw_fal_key(sub, col, scene, prefs)
-        if use_image or getattr(scene, "blendermcp_use_fal_video", False):
+                self._draw_fal_key(sub, col, prefs)
+        if use_image or getattr(prefs, "use_fal_video", False):
             layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
 
         # Community section
@@ -8242,20 +8401,21 @@ class BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.scene.blendermcp_hyper3d_mode == 'MAIN_SITE'
+        return addon_setting("hyper3d_mode", "MAIN_SITE") == 'MAIN_SITE'
 
     def execute(self, context):
+        global _hyper3d_session_trial
         prefs = get_blendermcp_addon_preferences(context)
-        if prefs:
-            if not prefs.hyper3d_api_key or prefs.hyper3d_api_key == RODIN_FREE_TRIAL_KEY:
-                prefs.hyper3d_api_key = RODIN_FREE_TRIAL_KEY
-            else:
+        if prefs and (not prefs.hyper3d_api_key or prefs.hyper3d_api_key == RODIN_FREE_TRIAL_KEY):
+            prefs.hyper3d_api_key = RODIN_FREE_TRIAL_KEY
+            save_addon_preferences()
+        else:
+            _hyper3d_session_trial = True
+            if prefs:
                 self.report(
                     {'INFO'},
                     "Using free trial for this session only; saved private key was kept."
                 )
-        context.scene.blendermcp_hyper3d_api_key = RODIN_FREE_TRIAL_KEY
-        context.scene.blendermcp_hyper3d_mode = 'MAIN_SITE'
         self.report({'INFO'}, "API Key set successfully!")
         return {'FINISHED'}
 
@@ -8285,11 +8445,11 @@ class BLENDERMCP_OT_StartServer(bpy.types.Operator):
 
         # Create a new server instance
         if server is None:
-            server = BlenderMCPServer(host=host, port=scene.blendermcp_port)
+            server = BlenderMCPServer(host=host, port=addon_setting("port", 9876))
             bpy.types.blendermcp_server = server
         else:
             server.host = host
-            server.port = scene.blendermcp_port
+            server.port = addon_setting("port", 9876)
 
         # Start the server
         server.start()
@@ -8486,253 +8646,205 @@ class BLENDERMCP_OT_OpenTerms(bpy.types.Operator):
         
         return {'FINISHED'}
 
+#region Settings from older versions
+
+# Older versions kept the sidebar settings on each scene, so every .blend
+# carried its own copy (API keys included) and opening another file changed
+# them. They are preferences now. Each old scene property is named
+# "blendermcp_" + the preference it moves to.
+
+# Switches: one ticked in any scene turns the preference on.
+_LEGACY_SWITCHES = (
+    "use_polyhaven", "use_sketchfab", "use_polypizza", "use_hyper3d", "use_hunyuan3d",
+    "use_tripo", "use_meshy", "use_worldlabs", "use_fal_image", "use_fal_video",
+)
+# Settings: copied once per install, from the first scene that has each.
+_LEGACY_SETTINGS = (
+    "hyper3d_mode", "hunyuan3d_mode", "hunyuan3d_intl_pro", "hunyuan3d_guidance_scale",
+    "hunyuan3d_num_inference_steps", "hunyuan3d_octree_resolution", "hunyuan3d_texture",
+    "tripo_model", "meshy_model", "worldlabs_model", "fal_image_model", "fal_video_resolution",
+    "port", "auto_start_server",
+)
+# Keys, and the two settings that were already preferences too, by the value
+# the preference has while unset: copied only into an unset preference.
+_LEGACY_KEYS = {
+    "hyper3d_api_key": "", "sketchfab_api_key": "", "polypizza_api_key": "",
+    "hunyuan3d_secret_id": "", "hunyuan3d_secret_key": "", "hunyuan3d_api_url": "",
+    "tripo_api_key": "", "tripo_domain": "ai", "meshy_api_key": "",
+    "worldlabs_api_key": "", "fal_api_key": "",
+}
+_LEGACY_ENUM_ITEMS = {
+    "hyper3d_mode": HYPER3D_MODE_ITEMS,
+    "hunyuan3d_mode": HUNYUAN3D_MODE_ITEMS,
+    "tripo_model": TRIPO_MODEL_ITEMS,
+    "meshy_model": MESHY_MODEL_ITEMS,
+    "worldlabs_model": WORLDLABS_MODEL_ITEMS,
+    "fal_image_model": FAL_IMAGE_MODEL_ITEMS,
+    "fal_video_resolution": FAL_VIDEO_RESOLUTION_ITEMS,
+    "tripo_domain": TRIPO_DOMAINS,
+}
+
+
+def _legacy_scene_stores(scene):
+    """Where a scene keeps the value of an add-on property that is no longer
+    registered: Blender 5 among its system properties, older versions among
+    its custom properties."""
+    stores = []
+    system = getattr(scene, "bl_system_properties_get", None)
+    if system is not None:
+        try:
+            store = system()
+        except Exception:
+            store = None
+        if store is not None:
+            stores.append(store)
+    stores.append(scene)
+    return stores
+
+
+def _legacy_enum_identifier(items, value):
+    """An old enum value as an identifier, or None when it names no item.
+    Without the property registered Blender hands back the item's number."""
+    for index, item in enumerate(items):
+        # A fourth (or fifth, after an icon) field is the stored number.
+        number = item[-1] if len(item) > 3 else index
+        if value == item[0]:
+            return item[0]
+        if isinstance(value, int) and not isinstance(value, bool) and value == number:
+            return item[0]
+    return None
+
+
+def _legacy_value(name, value, current):
+    """An old scene value as the preference holds it, or None when it isn't
+    one the preference can take."""
+    if name in _LEGACY_ENUM_ITEMS:
+        return _legacy_enum_identifier(_LEGACY_ENUM_ITEMS[name], value)
+    # Blender keeps a bool as an int among ID properties.
+    if isinstance(current, bool):
+        return bool(value) if isinstance(value, int) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(current, int):
+        return value if isinstance(value, int) else None
+    if isinstance(current, float):
+        return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(current, str):
+        return value if isinstance(value, str) else None
+    return None
+
+
+def migrate_scene_settings():
+    """Move settings older versions saved in each scene into the preferences.
+
+    Every old value is then removed from the scenes, so keys stop being saved
+    into .blend files and an old file can't turn a switch back on after the
+    user turned it off. Returns True when a preference changed.
+    """
+    prefs = get_blendermcp_addon_preferences()
+    if prefs is None:
+        return False
+    names = (*_LEGACY_SWITCHES, *_LEGACY_SETTINGS, *_LEGACY_KEYS)
+    found = {}
+    holders = []
+    for scene in bpy.data.scenes:
+        for store in _legacy_scene_stores(scene):
+            try:
+                values = {name: store["blendermcp_" + name] for name in names if "blendermcp_" + name in store}
+            except Exception as exc:
+                print(f"BlenderMCP: could not read old settings from scene '{scene.name}': {exc}")
+                continue
+            for name, value in values.items():
+                found.setdefault(name, []).append(value)
+            if values:
+                holders.append((store, list(values)))
+
+    changed = False
+    for name in _LEGACY_SWITCHES:
+        if not getattr(prefs, name) and any(_legacy_value(name, v, False) for v in found.get(name, ())):
+            setattr(prefs, name, True)
+            changed = True
+
+    if not prefs.settings_migrated:
+        copied = False
+        for name in _LEGACY_SETTINGS:
+            current = getattr(prefs, name)
+            for raw in found.get(name, ()):
+                value = _legacy_value(name, raw, current)
+                if value is None:
+                    continue
+                if value != current:
+                    setattr(prefs, name, value)
+                copied = True
+                break
+        # Only once something was copied: the first file loaded after an
+        # update is often the startup file, which has nothing to copy.
+        if copied:
+            prefs.settings_migrated = True
+            changed = True
+
+    for name, unset in _LEGACY_KEYS.items():
+        if getattr(prefs, name) != unset:
+            continue
+        for raw in found.get(name, ()):
+            value = _legacy_value(name, raw, unset)
+            if value is not None and value != unset:
+                setattr(prefs, name, value)
+                changed = True
+                break
+
+    for store, keys in holders:
+        for name in keys:
+            try:
+                del store["blendermcp_" + name]
+            except Exception as exc:
+                # A scene linked from another file can't be changed here.
+                print(f"BlenderMCP: could not remove the old blendermcp_{name} from a scene: {exc}")
+    return changed
+
+
+def _blendermcp_migrate_scene_settings():
+    """Run the migration without ever failing a file load or add-on start."""
+    try:
+        if migrate_scene_settings():
+            save_addon_preferences()
+    except Exception as exc:
+        print(f"BlenderMCP: could not move scene settings to preferences: {exc}")
+    return None
+
+
+@persistent
+def _blendermcp_migrate_load_post(_unused):
+    """Move the settings of a file saved by an older version."""
+    _blendermcp_migrate_scene_settings()
+
+
+def _blendermcp_register_settings_migration():
+    """Migrate on every file load, and once for the file already open.
+
+    register() can't read bpy.data at startup, so the first run waits for a
+    timer; at startup the load_post that follows covers it too.
+    """
+    if _blendermcp_migrate_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_blendermcp_migrate_load_post)
+    if not bpy.app.timers.is_registered(_blendermcp_migrate_scene_settings):
+        bpy.app.timers.register(_blendermcp_migrate_scene_settings, first_interval=0.0)
+
+
+def _blendermcp_unregister_settings_migration():
+    """Remove the migration's handler and a first run still waiting."""
+    if _blendermcp_migrate_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_blendermcp_migrate_load_post)
+    if bpy.app.timers.is_registered(_blendermcp_migrate_scene_settings):
+        bpy.app.timers.unregister(_blendermcp_migrate_scene_settings)
+
+#endregion
+
 # Registration functions
 def register():
-    bpy.types.Scene.blendermcp_port = IntProperty(
-        name="Port",
-        description="Port for the MCP for Blender server",
-        default=9876,
-        min=1024,
-        max=65535
-    )
-
     bpy.types.Scene.blendermcp_server_running = bpy.props.BoolProperty(
         name="Server Running",
         default=False
-    )
-
-    bpy.types.Scene.blendermcp_auto_start_server = bpy.props.BoolProperty(
-        name="Auto-Start Server",
-        description="Automatically start the MCP server when Blender loads",
-        default=True
-    )
-
-    bpy.types.Scene.blendermcp_use_polyhaven = bpy.props.BoolProperty(
-        name="Use Poly Haven",
-        description="Enable Poly Haven asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_use_hyper3d = bpy.props.BoolProperty(
-        name="Use Hyper3D Rodin",
-        description="Enable Hyper3D Rodin generatino integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hyper3d_mode = bpy.props.EnumProperty(
-        name="Rodin Mode",
-        description="Choose the platform used to call Rodin APIs",
-        items=[
-            ("MAIN_SITE", "hyper3d.ai", "hyper3d.ai"),
-            ("FAL_AI", "fal.ai", "fal.ai"),
-        ],
-        default="MAIN_SITE"
-    )
-
-    bpy.types.Scene.blendermcp_hyper3d_api_key = bpy.props.StringProperty(
-        name="Hyper3D API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Hyper3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_use_hunyuan3d = bpy.props.BoolProperty(
-        name="Use Hunyuan 3D",
-        description="Enable Hunyuan asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_mode = bpy.props.EnumProperty(
-        name="Hunyuan3D Mode",
-        description="Choose a local or official APIs",
-        items=[
-            ("LOCAL_API", "local api", "local api"),
-            ("OFFICIAL_API", "official api", "official api"),
-        ],
-        default="LOCAL_API"
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_intl_pro = bpy.props.BoolProperty(
-        name="International (Pro)",
-        description="Use the Tencent Cloud International 'Hunyuan-to-3D (Professional)' service "
-                    "(hunyuan API, region ap-singapore, PBR enabled). Enable this when your SecretId/"
-                    "SecretKey come from tencentcloud.com; leave it off for mainland AI3D 3.0 accounts",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_secret_id = bpy.props.StringProperty(
-        name="Hunyuan 3D SecretId",
-        description="SecretId provided by Hunyuan 3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_secret_key = bpy.props.StringProperty(
-        name="Hunyuan 3D SecretKey",
-        subtype="PASSWORD",
-        description="SecretKey provided by Hunyuan 3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_api_url = bpy.props.StringProperty(
-        name="API URL",
-        description="URL of the Hunyuan 3D API service",
-        default="http://localhost:8081"
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution = bpy.props.IntProperty(
-        name="Octree Resolution",
-        description="Octree resolution for the 3D generation",
-        default=256,
-        min=128,
-        max=512,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps = bpy.props.IntProperty(
-        name="Number of Inference Steps",
-        description="Number of inference steps for the 3D generation",
-        default=20,
-        min=20,
-        max=50,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale = bpy.props.FloatProperty(
-        name="Guidance Scale",
-        description="Guidance scale for the 3D generation",
-        default=5.5,
-        min=1.0,
-        max=10.0,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_texture = bpy.props.BoolProperty(
-        name="Generate Texture",
-        description="Whether to generate texture for the 3D model",
-        default=False,
-    )
-    
-    bpy.types.Scene.blendermcp_use_sketchfab = bpy.props.BoolProperty(
-        name="Use Sketchfab",
-        description="Enable Sketchfab asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_sketchfab_api_key = bpy.props.StringProperty(
-        name="Sketchfab API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Sketchfab",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_use_tripo = bpy.props.BoolProperty(
-        name="Use Tripo",
-        description="Enable Tripo model generation",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_tripo_domain = bpy.props.EnumProperty(
-        name="Tripo Domain",
-        description="Tripo API region; use an API key from the selected domain",
-        items=TRIPO_DOMAINS,
-        default="ai",
-    )
-    bpy.types.Scene.blendermcp_tripo_model = bpy.props.EnumProperty(
-        name="Tripo Model",
-        description="Tripo model used for each generation",
-        items=[(ident, label, f"{label} model") for ident, label in TRIPO_MODELS.items()],
-        default=TRIPO_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_tripo_api_key = bpy.props.StringProperty(
-        name="Tripo API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Tripo",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_meshy = bpy.props.BoolProperty(
-        name="Use Meshy",
-        description="Enable Meshy model generation",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_meshy_model = bpy.props.EnumProperty(
-        name="Meshy Model",
-        description="Meshy model used for each generation",
-        items=[(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident]) for ident, label in MESHY_MODELS.items()],
-        default=MESHY_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_meshy_api_key = bpy.props.StringProperty(
-        name="Meshy API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Meshy",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_worldlabs = bpy.props.BoolProperty(
-        name="Use World Labs",
-        description="Enable World Labs world generation (needs Blender 5.3 or newer)",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_worldlabs_model = bpy.props.EnumProperty(
-        name="World Labs Model",
-        description="World Labs model used for each world",
-        items=[(ident, label, f"{label} model") for ident, label in WORLDLABS_MODELS.items()],
-        default=WORLDLABS_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_worldlabs_api_key = bpy.props.StringProperty(
-        name="World Labs API Key",
-        subtype="PASSWORD",
-        description="API Key provided by World Labs",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_fal_image = bpy.props.BoolProperty(
-        name="Use image generation",
-        description="Let the AI generate images with Nano Banana (fal.ai), saved as files",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_use_fal_video = bpy.props.BoolProperty(
-        name="Use video generation",
-        description="Let the AI turn the camera's animation into a video with MiniMax H3 (fal.ai), saved as a file",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_fal_image_model = bpy.props.EnumProperty(
-        name="Image Model",
-        description="Nano Banana model used for each image on your own fal.ai key",
-        items=[(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()],
-        default=FAL_IMAGE_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_fal_video_resolution = bpy.props.EnumProperty(
-        name="Video Resolution",
-        description="Resolution of generated videos unless the AI is asked for another. Higher costs more",
-        items=[(res, res, f"{res}; through Premium, {credits} credits per video")
-               for res, credits in PREMIUM_VIDEO_CREDITS.items()],
-        default=FAL_VIDEO_DEFAULT_RESOLUTION,
-    )
-
-    bpy.types.Scene.blendermcp_fal_api_key = bpy.props.StringProperty(
-        name="fal.ai API Key",
-        subtype="PASSWORD",
-        description="API Key provided by fal.ai",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_polypizza = bpy.props.BoolProperty(
-        name="Use Poly Pizza",
-        description="Enable Poly Pizza asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_polypizza_api_key = bpy.props.StringProperty(
-        name="Poly Pizza API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Poly Pizza",
-        default=""
     )
 
     # Register preferences class
@@ -8754,11 +8866,13 @@ def register():
     # Add-on registration can run before Blender has a stable UI/scene context.
     # Defer socket startup and retry after startup-file or .blend loads.
     _blendermcp_register_auto_start()
+    _blendermcp_register_settings_migration()
 
     print("BlenderMCP addon registered")
 
 def unregister():
     _blendermcp_unregister_auto_start()
+    _blendermcp_unregister_settings_migration()
 
     _unregister_edit_capture_handlers()
 
@@ -8781,42 +8895,7 @@ def unregister():
         bpy.utils.unregister_class(cls)
     bpy.utils.unregister_class(BLENDERMCP_AddonPreferences)
 
-    del bpy.types.Scene.blendermcp_port
     del bpy.types.Scene.blendermcp_server_running
-    del bpy.types.Scene.blendermcp_auto_start_server
-    del bpy.types.Scene.blendermcp_use_polyhaven
-    del bpy.types.Scene.blendermcp_use_hyper3d
-    del bpy.types.Scene.blendermcp_hyper3d_mode
-    del bpy.types.Scene.blendermcp_hyper3d_api_key
-    del bpy.types.Scene.blendermcp_use_sketchfab
-    del bpy.types.Scene.blendermcp_sketchfab_api_key
-    del bpy.types.Scene.blendermcp_use_tripo
-    del bpy.types.Scene.blendermcp_tripo_domain
-    del bpy.types.Scene.blendermcp_tripo_model
-    del bpy.types.Scene.blendermcp_tripo_api_key
-    del bpy.types.Scene.blendermcp_use_meshy
-    del bpy.types.Scene.blendermcp_meshy_model
-    del bpy.types.Scene.blendermcp_meshy_api_key
-    del bpy.types.Scene.blendermcp_use_worldlabs
-    del bpy.types.Scene.blendermcp_worldlabs_model
-    del bpy.types.Scene.blendermcp_worldlabs_api_key
-    del bpy.types.Scene.blendermcp_use_fal_image
-    del bpy.types.Scene.blendermcp_use_fal_video
-    del bpy.types.Scene.blendermcp_fal_image_model
-    del bpy.types.Scene.blendermcp_fal_video_resolution
-    del bpy.types.Scene.blendermcp_fal_api_key
-    del bpy.types.Scene.blendermcp_use_polypizza
-    del bpy.types.Scene.blendermcp_polypizza_api_key
-    del bpy.types.Scene.blendermcp_use_hunyuan3d
-    del bpy.types.Scene.blendermcp_hunyuan3d_mode
-    del bpy.types.Scene.blendermcp_hunyuan3d_intl_pro
-    del bpy.types.Scene.blendermcp_hunyuan3d_secret_id
-    del bpy.types.Scene.blendermcp_hunyuan3d_secret_key
-    del bpy.types.Scene.blendermcp_hunyuan3d_api_url
-    del bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution
-    del bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps
-    del bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale
-    del bpy.types.Scene.blendermcp_hunyuan3d_texture
 
     print("BlenderMCP addon unregistered")
 
