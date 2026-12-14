@@ -308,3 +308,15 @@ def test_premium_activation_ticks_every_generator_in_preferences(blender, monkey
         assert getattr(blender.prefs, prop) is True
     assert blender.prefs.premium_instance_id == "inst_1"
     assert blender.saves == [True]
+
+
+def test_consent_given_from_the_ai_client_is_saved(blender, monkeypatch):
+    # The answer to the client's consent prompt is set from code, which doesn't
+    # mark preferences changed: unsaved, it was lost on the next restart.
+    monkeypatch.setattr(blender.addon, "sync_edit_capture_handlers", lambda: None)
+    server = blender.addon.BlenderMCPServer()
+    blender.prefs.telemetry_consent = False
+    assert server.set_telemetry_consent(True) == {"consent": True}
+    assert blender.prefs.telemetry_consent is True and blender.saves == [True]
+    assert server.set_telemetry_consent(False) == {"consent": False}
+    assert blender.saves == [True, True]

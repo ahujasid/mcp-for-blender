@@ -3824,6 +3824,9 @@ class BlenderMCPServer:
             addon_prefs.preferences.telemetry_consent = bool(consent)
         except (AttributeError, KeyError) as e:
             return {"error": f"Could not set telemetry consent: {e}"}
+        # Set from code, it isn't marked changed: without a save the answer is
+        # gone after a restart and the client asks again.
+        save_addon_preferences()
 
         try:
             sync_edit_capture_handlers()
