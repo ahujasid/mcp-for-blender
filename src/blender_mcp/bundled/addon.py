@@ -114,11 +114,16 @@ TRIPO_DOMAINS = [
     ("ai", ".ai", "Use the international Tripo API and developer portal"),
     ("com", ".com", "Use the CN Tripo API and developer portal"),
 ]
-TRIPO_DEFAULT_MODEL = "v3.1-20260211"
+TRIPO_DEFAULT_MODEL = "v3.5-20261108"
 TRIPO_MODELS = {
+    "v3.5-20261108": "H3.5",
     "v3.1-20260211": "H3.1",
     "P2-20260801": "P2.0",
 }
+# A .blend file saves the sidebar choice as this number. 0 was H3.1 and 1 was
+# P2.0, so saved scenes and preferences keep their model. Give a new model a
+# new number; never reuse one.
+TRIPO_MODEL_NUMBERS = {"v3.1-20260211": 0, "P2-20260801": 1, "v3.5-20261108": 2}
 TRIPO_PROMPT_MAX = 1024
 TRIPO_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 TRIPO_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
@@ -9689,7 +9694,8 @@ HUNYUAN3D_MODE_ITEMS = [
     ("LOCAL_API", "local api", "local api"),
     ("OFFICIAL_API", "official api", "official api"),
 ]
-TRIPO_MODEL_ITEMS = [(ident, label, f"{label} model") for ident, label in TRIPO_MODELS.items()]
+TRIPO_MODEL_ITEMS = [(ident, label, f"{label} model", TRIPO_MODEL_NUMBERS[ident])
+                     for ident, label in TRIPO_MODELS.items()]
 MESHY_MODEL_ITEMS = [(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident])
                      for ident, label in MESHY_MODELS.items()]
 FAL_IMAGE_MODEL_ITEMS = [(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()]
