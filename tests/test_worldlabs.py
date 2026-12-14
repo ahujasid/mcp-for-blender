@@ -21,35 +21,35 @@ JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 
 # ------------------------------------------------------------------ addon
 
-def _load_addon(monkeypatch, version=(5, 3, 0), spz=True, **scene_attrs):
+def _load_addon(monkeypatch, version=(5, 3, 0), spz=True, **pref_attrs):
     monkeypatch.delenv("BLENDERMCP_WORLDLABS_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
-    scene = types.SimpleNamespace(
-        blendermcp_use_worldlabs=False,
-        blendermcp_worldlabs_model="marble-1.1-plus",
-        blendermcp_worldlabs_api_key="",
-        blendermcp_use_meshy=False,
-        blendermcp_use_tripo=False,
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
+    prefs = types.SimpleNamespace(
+        use_worldlabs=False,
+        worldlabs_model="marble-1.1-plus",
+        worldlabs_api_key="",
+        use_meshy=False,
+        use_tripo=False,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
     )
-    for key, value in scene_attrs.items():
-        setattr(scene, key, value)
-    bpy = _install_bpy_stubs(monkeypatch, scene)
+    for key, value in pref_attrs.items():
+        setattr(prefs, key, value)
+    bpy = _install_bpy_stubs(monkeypatch, prefs)
     bpy.app.version = version
     bpy.app.version_string = ".".join(str(part) for part in version)
     bpy.app.build_options = types.SimpleNamespace(io_spz=spz)
     spec = importlib.util.spec_from_file_location("blender_mcp_addon_worldlabs_test", ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    return addon, bpy, scene
+    return addon, bpy, prefs
 
 
-def _ready(monkeypatch, **scene_attrs):
-    attrs = {"blendermcp_use_worldlabs": True, "blendermcp_worldlabs_api_key": KEY, **scene_attrs}
+def _ready(monkeypatch, **pref_attrs):
+    attrs = {"use_worldlabs": True, "worldlabs_api_key": KEY, **pref_attrs}
     return _load_addon(monkeypatch, **attrs)
 
 
@@ -65,8 +65,8 @@ def _capture(addon, reply=None, status_code=200):
 
 
 def test_worldlabs_is_off_below_blender_5_3_even_through_premium(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, version=(5, 2, 2), blendermcp_use_worldlabs=True,
-                                      blendermcp_worldlabs_api_key=KEY)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, version=(5, 2, 2), use_worldlabs=True,
+                                      worldlabs_api_key=KEY)
     server = addon.BlenderMCPServer()
     status = server.get_worldlabs_status()
     assert status["enabled"] is False
@@ -79,27 +79,27 @@ def test_worldlabs_is_off_below_blender_5_3_even_through_premium(monkeypatch):
 
 
 def test_worldlabs_needs_the_spz_importer(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch, spz=False)
+    addon, _bpy, _prefs = _ready(monkeypatch, spz=False)
     assert addon.BlenderMCPServer().get_worldlabs_status()["enabled"] is False
 
 
 def test_worldlabs_status_reports_sidebar_state(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch)
+    addon, _bpy, prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     assert "World Labs" in server.get_worldlabs_status()["message"]
 
-    scene.blendermcp_use_worldlabs = True
+    prefs.use_worldlabs = True
     missing_key = server.get_worldlabs_status()
     assert missing_key["enabled"] is False and "API key" in missing_key["message"]
 
-    scene.blendermcp_worldlabs_api_key = KEY
+    prefs.worldlabs_api_key = KEY
     ready = server.get_worldlabs_status()
     assert ready["enabled"] is True and ready["model"] == "marble-1.1-plus"
     assert KEY not in str(ready)
 
 
 def test_worldlabs_text_job_sends_the_sidebar_model(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon)
     reply = addon.BlenderMCPServer().create_worldlabs_job(text_prompt="a courtyard", name="C" * 80)
     assert reply == {"job_id": "op_1", "kind": "op", "model": "marble-1.1-plus"}
@@ -117,7 +117,7 @@ def test_worldlabs_text_job_sends_the_sidebar_model(monkeypatch):
     ("marble-1.0-draft", "marble-1.1-plus"),
 ])
 def test_worldlabs_uses_the_sidebar_model(monkeypatch, sidebar, model):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_worldlabs_model=sidebar)
+    addon, _bpy, _prefs = _ready(monkeypatch, worldlabs_model=sidebar)
     calls = _capture(addon)
     # An older server may still send quality; it's ignored.
     addon.BlenderMCPServer().create_worldlabs_job(text_prompt="a courtyard", quality="standard")
@@ -125,7 +125,7 @@ def test_worldlabs_uses_the_sidebar_model(monkeypatch, sidebar, model):
 
 
 def test_worldlabs_image_url_is_passed_and_local_files_go_inline(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon)
     server = addon.BlenderMCPServer()
 
@@ -142,7 +142,7 @@ def test_worldlabs_image_url_is_passed_and_local_files_go_inline(monkeypatch, tm
 
 
 def test_worldlabs_folder_is_views_spread_around_the_place(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon)
     (tmp_path / "b_back.jpg").write_bytes(JPEG)
     (tmp_path / "a_front.png").write_bytes(PNG)
@@ -157,7 +157,7 @@ def test_worldlabs_folder_is_views_spread_around_the_place(monkeypatch, tmp_path
 
 
 def test_worldlabs_refuses_bad_images_without_calling_the_api(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon)
     server = addon.BlenderMCPServer()
 
@@ -181,7 +181,7 @@ def test_worldlabs_refuses_bad_images_without_calling_the_api(monkeypatch, tmp_p
     (422, {"detail": [{"msg": "field required"}]}, "status 422"),
 ])
 def test_worldlabs_errors_are_readable_and_never_show_the_key(monkeypatch, status_code, reply, needle):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     _capture(addon, reply, status_code)
     error = addon.BlenderMCPServer().create_worldlabs_job(text_prompt="a courtyard")["error"]
     assert needle in error and KEY not in error
@@ -195,14 +195,14 @@ def test_worldlabs_errors_are_readable_and_never_show_the_key(monkeypatch, statu
     ({"done": True, "error": None, "response": {"id": "w1"}}, {"status": "SUCCEEDED"}),
 ])
 def test_worldlabs_poll_maps_the_operation(monkeypatch, operation, expected):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon, operation)
     assert addon.BlenderMCPServer().poll_worldlabs_job(job_id="op/1", kind="op") == expected
     assert calls[0]["method"] == "GET" and calls[0]["url"].endswith("/operations/op%2F1")
 
 
 def test_worldlabs_own_key_poll_refuses_a_premium_job(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _capture(addon)
     assert "through Premium" in addon.BlenderMCPServer().poll_worldlabs_job(job_id="p1", kind="prm")["error"]
     assert not calls
@@ -224,7 +224,7 @@ def _capture_import(monkeypatch, addon):
 
 
 def test_worldlabs_import_picks_the_resolution_and_passes_the_scale(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     _capture(addon, WORLD)
     imported = _capture_import(monkeypatch, addon)
     reply = addon.BlenderMCPServer().import_worldlabs_world("Courtyard", job_id="op_1", kind="op",
@@ -236,7 +236,7 @@ def test_worldlabs_import_picks_the_resolution_and_passes_the_scale(monkeypatch)
 
 
 def test_worldlabs_import_falls_back_to_a_size_it_has(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     only = {**WORLD, "response": {"assets": {"splats": {"spz_urls": {"100k": "https://cdn/w_100k.spz"}}}}}
     _capture(addon, only)
     imported = _capture_import(monkeypatch, addon)
@@ -245,20 +245,20 @@ def test_worldlabs_import_falls_back_to_a_size_it_has(monkeypatch):
 
 
 def test_worldlabs_import_refuses_an_unfinished_world(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     _capture(addon, {"done": False})
     reply = addon.BlenderMCPServer().import_worldlabs_world("Courtyard", job_id="op_1", kind="op")
     assert reply["succeed"] is False and "isn't finished" in reply["error"]
 
 
 def test_worldlabs_commands_stay_unregistered_until_enabled(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch, blendermcp_worldlabs_api_key=KEY)
+    addon, _bpy, prefs = _load_addon(monkeypatch, worldlabs_api_key=KEY)
     server = addon.BlenderMCPServer()
     for command in ("create_worldlabs_job", "poll_worldlabs_job", "import_worldlabs_world"):
         assert "Unknown command type" in server._execute_command_internal({"type": command, "params": {}})["message"]
     assert server._execute_command_internal({"type": "get_worldlabs_status", "params": {}})["status"] == "success"
 
-    scene.blendermcp_use_worldlabs = True
+    prefs.use_worldlabs = True
     _capture(addon)
     reply = server._execute_command_internal({"type": "create_worldlabs_job",
                                               "params": {"text_prompt": "a courtyard"}})
@@ -284,7 +284,7 @@ def _premium(monkeypatch, addon, jobs=None):
 
 
 def test_worldlabs_runs_through_premium_without_a_key(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
     server = addon.BlenderMCPServer()
     assert "worldlabs" in addon.premium_enabled_generators()
@@ -297,7 +297,7 @@ def test_worldlabs_runs_through_premium_without_a_key(monkeypatch):
 
 
 def test_worldlabs_premium_is_always_high_quality(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
     addon.premium_create_worldlabs_job(image="https://example.com/room.jpg", quality="standard")
     assert calls[-1][2]["quality"] == "high"
@@ -306,7 +306,7 @@ def test_worldlabs_premium_is_always_high_quality(monkeypatch):
 
 def test_worldlabs_premium_is_on_every_plan(monkeypatch):
     # Credits replaced the Pro-only lock: the server decides if there are enough.
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
     addon._premium_status.update({"tier": "hobby", "credits": {"remaining": 25, "bought": 0}})
     addon.premium_create_worldlabs_job(text_prompt="a courtyard")
@@ -314,7 +314,7 @@ def test_worldlabs_premium_is_on_every_plan(monkeypatch):
 
 
 def test_worldlabs_premium_refuses_a_folder(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
     assert "one image" in addon.premium_create_worldlabs_job(image=str(tmp_path))["error"]
     assert not calls
@@ -327,14 +327,14 @@ def test_worldlabs_premium_refuses_a_folder(monkeypatch, tmp_path):
      {"status": "FAILED", "error": "World generation failed. This attempt wasn't counted."}),
 ])
 def test_worldlabs_premium_poll(monkeypatch, job, expected):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     _premium(monkeypatch, addon, {"pj1": job})
     assert addon.premium_poll_worldlabs_job(job_id="pj1", kind="prm") == expected
     assert "own World Labs API key" in addon.premium_poll_worldlabs_job(job_id="op_1", kind="op")["error"]
 
 
 def test_worldlabs_premium_import_reads_the_job_files(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_worldlabs=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     meta = {"metric_scale_factor": 1.4, "ground_plane_offset": 1.6}
     files = [
         {"role": "splats", "format": "spz", "url": "https://cdn/w_500k.spz", "resolution": "500k", "metadata": meta},

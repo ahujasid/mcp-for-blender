@@ -61,12 +61,12 @@ def test_rodin_sends_a_real_image(tmp_path):
 # ------------------------------------------------------------ addon
 
 HUNYUAN_LOCAL = dict(
-    blendermcp_use_hunyuan3d=True,
-    blendermcp_hunyuan3d_api_url="http://localhost:8081",
-    blendermcp_hunyuan3d_octree_resolution=256,
-    blendermcp_hunyuan3d_num_inference_steps=20,
-    blendermcp_hunyuan3d_guidance_scale=5.0,
-    blendermcp_hunyuan3d_texture=False,
+    use_hunyuan3d=True,
+    hunyuan3d_api_url="http://localhost:8081",
+    hunyuan3d_octree_resolution=256,
+    hunyuan3d_num_inference_steps=20,
+    hunyuan3d_guidance_scale=5.0,
+    hunyuan3d_texture=False,
 )
 
 

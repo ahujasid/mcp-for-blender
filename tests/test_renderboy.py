@@ -504,7 +504,8 @@ def test_submit_refuses_without_a_token_newer_or_older_blender_or_another_engine
 def test_the_status_says_whether_renderboy_reads_this_blenders_files(rb, version, supported):
     addon, _fake, _scene, _prefs = rb()
     sys.modules["bpy"].app.version = version
-    assert addon.get_renderboy_status()["blender_supported"] is supported
+    status = addon.get_renderboy_status()
+    assert status["blender_supported"] is supported and status["blenders"] == "Blender 4.0 to 5.3"
 
 
 def test_submit_uploads_creates_one_job_and_check_follows_it(rb):
@@ -1000,15 +1001,17 @@ def _scene_string_properties():
                       source)
 
 
-def test_every_credential_on_a_scene_matches_the_strip_pattern(monkeypatch, tmp_path):
+def test_no_key_lives_on_a_scene_and_any_old_one_is_stripped(monkeypatch, tmp_path):
+    # Keys are add-on preferences, never saved in a .blend. A file from an older
+    # version keeps them on its scene until the migration removes them on load;
+    # the copy sent to RenderBoy strips them in any case.
     addon, *_ = _load_addon(monkeypatch, tmp_path)
+    assert not [name for name, label in _scene_string_properties() if re.search(r"key|secret", label, re.I)]
     pattern = re.compile(addon.RENDERBOY_SECRET_PROPERTY, re.IGNORECASE)
-    secrets = [name for name, label in _scene_string_properties()
-               if re.search(r"key|secret", label, re.IGNORECASE)]
-    assert len(secrets) >= 9
-    assert all(pattern.match(name) for name in secrets)
+    old_secrets = ["blendermcp_" + name for name in addon._LEGACY_KEYS if re.search(r"key|secret", name)]
+    assert len(old_secrets) >= 9 and all(pattern.match(name) for name in old_secrets)
     for kept in ("blendermcp_use_tripo", "blendermcp_meshy_model", "blendermcp_hunyuan3d_api_url",
-                 "blendermcp_port", "blendermcp_hyper3d_mode"):
+                 "blendermcp_port", "blendermcp_hyper3d_mode", "blendermcp_server_running"):
         assert not pattern.match(kept)
 
 
@@ -1358,7 +1361,10 @@ def test_an_addon_without_resume_or_the_new_options_asks_for_an_update(monkeypat
 @pytest.mark.parametrize("reply, shown", [
     ({"enabled": False}, "off"),
     ({"enabled": True, "blender_supported": True}, "on"),
-    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from Blender 4.0 to 5.3"),
+    # The range comes from the add-on, which may be older or newer than this server.
+    ({"enabled": True, "blender_supported": False, "blenders": "Blender 4.0 to 5.4"},
+     "off: RenderBoy reads files from Blender 4.0 to 5.4"),
+    ({"enabled": True, "blender_supported": False}, "off: RenderBoy reads files from other Blender versions"),
 ])
 def test_addon_status_says_when_this_blender_is_too_new_or_too_old_for_renderboy(reply, shown):
     from blender_mcp import server

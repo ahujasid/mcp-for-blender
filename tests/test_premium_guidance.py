@@ -44,16 +44,16 @@ def test_premium_generators_are_read_fresh_from_the_addon(monkeypatch):
     assert server._premium_generators(_Blender(ConnectionError("gone"))) == []
 
 
-def _scene(**enabled):
+def _prefs(**enabled):
     return types.SimpleNamespace(
-        blendermcp_use_hyper3d=enabled.get("hyper3d", False),
-        blendermcp_use_hunyuan3d=enabled.get("hunyuan3d", False),
-        blendermcp_use_tripo=enabled.get("tripo", False),
+        use_hyper3d=enabled.get("hyper3d", False),
+        use_hunyuan3d=enabled.get("hunyuan3d", False),
+        use_tripo=enabled.get("tripo", False),
     )
 
 
 def test_addon_reports_enabled_generators_only_in_premium(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(tripo=True, hyper3d=True))
+    addon = _load_addon(monkeypatch, _prefs(tripo=True, hyper3d=True))
     monkeypatch.setattr(addon, "premium_active", lambda: False)
     assert addon.premium_enabled_generators() == []
     monkeypatch.setattr(addon, "premium_active", lambda: True)
@@ -76,7 +76,7 @@ PRO = {"tier": "pro", "resets_at": "2026-12-24T00:00:00Z",
 
 
 def test_addon_status_is_one_credit_balance(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene())
+    addon = _load_addon(monkeypatch, _prefs())
     monkeypatch.setattr(addon, "premium_instance_id", lambda: "inst")
     addon._premium_status.clear()
     addon._premium_status.update(PRO)
@@ -92,7 +92,7 @@ def test_addon_status_is_one_credit_balance(monkeypatch):
 
 
 def test_addon_reads_costs_and_packs_from_status(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene())
+    addon = _load_addon(monkeypatch, _prefs())
     addon._premium_catalog.clear()
     assert addon.premium_costs("tripo") == "" and addon.premium_credit_offer() is None
     assert addon.premium_cost_label("tripo") == "Runs through Premium"
@@ -120,7 +120,7 @@ def test_addon_reads_costs_and_packs_from_status(monkeypatch):
 def test_buy_amounts_are_one_stable_list(monkeypatch):
     # Blender keeps pointers into enum item strings, so the callback must hand
     # back the same list until the offer changes, not a fresh one per hover.
-    addon = _load_addon(monkeypatch, _scene())
+    addon = _load_addon(monkeypatch, _prefs())
     addon._premium_remember_usage({"credit_offer": {"price_cents": 2, "min": 500, "max": 50000,
                                                     "suggested": [500, 1000, 2500]}})
     first = addon._premium_amount_items(None, None)

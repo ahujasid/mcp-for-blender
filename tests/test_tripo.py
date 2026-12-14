@@ -5,17 +5,17 @@ import types
 
 import pytest
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 KEY = "tsk-super-secret-tripo"
 MODEL = "v3.1-20260211"
 
 
-def _install_bpy_stubs(monkeypatch, scene):
+def _install_bpy_stubs(monkeypatch, prefs):
     bpy = types.ModuleType("bpy")
     bpy.context = types.SimpleNamespace(
-        scene=scene,
-        preferences=types.SimpleNamespace(addons={}),
+        scene=types.SimpleNamespace(),
+        preferences=addon_preferences(prefs),
         view_layer=types.SimpleNamespace(update=lambda: None),
     )
     bpy.types = types.SimpleNamespace(
@@ -70,31 +70,31 @@ def _install_bpy_stubs(monkeypatch, scene):
     return bpy
 
 
-def _load_addon(monkeypatch, **scene_attrs):
+def _load_addon(monkeypatch, **pref_attrs):
     monkeypatch.delenv("BLENDERMCP_TRIPO_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
-    scene = types.SimpleNamespace(
-        blendermcp_use_tripo=False,
-        blendermcp_tripo_model=MODEL,
-        blendermcp_tripo_api_key="",
-        blendermcp_use_meshy=False,
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
+    prefs = types.SimpleNamespace(
+        use_tripo=False,
+        tripo_model=MODEL,
+        tripo_api_key="",
+        use_meshy=False,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
     )
-    for key, value in scene_attrs.items():
-        setattr(scene, key, value)
-    bpy = _install_bpy_stubs(monkeypatch, scene)
+    for key, value in pref_attrs.items():
+        setattr(prefs, key, value)
+    bpy = _install_bpy_stubs(monkeypatch, prefs)
     spec = importlib.util.spec_from_file_location("blender_mcp_addon_tripo_test", ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    return addon, bpy, scene
+    return addon, bpy, prefs
 
 
-def _ready(monkeypatch, **scene_attrs):
-    attrs = {"blendermcp_use_tripo": True, "blendermcp_tripo_api_key": KEY, **scene_attrs}
+def _ready(monkeypatch, **pref_attrs):
+    attrs = {"use_tripo": True, "tripo_api_key": KEY, **pref_attrs}
     return _load_addon(monkeypatch, **attrs)
 
 
@@ -123,7 +123,7 @@ def _capture_posts(addon, reply=None, status_code=200):
 
 
 def test_tripo_status_reports_sidebar_state(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch)
+    addon, _bpy, prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
 
     disabled = server.get_tripo_status()
@@ -131,14 +131,14 @@ def test_tripo_status_reports_sidebar_state(monkeypatch):
     assert "AI Model Generation" in disabled["message"]
     assert "Tripo" in disabled["message"]
 
-    scene.blendermcp_use_tripo = True
+    prefs.use_tripo = True
     missing_key = server.get_tripo_status()
     assert missing_key["enabled"] is False
     assert "API key" in missing_key["message"]
     assert "API Key" in missing_key["message"]
 
-    scene.blendermcp_tripo_api_key = KEY
-    scene.blendermcp_tripo_model = "P2-20260801"
+    prefs.tripo_api_key = KEY
+    prefs.tripo_model = "P2-20260801"
     ready = server.get_tripo_status()
     assert ready["enabled"] is True
     assert ready["model"] == "P2-20260801"
@@ -164,7 +164,7 @@ def _premium(monkeypatch, addon, jobs=None):
 
 
 def test_tripo_runs_through_premium_without_a_tripo_key(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_tripo=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_tripo=True)
     calls = _premium(monkeypatch, addon)
     server = addon.BlenderMCPServer()
 
@@ -188,7 +188,7 @@ def test_tripo_runs_through_premium_without_a_tripo_key(monkeypatch):
 
 @pytest.mark.parametrize("domain", ["ai", "com"])
 def test_tripo_text_job_uses_sidebar_model(monkeypatch, domain):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_tripo_model="P2-20260801", blendermcp_tripo_domain=domain)
+    addon, _bpy, _prefs = _ready(monkeypatch, tripo_model="P2-20260801", tripo_domain=domain)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(text_prompt="a ceramic teapot")
 
@@ -205,7 +205,7 @@ def test_tripo_text_job_uses_sidebar_model(monkeypatch, domain):
 
 
 def test_tripo_own_key_drops_quality(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(text_prompt="a teapot", quality="high")
 
@@ -215,7 +215,7 @@ def test_tripo_own_key_drops_quality(monkeypatch):
 
 @pytest.mark.parametrize("domain", ["ai", "com"])
 def test_tripo_image_url_skips_upload(monkeypatch, domain):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_tripo_domain=domain)
+    addon, _bpy, _prefs = _ready(monkeypatch, tripo_domain=domain)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(image="https://example.com/teapot.png")
 
@@ -235,7 +235,7 @@ def test_tripo_image_url_skips_upload(monkeypatch, domain):
 def test_tripo_local_image_uploads_then_submits(monkeypatch, tmp_path, name, payload, mime, domain):
     image = tmp_path / name
     image.write_bytes(payload)
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_tripo_domain=domain)
+    addon, _bpy, _prefs = _ready(monkeypatch, tripo_domain=domain)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(image=str(image))
 
@@ -254,7 +254,7 @@ def test_tripo_local_image_uploads_then_submits(monkeypatch, tmp_path, name, pay
     ({"image": "missing.png"}, "not found"),
 ])
 def test_tripo_rejects_bad_input_without_calling_api(monkeypatch, kwargs, needle):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(**kwargs)
     assert needle in result["error"]
@@ -264,7 +264,7 @@ def test_tripo_rejects_bad_input_without_calling_api(monkeypatch, kwargs, needle
 def test_tripo_rejects_images_over_20_mb(monkeypatch, tmp_path):
     image = tmp_path / "big.png"
     image.write_bytes(b"\x89PNG")
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     monkeypatch.setattr(addon.os.path, "getsize", lambda _path: addon.TRIPO_IMAGE_MAX_BYTES + 1)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(image=str(image))
@@ -279,7 +279,7 @@ def test_tripo_rejects_images_over_20_mb(monkeypatch, tmp_path):
 def test_tripo_rejects_unsupported_image_type(monkeypatch, tmp_path, name, payload):
     image = tmp_path / name
     image.write_bytes(payload)
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
     result = addon.BlenderMCPServer().create_tripo_job(image=str(image))
     assert result["error"] == "Tripo accepts JPEG or PNG images"
@@ -308,7 +308,7 @@ def test_tripo_rejects_unsupported_image_type(monkeypatch, tmp_path, name, paylo
     (500, {}, "Tripo request failed. Try again later"),
 ])
 def test_tripo_errors_are_readable_and_never_show_the_key(monkeypatch, status_code, reply, message):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon, reply, status_code)
     result = addon.BlenderMCPServer().create_tripo_job(text_prompt="a teapot")
     assert result["error"] == message
@@ -317,7 +317,7 @@ def test_tripo_errors_are_readable_and_never_show_the_key(monkeypatch, status_co
 
 
 def test_tripo_network_failure_never_shows_the_key(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
 
     def post(*_a, **_k):
         raise ConnectionError(f"boom Authorization: Bearer {KEY}")
@@ -330,7 +330,7 @@ def test_tripo_network_failure_never_shows_the_key(monkeypatch):
 
 @pytest.mark.parametrize("domain", ["ai", "com"])
 def test_tripo_poll_returns_model_url_and_quotes_task_id(monkeypatch, domain):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_tripo_domain=domain)
+    addon, _bpy, _prefs = _ready(monkeypatch, tripo_domain=domain)
     seen = {}
 
     def get(url, headers=None, **_kwargs):
@@ -356,7 +356,7 @@ def test_tripo_poll_returns_model_url_and_quotes_task_id(monkeypatch, domain):
 
 
 def test_tripo_poll_failed_task_uses_error_message(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
 
     def get(url, headers=None, **_kwargs):
         return _JsonResponse({
@@ -378,13 +378,13 @@ def test_tripo_poll_failed_task_uses_error_message(monkeypatch):
 
 
 def test_tripo_import_rejects_non_http_url(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     result = addon.BlenderMCPServer().import_generated_asset_tripo(name="Teapot", model_url="/tmp/model.glb")
     assert result["succeed"] is False
 
 
 def test_tripo_import_downloads_glb(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     downloaded = {}
 
@@ -424,7 +424,7 @@ def test_tripo_import_downloads_glb(monkeypatch):
 
 
 def test_tripo_commands_stay_unregistered_until_enabled(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch, blendermcp_tripo_api_key=KEY)
+    addon, _bpy, prefs = _load_addon(monkeypatch, tripo_api_key=KEY)
     server = addon.BlenderMCPServer()
 
     for command in ("create_tripo_job", "poll_tripo_job_status", "import_generated_asset_tripo"):
@@ -432,7 +432,7 @@ def test_tripo_commands_stay_unregistered_until_enabled(monkeypatch):
         assert blocked["status"] == "error"
         assert "Unknown command type" in blocked["message"]
 
-    scene.blendermcp_use_tripo = True
+    prefs.use_tripo = True
     posts = _capture_posts(addon)
     allowed = server._execute_command_internal({"type": "create_tripo_job", "params": {"text_prompt": "a teapot"}})
     assert allowed["status"] == "success"
@@ -441,14 +441,14 @@ def test_tripo_commands_stay_unregistered_until_enabled(monkeypatch):
 
 
 def test_tripo_status_is_always_answered(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     reply = addon.BlenderMCPServer()._execute_command_internal({"type": "get_tripo_status", "params": {}})
     assert reply["status"] == "success"
     assert reply["result"]["enabled"] is False
 
 
 def test_tripo_old_configuration_defaults_to_ai(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     assert addon.tripo_endpoints() == {
         "domain": "ai",
         "api": "https://openapi.tripo3d.ai/v3",
@@ -460,9 +460,7 @@ def test_tripo_old_configuration_defaults_to_ai(monkeypatch):
 
 
 def test_tripo_preferences_control_links_and_requests(monkeypatch):
-    addon, bpy, _scene = _ready(monkeypatch, blendermcp_tripo_domain="ai")
-    prefs = types.SimpleNamespace(tripo_domain="com", tripo_api_key=KEY)
-    bpy.context.preferences.addons[addon.__name__] = types.SimpleNamespace(preferences=prefs)
+    addon, _bpy, prefs = _ready(monkeypatch, tripo_domain="com")
     assert addon.tripo_endpoints() == {
         "domain": "com",
         "api": "https://openapi.tripo3d.com/v3",

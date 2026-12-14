@@ -3,12 +3,12 @@ import importlib.util
 import sys
 import types
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 
-def _load_addon(monkeypatch, scene):
+def _load_addon(monkeypatch, prefs):
     bpy = types.ModuleType("bpy")
-    bpy.context = types.SimpleNamespace(scene=scene)
+    bpy.context = types.SimpleNamespace(scene=types.SimpleNamespace(), preferences=addon_preferences(prefs))
     bpy.types = types.SimpleNamespace(
         AddonPreferences=object,
         Operator=object,
@@ -56,18 +56,18 @@ def _load_addon(monkeypatch, scene):
     return addon
 
 
-def _scene(sketchfab_enabled):
+def _prefs(sketchfab_enabled):
     return types.SimpleNamespace(
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=sketchfab_enabled,
-        blendermcp_use_polypizza=False,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=sketchfab_enabled,
+        use_polypizza=False,
     )
 
 
 def test_disabled_sketchfab_does_not_report_a_saved_key_as_ready(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(sketchfab_enabled=False))
+    addon = _load_addon(monkeypatch, _prefs(sketchfab_enabled=False))
     server = addon.BlenderMCPServer()
     monkeypatch.setattr(server, "_get_sketchfab_api_key", lambda: "saved-key")
 
@@ -90,7 +90,7 @@ def test_disabled_sketchfab_does_not_report_a_saved_key_as_ready(monkeypatch):
 
 
 def test_enabled_sketchfab_reports_a_valid_key_as_ready(monkeypatch):
-    addon = _load_addon(monkeypatch, _scene(sketchfab_enabled=True))
+    addon = _load_addon(monkeypatch, _prefs(sketchfab_enabled=True))
     server = addon.BlenderMCPServer()
     monkeypatch.setattr(server, "_get_sketchfab_api_key", lambda: "saved-key")
 

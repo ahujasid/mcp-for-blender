@@ -500,7 +500,9 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
         if not reply.get("enabled"):
             status["renderboy"] = "off"
         elif reply.get("blender_supported") is False:
-            status["renderboy"] = "off: RenderBoy reads files from Blender 4.0 to 5.3"
+            # The add-on knows the range it checks; this server may be older or newer than it.
+            blenders = reply.get("blenders") or "other Blender versions"
+            status["renderboy"] = f"off: RenderBoy reads files from {blenders}"
         else:
             status["renderboy"] = "on"
     except Exception as e:
@@ -2416,7 +2418,8 @@ async def render_cloud(
     local render. Without job, it starts a new paid render.
 
     Blender saves a copy of the scene, packs its files, bakes its simulations and uploads it; the
-    user's open file is not changed. Needs Blender 4.0 to 5.3 and the Cycles render engine.
+    user's open file is not changed. Needs a Blender version RenderBoy reads (get_addon_status says
+    when this one isn't) and the Cycles render engine.
 
     Waits up to wait_seconds (at most 45). A render takes minutes: if it isn't done in time you get a
     job handle; call render_cloud(job=...) to keep waiting, which never starts anything new. A call
