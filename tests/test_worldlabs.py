@@ -1,5 +1,8 @@
 """World Labs worlds: generate_gaussian_world's flow, and the addon's own-key and Premium
 paths. Blender imports Gaussian splats from 5.3 on, so everything stays off below it.
+
+Marble is deprecated, so worlds are off everywhere until the Atlas update; the Marble
+paths are still tested directly for that update to build on.
 """
 import asyncio
 import base64
@@ -64,36 +67,46 @@ def _capture(addon, reply=None, status_code=200):
     return calls
 
 
+def test_worldlabs_is_unavailable_until_atlas_even_when_set_up(monkeypatch):
+    addon, _bpy, _prefs = _ready(monkeypatch)
+    server = addon.BlenderMCPServer()
+    status = server.get_worldlabs_status()
+    assert status["enabled"] is False and "Atlas" in status["message"]
+    for command in ("create_worldlabs_job", "poll_worldlabs_job", "import_worldlabs_world"):
+        assert "Unknown command type" in server._execute_command_internal({"type": command, "params": {}})["message"]
+
+    _premium(monkeypatch, addon)
+    assert server.get_worldlabs_status()["enabled"] is False
+    assert "worldlabs" not in addon.premium_enabled_generators()
+    reply = server._execute_command_internal({"type": "create_worldlabs_job", "params": {"text_prompt": "a courtyard"}})
+    assert "Unknown command type" in reply["message"]
+
+
 def test_worldlabs_is_off_below_blender_5_3_even_through_premium(monkeypatch):
     addon, _bpy, _prefs = _load_addon(monkeypatch, version=(5, 2, 2), use_worldlabs=True,
                                       worldlabs_api_key=KEY)
-    server = addon.BlenderMCPServer()
-    status = server.get_worldlabs_status()
+    status = addon.BlenderMCPServer()._get_marble_status()
     assert status["enabled"] is False
     assert "Blender 5.3" in status["message"] and "5.2.2" in status["message"]
-
-    monkeypatch.setattr(addon, "premium_active", lambda: True)
-    assert server.get_worldlabs_status()["enabled"] is False
-    assert "worldlabs" not in addon.premium_enabled_generators()
     assert "Blender 5.3" in addon.premium_create_worldlabs_job(text_prompt="a courtyard")["error"]
 
 
 def test_worldlabs_needs_the_spz_importer(monkeypatch):
     addon, _bpy, _prefs = _ready(monkeypatch, spz=False)
-    assert addon.BlenderMCPServer().get_worldlabs_status()["enabled"] is False
+    assert addon.worldlabs_supported() is False
 
 
 def test_worldlabs_status_reports_sidebar_state(monkeypatch):
     addon, _bpy, prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
-    assert "World Labs" in server.get_worldlabs_status()["message"]
+    assert "World Labs" in server._get_marble_status()["message"]
 
     prefs.use_worldlabs = True
-    missing_key = server.get_worldlabs_status()
+    missing_key = server._get_marble_status()
     assert missing_key["enabled"] is False and "API key" in missing_key["message"]
 
     prefs.worldlabs_api_key = KEY
-    ready = server.get_worldlabs_status()
+    ready = server._get_marble_status()
     assert ready["enabled"] is True and ready["model"] == "marble-1.1-plus"
     assert KEY not in str(ready)
 
@@ -251,20 +264,6 @@ def test_worldlabs_import_refuses_an_unfinished_world(monkeypatch):
     assert reply["succeed"] is False and "isn't finished" in reply["error"]
 
 
-def test_worldlabs_commands_stay_unregistered_until_enabled(monkeypatch):
-    addon, _bpy, prefs = _load_addon(monkeypatch, worldlabs_api_key=KEY)
-    server = addon.BlenderMCPServer()
-    for command in ("create_worldlabs_job", "poll_worldlabs_job", "import_worldlabs_world"):
-        assert "Unknown command type" in server._execute_command_internal({"type": command, "params": {}})["message"]
-    assert server._execute_command_internal({"type": "get_worldlabs_status", "params": {}})["status"] == "success"
-
-    prefs.use_worldlabs = True
-    _capture(addon)
-    reply = server._execute_command_internal({"type": "create_worldlabs_job",
-                                              "params": {"text_prompt": "a courtyard"}})
-    assert reply["result"]["job_id"] == "op_1"
-
-
 # ------------------------------------------------------------------ addon, Premium
 
 def _premium(monkeypatch, addon, jobs=None):
@@ -286,12 +285,8 @@ def _premium(monkeypatch, addon, jobs=None):
 def test_worldlabs_runs_through_premium_without_a_key(monkeypatch):
     addon, _bpy, _prefs = _load_addon(monkeypatch, use_worldlabs=True)
     calls = _premium(monkeypatch, addon)
-    server = addon.BlenderMCPServer()
-    assert "worldlabs" in addon.premium_enabled_generators()
-
-    reply = server._execute_command_internal({"type": "create_worldlabs_job",
-                                              "params": {"text_prompt": "a courtyard"}})
-    assert reply["result"]["job_id"] == "pjob_1" and reply["result"]["kind"] == "prm"
+    reply = addon.premium_create_worldlabs_job(text_prompt="a courtyard")
+    assert reply["job_id"] == "pjob_1" and reply["kind"] == "prm"
     payload = calls[-1][2]
     assert (payload["model"], payload["quality"], payload["prompt"]) == ("worldlabs", "high", "a courtyard")
 
@@ -425,50 +420,19 @@ class _Ctx:
         pass
 
 
-class _Blender:
-    def __init__(self, status):
-        self.status = status
-
-    def send_command(self, command, params=None):
-        assert command == "get_worldlabs_status"
-        return self.status
-
-
-def test_generate_gaussian_world_relays_why_world_labs_is_off(monkeypatch):
+def test_generate_gaussian_world_says_atlas_is_coming_without_reaching_blender(monkeypatch):
     from blender_mcp import server
 
-    message = "World Labs worlds need Blender 5.3 or newer, which imports Gaussian splats; this is Blender 5.2.2."
-    monkeypatch.setattr(server, "get_blender_connection", lambda: _Blender({"enabled": False, "message": message}))
-    assert asyncio.run(server.generate_gaussian_world(_Ctx(), prompt="a courtyard")) == f"Error: {message}"
+    def no_blender():
+        raise AssertionError("generate_gaussian_world reached Blender")
+
+    monkeypatch.setattr(server, "get_blender_connection", no_blender)
+    for call in ({"prompt": "a courtyard"}, {"image": "/tmp/place.png"}, {"job": "worldlabs:op:op_1"}):
+        reply = asyncio.run(server.generate_gaussian_world(_Ctx(), **call))
+        assert reply.startswith("Error: World Labs Marble is deprecated") and "Atlas" in reply
 
 
-def test_generate_gaussian_world_imports_and_describes_the_world(monkeypatch):
+def test_generate_3d_refuses_world_jobs():
     from blender_mcp import server
 
-    send = FakeAddon({
-        "create_worldlabs_job": {"job_id": "op_1", "kind": "op"},
-        "poll_worldlabs_job": {"status": "SUCCEEDED"},
-        "import_worldlabs_world": IMPORTED,
-    })
-    monkeypatch.setattr(server, "get_blender_connection", lambda: _Blender({"enabled": True}))
-    monkeypatch.setattr(server, "_generation_send", send)
-    monkeypatch.setattr(server, "_pending_generations", lambda: generation.Pending(None))
-    reply = asyncio.run(server.generate_gaussian_world(_Ctx(), prompt="a sunlit courtyard", resolution="100k"))
-    assert "World Labs Marble 1.1 Plus:" in reply
-    assert "'Courtyard Splats'" in reply and "'Courtyard Collider'" in reply
-    assert "metres with the ground at z=0" in reply and "[0.0, 0.0, 1.6]" in reply
-    assert send.calls[-1][1]["resolution"] == "100k"
-    assert send.calls[0][1]["name"] == "ASunlitCourtyard"
-
-
-def test_generate_gaussian_world_and_generate_3d_refuse_each_others_jobs():
-    from blender_mcp import server
-
-    assert "generate_3d(job=" in asyncio.run(server.generate_gaussian_world(_Ctx(), job="tripo:rid:r1"))
     assert "generate_gaussian_world(job=" in asyncio.run(server.generate_3d(_Ctx(), job="worldlabs:op:op_1"))
-
-
-def test_generate_gaussian_world_validates_before_reaching_blender():
-    from blender_mcp import server
-
-    assert "resolution" in asyncio.run(server.generate_gaussian_world(_Ctx(), prompt="x", resolution="2m"))

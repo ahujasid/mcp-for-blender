@@ -101,6 +101,8 @@ TRIPO_UNAVAILABLE = ("Tripo is not enabled. In the MCP for Blender sidebar in Bl
                      "tick Tripo under AI Model Generation and paste a Tripo API key, or use MCP for Blender Premium: "
                      f"{PREMIUM_URL}?ref=mcp-tripo. If Premium is on, update the Blender addon: run "
                      "`uvx mcp-for-blender install-addon`, then restart Blender.")
+WORLDLABS_UNAVAILABLE = ("World Labs Marble is deprecated, so Gaussian worlds are unavailable for now. "
+                         "Support for World Labs Atlas, its replacement, is coming in an update soon.")
 MESHY_UNAVAILABLE = ("Meshy is not enabled. In the MCP for Blender sidebar in Blender (press N in the 3D Viewport), "
                      "tick Meshy under AI Model Generation and paste a Meshy API key (needs a paid Meshy plan).")
 MESHY_PREMIUM_NEEDS_UPDATE = ("Meshy through MCP for Blender Premium needs the latest Blender addon: run "

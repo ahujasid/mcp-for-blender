@@ -126,7 +126,11 @@ TRIPO_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part 
 TRIPO_TIMEOUT = (10, 60)
 
 # World Labs Marble: whole worlds as Gaussian splats, which Blender imports
-# from 5.3 on. Sidebar model id -> label; the id is what the request sends.
+# from 5.3 on. World Labs is shutting Marble down for Atlas, so worlds are off
+# until the Atlas update; the Marble code below stays for it to build on.
+# Sidebar model id -> label; the id is what the request sends.
+WORLDLABS_UNAVAILABLE = ("World Labs Marble is deprecated, so Gaussian worlds are unavailable for now. "
+                         "Support for World Labs Atlas, its replacement, is coming in an update soon.")
 WORLDLABS_API_BASE = "https://api.worldlabs.ai/marble/v1"
 WORLDLABS_DEFAULT_MODEL = "marble-1.1-plus"
 WORLDLABS_MODELS = {
@@ -1927,15 +1931,7 @@ class BlenderMCPServer:
                 "import_generated_asset_meshy": self.import_generated_asset_meshy,
             })
 
-        # World Labs likewise, through Premium or on the user's own key.
-        if addon_setting("use_worldlabs", False) and premium_active():
-            handlers.update(premium_worldlabs_handlers())
-        elif addon_setting("use_worldlabs", False):
-            handlers.update({
-                "create_worldlabs_job": self.create_worldlabs_job,
-                "poll_worldlabs_job": self.poll_worldlabs_job,
-                "import_worldlabs_world": self.import_worldlabs_world,
-            })
+        # World Labs registers no commands until the Atlas update (WORLDLABS_UNAVAILABLE).
 
         # RenderBoy renders on the person's own RenderBoy account, never through Premium.
         if renderboy_enabled():
@@ -5950,6 +5946,10 @@ class BlenderMCPServer:
     #region World Labs
     def get_worldlabs_status(self):
         """Get the current status of World Labs integration."""
+        return {"enabled": False, "message": WORLDLABS_UNAVAILABLE}
+
+    def _get_marble_status(self):
+        """The Marble status, kept for the Atlas update to rework."""
         enabled = addon_setting("use_worldlabs", False)
         if not worldlabs_supported():
             return {"enabled": False, "message": worldlabs_needs_blender()}
@@ -6902,8 +6902,7 @@ def premium_enabled_generators():
         if not premium_active():
             return []
         return [name for name, (_label, prop) in PREMIUM_INTEGRATIONS.items()
-                if name not in PREMIUM_MEDIA_MODELS and addon_setting(prop, False)
-                and (name != "worldlabs" or worldlabs_supported())]
+                if name not in PREMIUM_MEDIA_MODELS and name != "worldlabs" and addon_setting(prop, False)]
     except Exception:
         return []
 
@@ -9833,9 +9832,6 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.prop(self, "meshy_api_key", text="Meshy API Key")
             col.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
             col.separator()
-            col.prop(self, "worldlabs_api_key", text="World Labs API Key")
-            col.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
-            col.separator()
             col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
@@ -9981,24 +9977,11 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         # Gaussian worlds
         layout.separator()
         layout.label(text="Gaussian Worlds", icon='WORLD')
-        if not worldlabs_supported():
-            # Splats need Blender 5.3, so show the option but don't offer it.
-            box = layout.box()
-            row = box.row()
-            row.enabled = False
-            if prefs is not None:
-                row.prop(prefs, "use_worldlabs", text="")
-            row.label(text="World Labs", icon='WORLD')
-            box.label(text="Needs Blender 5.3 or newer", icon='INFO')
-        else:
-            sub = self._integration_header(layout, prefs, "use_worldlabs", "World Labs", 'WORLD')
-            if sub and premium:
-                sub.label(text=premium_cost_label("worldlabs"))
-            elif sub:
-                col = sub.column(align=True)
-                col.prop(prefs, "worldlabs_model", text="Model")
-                col.prop(prefs, "worldlabs_api_key", text="API Key")
-                sub.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
+        box = layout.box()
+        row = box.row()
+        row.enabled = False
+        row.label(text="World Labs Atlas", icon='WORLD')
+        row.label(text="Coming soon")
 
         # Images and video, saved as files
         layout.separator()
