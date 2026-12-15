@@ -199,12 +199,12 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 | **Material control** | Apply and modify materials and colors |
 | **Visual verification** | Multi-angle, camera, wireframe, X-ray and animation-strip views, plus renders, so the AI checks its own work |
 | **Code execution** | The AI writes Blender Python directly |
-| **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D (Gaussian-splat worlds via World Labs Atlas coming soon) |
+| **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs Atlas |
 | **Images & video** | Images with Nano Banana, and the camera's animation turned into a realistic video with MiniMax H3, saved as files |
 
 ## Premium
 
-Generate AI 3D models (Meshy, Hunyuan3D, Tripo, Hyper3D Rodin), images (Nano Banana) and videos from your Blender blockouts (H3) straight from Blender without bringing your own API keys. [More details](https://www.mcp-for-blender.com/premium?ref=readme)
+Generate AI 3D models (Meshy, Hunyuan3D, Tripo, Hyper3D Rodin), World Labs Atlas worlds, images (Nano Banana) and videos from your Blender blockouts (H3) straight from Blender without bringing your own API keys. [More details](https://www.mcp-for-blender.com/premium?ref=readme)
 
 ## Components
 
@@ -669,7 +669,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `look` | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
 | `get_scene_info` | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
 | `generate_3d` | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
-| `generate_gaussian_world` | Unavailable for now: World Labs Marble is deprecated, and World Labs Atlas support is coming soon |
+| `generate_gaussian_world` | Generate a whole explorable environment with World Labs Atlas and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
 | `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev/?ref=mcp-for-blender), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
@@ -715,9 +715,17 @@ On your own key, ask for a character "in an A-pose" or "in a T-pose" and Meshy g
 
 #### World Labs
 
-World Labs is shutting down Marble, which made `generate_gaussian_world`'s Gaussian-splat worlds,
-so the tool is unavailable for now. Support for [World Labs Atlas](https://atlas.worldlabs.ai/),
-its replacement, is coming in an update soon.
+[World Labs Atlas](https://atlas.worldlabs.ai/) generates a whole explorable world from a text prompt or
+an image. The add-on poses the image, has Atlas generate views around the scene in three rounds, and
+reconstructs Gaussian splats from all of them, which arrive with the ground at z=0 in roughly metres.
+It needs Blender 5.3 or newer, which imports and renders splats; on older versions the option is greyed out.
+`quality="standard"` (the default) makes a draft world in about 3 minutes; `"high"` refines it, which
+takes 20 to 40 minutes and costs more.
+It runs through [Premium](#premium) with no key, or on your own World Labs Atlas API key.
+[Get an Atlas API key](https://atlas.worldlabs.ai/developers) with the tasks, operations and assets
+permissions; an admin must set the account's region in the Atlas web app first. Marble keys don't work.
+Tick **World Labs Atlas** under **Gaussian Worlds** in the sidebar and paste the key.
+On your own key, a folder of up to 4 photos of the same place, taken from different spots, makes one world.
 
 #### Images and video (fal.ai)
 
@@ -871,6 +879,7 @@ You can store these values there so they survive Blender restarts:
 - Hunyuan3D API URL
 - Meshy API Key
 - Tripo API Key
+- World Labs Atlas API Key
 - fal.ai API Key (images and video)
 - RenderBoy token (set for you by **Connect RenderBoy**)
 
@@ -886,6 +895,7 @@ For headless setups or CI, credentials can also be injected by environment varia
 | `BLENDERMCP_HUNYUAN3D_API_URL` |
 | `BLENDERMCP_MESHY_API_KEY` |
 | `BLENDERMCP_TRIPO_API_KEY` |
+| `BLENDERMCP_WORLDLABS_API_KEY` |
 | `BLENDERMCP_FAL_API_KEY` |
 | `BLENDERMCP_RENDERBOY_TOKEN` |
 

@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 20
+ADDON_PROTOCOL_VERSION = 21
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -125,28 +125,38 @@ TRIPO_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image
 TRIPO_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 TRIPO_TIMEOUT = (10, 60)
 
-# World Labs Marble: whole worlds as Gaussian splats, which Blender imports
-# from 5.3 on. World Labs is shutting Marble down for Atlas, so worlds are off
-# until the Atlas update; the Marble code below stays for it to build on.
-# Sidebar model id -> label; the id is what the request sends.
-WORLDLABS_UNAVAILABLE = ("World Labs Marble is deprecated, so Gaussian worlds are unavailable for now. "
-                         "Support for World Labs Atlas, its replacement, is coming in an update soon.")
-WORLDLABS_API_BASE = "https://api.worldlabs.ai/marble/v1"
-WORLDLABS_DEFAULT_MODEL = "marble-1.1-plus"
-WORLDLABS_MODELS = {
-    "marble-1.1-plus": "Marble 1.1 Plus",
-    "marble-1.1": "Marble 1.1",
-}
-# Premium's model; the Premium server decides, this only names it in replies.
-WORLDLABS_PREMIUM_MODEL = "marble-1.1"
-WORLDLABS_KEY_URL = "https://platform.worldlabs.ai/api-keys"
+# World Labs Atlas: whole worlds as Gaussian splats, which Blender imports
+# from 5.3 on. Atlas has no one-call world, so a job is a chain of tasks: an
+# image from the prompt (for text), its camera and depth, three rounds of
+# views around the scene, then splats reconstructed from every view.
+WORLDLABS_API_BASE = "https://api.atlas.worldlabs.ai/api/v2"
+WORLDLABS_KEY_URL = "https://atlas.worldlabs.ai/developers"
 WORLDLABS_MIN_BLENDER = (5, 3, 0)
-WORLDLABS_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # World Labs' limit for inline images
+WORLDLABS_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # Atlas's limit for inline images
 WORLDLABS_MAX_IMAGES = 4
 WORLDLABS_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
-WORLDLABS_RESOLUTIONS = ("100k", "500k", "full_res")
 WORLDLABS_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 WORLDLABS_TIMEOUT = (10, 60)
+# quality -> Atlas's splat mode: a draft (about a minute) or refined (15 to 30).
+WORLDLABS_QUALITIES = {"standard": "draft", "high": "refined"}
+# The grids Atlas generates on (width, height); every frame of a world shares one.
+WORLDLABS_GRIDS = ((1280, 720), (960, 720), (528, 704), (720, 1280))
+# Where each round's cameras go, as (right, forward, degrees turned left) from
+# the source camera, in units of its distance to what the image shows. Taken
+# from World Labs' worked example (a studio seen from its doorway): step into
+# the scene, look back from the far side, then fill what those left thin.
+WORLDLABS_ROUNDS = (
+    ((-0.39, 0.59, -60), (0.35, 0.59, 60), (-0.30, 0.98, -35)),
+    ((0.00, 1.42, 180), (-0.47, 1.28, -130), (0.30, 1.01, 140)),
+    ((-0.51, 0.81, -110), (0.14, 1.18, 160), (-0.17, 0.10, -20), (0.41, 0.78, 100)),
+)
+# An open scene's centroid is far away (a lake's far shore); stepping that far
+# makes the model invent a different place, so steps stop growing here.
+WORLDLABS_MAX_STEP = 8.0
+# Context frames per atlasGenerate request that still get depth in one step.
+WORLDLABS_MAX_CONTEXT = 11
+# A task Atlas had no capacity for is retried this many times.
+WORLDLABS_THROTTLE_RETRIES = 3
 
 # Images (Nano Banana) and videos (MiniMax H3 Max) on fal, for generate_image and
 # generate_video. Results are saved as files, never imported. Sidebar model id ->
@@ -1524,12 +1534,6 @@ class BlenderMCPServer:
             "BLENDERMCP_WORLDLABS_API_KEY",
         )
 
-    def _resolve_worldlabs_model(self):
-        """The sidebar's model. One no longer offered (the draft model, kept
-        from an older version) falls back to the default."""
-        model = addon_setting("worldlabs_model", WORLDLABS_DEFAULT_MODEL)
-        return (model if model in WORLDLABS_MODELS else WORLDLABS_DEFAULT_MODEL), None
-
     def _get_fal_api_key(self):
         return self._get_config_value(
             "fal_api_key",
@@ -1931,7 +1935,15 @@ class BlenderMCPServer:
                 "import_generated_asset_meshy": self.import_generated_asset_meshy,
             })
 
-        # World Labs registers no commands until the Atlas update (WORLDLABS_UNAVAILABLE).
+        # World Labs likewise, through Premium or on the user's own key.
+        if addon_setting("use_worldlabs", False) and premium_active():
+            handlers.update(premium_worldlabs_handlers())
+        elif addon_setting("use_worldlabs", False):
+            handlers.update({
+                "create_worldlabs_job": self.create_worldlabs_job,
+                "poll_worldlabs_job": self.poll_worldlabs_job,
+                "import_worldlabs_world": self.import_worldlabs_world,
+            })
 
         # RenderBoy renders on the person's own RenderBoy account, never through Premium.
         if renderboy_enabled():
@@ -5946,10 +5958,6 @@ class BlenderMCPServer:
     #region World Labs
     def get_worldlabs_status(self):
         """Get the current status of World Labs integration."""
-        return {"enabled": False, "message": WORLDLABS_UNAVAILABLE}
-
-    def _get_marble_status(self):
-        """The Marble status, kept for the Atlas update to rework."""
         enabled = addon_setting("use_worldlabs", False)
         if not worldlabs_supported():
             return {"enabled": False, "message": worldlabs_needs_blender()}
@@ -5960,128 +5968,160 @@ class BlenderMCPServer:
                 "enabled": False,
                 "message": """World Labs integration is currently disabled. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
-                            2. Under Gaussian Worlds, check World Labs
-                            3. Choose a model and fill in the API Key (from platform.worldlabs.ai)""",
+                            2. Under Gaussian Worlds, check World Labs Atlas
+                            3. Fill in the API Key (from atlas.worldlabs.ai/developers)""",
             }
         if not self._get_worldlabs_api_key():
             return {
                 "enabled": False,
                 "message": """World Labs integration is currently enabled, but the API key is not given. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
-                            2. Under Gaussian Worlds, keep World Labs checked
-                            3. Fill in the API Key (from platform.worldlabs.ai)""",
+                            2. Under Gaussian Worlds, keep World Labs Atlas checked
+                            3. Fill in the API Key (from atlas.worldlabs.ai/developers)""",
             }
-        model, error = self._resolve_worldlabs_model()
-        if error:
-            return {"enabled": False, "message": error["error"]}
-        choices = ", ".join(f"{label} ({ident})" for ident, label in WORLDLABS_MODELS.items())
         return {
             "enabled": True,
-            "model": model,
-            "message": (
-                f"World Labs integration is enabled and ready to use. Model: {WORLDLABS_MODELS[model]}. "
-                f"Sidebar choices: {choices}."
-            ),
+            "message": ("World Labs Atlas is enabled and ready to use. quality=\"standard\" makes a draft world "
+                        "in about 3 minutes; \"high\" refines it, which takes 20 to 40 minutes."),
         }
 
-    def _worldlabs_request(self, method, path, body=None):
-        """(payload, None) on success, else (None, {"error": readable message}).
-        Messages come from fixed text or World Labs' reply, never the request,
-        so the key can't leak into them."""
+    def _worldlabs_request(self, method, path, body=None, idempotency_key=None):
+        """(payload, None) on success, else (None, {"error", "retry"}): retry
+        is true when the same request may succeed later (rate limits, outages,
+        a lost connection). Messages come from fixed text or Atlas's reply,
+        never the request, so the key can't leak into them."""
         api_key = self._get_worldlabs_api_key()
         if not api_key:
-            return None, {"error": "World Labs API key is not given"}
+            return None, {"error": "World Labs API key is not given", "retry": False}
         headers = {**WORLDLABS_HEADERS, "WLT-Api-Key": api_key}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         try:
             response = requests.request(method, f"{WORLDLABS_API_BASE}{path}", headers=headers, json=body,
                                         timeout=WORLDLABS_TIMEOUT)
         except Exception:
-            return None, {"error": "World Labs request failed. Check the internet connection and try again"}
+            return None, {"error": "World Labs request failed. Check the internet connection", "retry": True}
         try:
             payload = response.json()
         except Exception:
             payload = None
         if response.ok and isinstance(payload, dict):
             return payload, None
-        if response.status_code == 401:
-            return None, {"error": "World Labs rejected the API key"}
-        if response.status_code == 404:
-            return None, {"error": "World Labs has no such generation; it may have expired"}
-        fallback = {
-            402: ("Out of World Labs API credits. Add some at platform.worldlabs.ai/billing "
-                  "(Marble app credits don't count)"),
-            429: "World Labs rate limit hit, wait a minute and retry",
-        }.get(response.status_code, f"World Labs request failed with status {response.status_code}")
-        detail = payload.get("detail") if isinstance(payload, dict) else None
-        return None, {"error": detail if isinstance(detail, str) and detail else fallback}
+        return None, worldlabs_http_error(response.status_code, payload)
 
-    def create_worldlabs_job(self, text_prompt=None, image=None, name=None, **_unused):
-        """Start a World Labs world from text, an image or a folder of images,
-        with the sidebar's model."""
+    def create_worldlabs_job(self, text_prompt=None, image=None, name=None, quality="standard", **_unused):
+        """Start a World Labs Atlas world from text, an image or a folder of
+        photos of one place. Submits the first task; polling runs the rest."""
         if not worldlabs_supported():
             return {"error": worldlabs_needs_blender()}
         text_prompt = (text_prompt or "").strip()
         image = (image or "").strip()
         if bool(text_prompt) == bool(image):
             return {"error": "Provide either a text prompt or an image, not both"}
-        model, _error = self._resolve_worldlabs_model()
-        try:
-            world_prompt = worldlabs_world_prompt(text_prompt, image)
-        except (OSError, ValueError) as e:
-            return {"error": str(e)}
-        body = {"model": model, "world_prompt": world_prompt}
-        if name:
-            body["display_name"] = str(name)[:64]
-        data, error = self._worldlabs_request("POST", "/worlds:generate", body)
+        if quality not in WORLDLABS_QUALITIES:
+            return {"error": "quality must be 'standard' or 'high'"}
+        if not self._get_worldlabs_api_key():
+            return {"error": "World Labs API key is not given"}
+        job = {"id": "atl_" + uuid.uuid4().hex, "quality": quality, "created": time.time(), "throttled": 0}
+        if text_prompt:
+            job.update(stage="image", prompt=text_prompt, grid=list(WORLDLABS_GRIDS[0]))
+        else:
+            try:
+                images = worldlabs_images(image)
+            except Exception as e:
+                return {"error": str(e)}
+            job.update(stage="pose", grid=list(worldlabs_grid(*images[0][1])))
+            job["images"] = [{"base64": base64.b64encode(data).decode("ascii")} for data, _size in images]
+        error = self._worldlabs_submit(job)
         if error:
             return error
-        if not data.get("operation_id"):
-            return {"error": "World Labs response did not include an operation id"}
-        return {"job_id": data["operation_id"], "kind": "op", "model": model}
+        job.pop("images", None)  # posed now; Atlas keeps them as assets
+        worldlabs_save_job(job)
+        return {"job_id": job["id"], "kind": "atl", "quality": quality}
 
-    def _worldlabs_operation(self, job_id):
-        return self._worldlabs_request("GET", f"/operations/{quote(str(job_id), safe='')}")
+    def _worldlabs_submit(self, job):
+        """Submit the task for the job's stage and record its operation. The
+        idempotency key is the job and stage, so a submission repeated after a
+        lost reply returns the same operation instead of paying again."""
+        task, body = worldlabs_stage_request(job)
+        key = f"{job['id']}:{job['stage']}:{job.get('round', 0)}:{job.get('throttled', 0)}"
+        data, error = self._worldlabs_request("POST", f"/tasks:{task}", body, idempotency_key=key)
+        if error:
+            return error
+        if not data.get("id"):
+            return {"error": "World Labs response did not include an operation id", "retry": False}
+        job["operation"] = data["id"]
+        return None
 
     def poll_worldlabs_job(self, job_id=None, kind=None):
-        """Query one World Labs generation. Does not wait; the MCP client polls again."""
+        """Advance one World Labs world by at most one task. Does not wait; the
+        MCP client polls again."""
         if not job_id:
             return {"error": "job_id is required"}
         if kind == "prm":
             return {"error": "This World Labs generation was started through Premium. Switch Generation Source "
                              "back to Premium in the add-on preferences to finish it."}
-        data, error = self._worldlabs_operation(job_id)
+        job = worldlabs_load_job(job_id)
+        if job is None:
+            return {"status": "FAILED", "error": "This world's progress isn't on this computer (it may be from an "
+                                                 "older version, or the cache was cleared). Generate it again."}
+        if job["stage"] == "done":
+            return {"status": "SUCCEEDED"}
+        progress = worldlabs_progress(job)
+        operation, error = self._worldlabs_request("GET", f"/operations/{quote(job['operation'], safe='')}")
         if error:
-            return error
-        return worldlabs_operation_status(data)
+            if error.get("retry"):
+                return {"status": "IN_PROGRESS", "progress": progress}
+            return {"status": "FAILED", "error": error["error"]}
+        if not operation.get("done"):
+            return {"status": "IN_PROGRESS", "progress": progress}
+        if operation.get("error"):
+            reason, message = worldlabs_operation_error(operation["error"])
+            if reason == "THROTTLED" and job.get("throttled", 0) < WORLDLABS_THROTTLE_RETRIES:
+                job["throttled"] = job.get("throttled", 0) + 1
+                error = self._worldlabs_submit(job)
+                if error and not error.get("retry"):
+                    return {"status": "FAILED", "error": error["error"]}
+                if not error:
+                    worldlabs_save_job(job)
+                return {"status": "IN_PROGRESS", "progress": progress + " (World Labs was busy, retrying)"}
+            return {"status": "FAILED", "error": message}
+        try:
+            finished = worldlabs_take_result(job, operation.get("response") or {})
+        except (KeyError, IndexError, TypeError, ValueError):
+            return {"status": "FAILED", "error": f"World Labs returned an unexpected result while {progress.lower()}"}
+        if finished:
+            worldlabs_save_job(job)
+            return {"status": "SUCCEEDED"}
+        error = self._worldlabs_submit(job)
+        if error:
+            # Nothing is saved, so the next poll takes the same result and
+            # submits again under the same idempotency key.
+            if error.get("retry"):
+                return {"status": "IN_PROGRESS", "progress": progress}
+            return {"status": "FAILED", "error": error["error"]}
+        worldlabs_save_job(job)
+        return {"status": "IN_PROGRESS", "progress": worldlabs_progress(job)}
 
-    def import_worldlabs_world(self, name, job_id=None, kind=None, resolution="500k"):
+    def import_worldlabs_world(self, name, job_id=None, kind=None, **_unused):
         """Download a finished World Labs world and build it in the scene."""
         if not job_id:
             return {"succeed": False, "error": "job_id is required"}
-        data, error = self._worldlabs_operation(job_id)
-        if error:
-            return {"succeed": False, **error}
-        world = data.get("response") if data.get("done") and not data.get("error") else None
-        if not isinstance(world, dict):
+        job = worldlabs_load_job(job_id)
+        if job is None or job.get("stage") != "done":
             return {"succeed": False, "error": "The world isn't finished yet. Poll until SUCCEEDED, then import."}
-        assets = world.get("assets") or {}
-        splats = assets.get("splats") or {}
-        urls = splats.get("spz_urls") or {}
-        resolution = resolution if resolution in WORLDLABS_RESOLUTIONS else "500k"
-        url = urls.get(resolution) or urls.get("500k") or next((u for u in urls.values() if u), None)
-        if not url:
-            return {"succeed": False, "error": "World Labs returned no splat file for this world"}
-        if not urls.get(resolution):
-            resolution = next(res for res, u in urls.items() if u == url)
-        result = import_world_assets(
-            name, url, resolution, splats.get("semantics_metadata"),
-            (assets.get("mesh") or {}).get("collider_mesh_url"),
-            (assets.get("imagery") or {}).get("pano_url"),
-        )
-        if result.get("succeed") and world.get("model"):
-            result["model"] = WORLDLABS_MODELS.get(world["model"], world["model"])
-        return result
+        splat = job["splat"]
+        url = splat.get("url")
+        if time.time() - job.get("finished", 0) > 20 * 3600 or not url:
+            # Atlas's download links last 24 hours; the asset stays.
+            data, error = self._worldlabs_request("POST", f"/assets/{quote(splat['assetId'], safe='')}:createReadUrl", {})
+            if error:
+                return {"succeed": False, "error": error["error"]}
+            url = data.get("readUrl") or data.get("url")
+        return import_world_assets(name, url, job.get("source_camera"), job["quality"])
     #endregion
+
+    #region Images and video    #endregion
 
     #region Images and video
     def get_media_status(self):
@@ -6565,58 +6605,261 @@ def worldlabs_needs_blender():
             f"{bpy.app.version_string}.")
 
 
-def _image_extension(data):
-    if data.startswith(b"\x89PNG"):
-        return "png"
-    if data[:4] == b"RIFF":
-        return "webp"
-    return "jpg"
+def _image_dimensions(data):
+    """(width, height) of PNG, JPEG or WebP bytes, read from the header."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if chunk == b"VP8 " and len(data) >= 30:
+            return (int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF)
+        if chunk == b"VP8L" and len(data) >= 25:
+            bits = int.from_bytes(data[21:25], "little")
+            return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+    if data.startswith(b"\xff\xd8"):
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            length = int.from_bytes(data[i + 2:i + 4], "big")
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+            i += 2 + length
+    return None
 
 
-def _worldlabs_content(image):
-    """One image as World Labs content: a URL as given, since World Labs
-    fetches it itself, or a local file inline."""
+def worldlabs_grid(width, height):
+    """The Atlas grid closest in shape to an image."""
+    aspect = width / height if width and height else 16 / 9
+    return min(WORLDLABS_GRIDS, key=lambda grid: abs(math.log(grid[0] / grid[1] / aspect)))
+
+
+def _worldlabs_image(data, where):
+    if len(data) > WORLDLABS_IMAGE_MAX_BYTES:
+        raise ValueError(f"World Labs takes images up to 10 MB; {where} is larger. Use a smaller image.")
+    size = _image_dimensions(data)
+    if not size or not all(size):
+        raise ValueError(f"Couldn't read the size of {where}. Use a PNG, JPEG or WebP image.")
+    return data, size
+
+
+def worldlabs_images(image):
+    """[(bytes, (width, height))] for an image URL, a file, or a folder of up
+    to WORLDLABS_MAX_IMAGES photos of one place (posed together, so their
+    cameras share one world)."""
     if re.match(r"^https?://", image, re.IGNORECASE):
-        return {"source": "uri", "uri": image}
+        return [_worldlabs_image(_fetch_public_image(image), image)]
+    if osp.isdir(image):
+        paths = sorted(osp.join(image, name) for name in os.listdir(image)
+                       if osp.isfile(osp.join(image, name)) and name.lower().endswith(WORLDLABS_IMAGE_SUFFIXES))
+        if not paths:
+            raise ValueError(f"No PNG, JPEG or WebP images in {image}.")
+        if len(paths) > WORLDLABS_MAX_IMAGES:
+            raise ValueError(f"World Labs takes up to {WORLDLABS_MAX_IMAGES} photos; {image} has {len(paths)}.")
+        return [_worldlabs_image(_read_image_file(path), path) for path in paths]
     if not osp.isfile(image):
         raise ValueError(f"Image file not found: {image}")
-    if osp.getsize(image) > WORLDLABS_IMAGE_MAX_BYTES:
-        raise ValueError(f"World Labs takes local images up to 10 MB; {image} is larger. "
-                         "Use a smaller image or an image URL.")
-    data = _read_image_file(image)
-    return {"source": "data_base64", "data_base64": base64.b64encode(data).decode("ascii"),
-            "extension": _image_extension(data)}
+    return [_worldlabs_image(_read_image_file(image), image)]
 
 
-def worldlabs_world_prompt(text_prompt, image):
-    """The world_prompt for text, one image (a panorama is detected), or a
-    folder of up to 4 views spread evenly around the place, first at the front."""
-    if text_prompt:
-        return {"type": "text", "text_prompt": text_prompt}
-    if not osp.isdir(image):
-        return {"type": "image", "image_prompt": _worldlabs_content(image)}
-    paths = sorted(osp.join(image, name) for name in os.listdir(image)
-                   if osp.isfile(osp.join(image, name)) and name.lower().endswith(WORLDLABS_IMAGE_SUFFIXES))
-    if not paths:
-        raise ValueError(f"No PNG, JPEG or WebP images in {image}.")
-    if len(paths) > WORLDLABS_MAX_IMAGES:
-        raise ValueError(f"World Labs takes up to {WORLDLABS_MAX_IMAGES} images; {image} has {len(paths)}.")
-    return {"type": "multi-image", "multi_image_prompt": [
-        {"azimuth": round(index * 360 / len(paths)), "content": _worldlabs_content(path)}
-        for index, path in enumerate(paths)
-    ]}
+def worldlabs_http_error(status, payload):
+    """A rejected Atlas request as {"error", "retry"}."""
+    code = payload.get("code") if isinstance(payload, dict) else None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if status == 401:
+        return {"error": "World Labs rejected the API key. World Labs Atlas needs its own key from "
+                         "atlas.worldlabs.ai/developers; Marble keys don't work", "retry": False}
+    if code == "REGION_NOT_DECLARED":
+        return {"error": "World Labs refuses this key until an admin of the Atlas account sets its region "
+                         "in the Atlas web app (atlas.worldlabs.ai)", "retry": False}
+    if status == 451:
+        return {"error": "World Labs Atlas isn't offered in this account's region", "retry": False}
+    if status == 402:
+        return {"error": "Out of World Labs Atlas credits, or a spend limit was reached. Add credits or raise "
+                         "the limit at atlas.worldlabs.ai", "retry": False}
+    if status == 403 and code == "CONTENT_POLICY":
+        return {"error": "World Labs refused the image under its content policy", "retry": False}
+    if status == 403:
+        return {"error": "World Labs refused the request: the API key needs the tasks, operations and assets "
+                         "permissions", "retry": False}
+    if status in (429, 500, 502, 503, 504):
+        return {"error": "World Labs is busy right now", "retry": True}
+    if isinstance(detail, str) and detail:
+        return {"error": f"World Labs rejected the request: {detail}", "retry": False}
+    return {"error": f"World Labs request failed with status {status}", "retry": False}
 
 
-def worldlabs_operation_status(operation):
-    """A World Labs operation as {status, progress | error}."""
-    if operation.get("done"):
-        error = operation.get("error")
-        if error:
-            message = error.get("message") if isinstance(error, dict) else error
-            return {"status": "FAILED", "error": str(message or "World generation failed")}
-        return {"status": "SUCCEEDED"}
-    progress = (operation.get("metadata") or {}).get("progress") or {}
-    return {"status": "IN_PROGRESS", "progress": progress.get("description") or progress.get("status")}
+def worldlabs_operation_error(error):
+    """(reason, message) for a failed Atlas operation."""
+    if not isinstance(error, dict):
+        return None, str(error or "World generation failed")
+    reason = next((d.get("reason") for d in error.get("details") or []
+                   if isinstance(d, dict) and d.get("reason")), None)
+    if reason == "CONTENT_POLICY":
+        return reason, "World Labs declined this prompt or image under its content policy. Change it and try again."
+    if reason == "THROTTLED":
+        return reason, "World Labs had no capacity for this world. Try again in a few minutes."
+    return reason, f"World generation failed: {error.get('message') or reason or 'unknown error'}"
+
+
+# A world's progress lives in a small file per job, so polling picks up where
+# it left off after Blender restarts.
+_WORLDLABS_JOB_ID = re.compile(r"^atl_[0-9a-f]{32}$")
+
+
+def _worldlabs_jobs_dir():
+    try:
+        directory = bpy.utils.user_resource("DATAFILES", path="blendermcp_worlds", create=True)
+    except Exception:
+        directory = None
+    if not directory:
+        directory = osp.join(tempfile.gettempdir(), "blendermcp_worlds")
+        os.makedirs(directory, exist_ok=True)
+    return directory
+
+
+def worldlabs_save_job(job):
+    path = osp.join(_worldlabs_jobs_dir(), f"{job['id']}.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(job, f)
+    os.replace(path + ".tmp", path)
+
+
+def worldlabs_load_job(job_id):
+    if not _WORLDLABS_JOB_ID.match(str(job_id)):
+        return None
+    try:
+        with open(osp.join(_worldlabs_jobs_dir(), f"{job_id}.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _worldlabs_posed(frame):
+    """A frame as Atlas takes it back: image, depth and camera, by asset id."""
+    return {"imageAsset": {"assetId": frame["imageAsset"]["assetId"]},
+            "depth": {"depthAsset": {"assetId": frame["depth"]["depthAsset"]["assetId"]}},
+            "camera": frame["camera"]}
+
+
+def worldlabs_stage_request(job):
+    """(task, body) for the job's current stage. A body depends only on the
+    saved job, so a resubmission is byte-identical."""
+    stage = job["stage"]
+    if stage == "image":
+        return "atlasTextToImage", {"prompt": job["prompt"], "aspectRatio": "16:9"}
+    if stage == "pose":
+        frames = [{"imageAsset": image} for image in job["images"]]
+        return "images2PosedRGBD", {"frames": frames, "targetResolution": job["grid"]}
+    if stage == "views":
+        return "atlasGenerate", {"contextFrames": job["frames"][-WORLDLABS_MAX_CONTEXT:],
+                                 "targetCameras": job["rounds"][job["round"]], "returnDepth": True}
+    if stage == "splats":
+        return "posedImages2Splats", {"posedFrames": job["frames"],
+                                      "refine": WORLDLABS_QUALITIES[job["quality"]] == "refined"}
+    raise ValueError(f"No task for stage {stage}")
+
+
+def worldlabs_take_result(job, response):
+    """Fold a finished task's response into the job and move it to the next
+    stage. True when the world is done."""
+    stage = job["stage"]
+    job["throttled"] = 0
+    if stage == "image":
+        job["images"] = [{"assetId": response["frames"][0]["imageAsset"]["assetId"]}]
+        job["stage"] = "pose"
+    elif stage == "pose":
+        frames = response["frames"]
+        job.pop("images", None)
+        job["frames"] = [_worldlabs_posed(frame) for frame in frames]
+        job["source_camera"] = frames[0]["camera"]
+        job["rounds"] = worldlabs_rounds(frames[0]["camera"], frames[0].get("centroidWorld"))
+        job["stage"], job["round"] = "views", 0
+    elif stage == "views":
+        job["frames"].extend(_worldlabs_posed(frame) for frame in response["frames"])
+        if job["round"] + 1 < len(job["rounds"]):
+            job["round"] += 1
+        else:
+            job["stage"] = "splats"
+    elif stage == "splats":
+        refined = response.get("refinedSplats") or {}
+        count, splat = next(iter(refined.items()), (None, response.get("draftSplat")))
+        if not splat or not (splat.get("url") or splat.get("assetId")):
+            raise ValueError("no splat file")
+        job["splat"] = {"assetId": splat.get("assetId"), "url": splat.get("url"), "count": count}
+        job["stage"], job["finished"] = "done", time.time()
+        return True
+    return False
+
+
+def worldlabs_progress(job):
+    stage = job["stage"]
+    if stage == "image":
+        return "Making an image from the prompt"
+    if stage == "pose":
+        return "Estimating the camera and depth"
+    if stage == "views":
+        return f"Generating views around the scene (round {job['round'] + 1} of {len(job['rounds'])})"
+    if WORLDLABS_QUALITIES[job["quality"]] == "refined":
+        return "Refining the Gaussian splats (15 to 30 minutes)"
+    return "Building the Gaussian splats (about a minute)"
+
+
+# Camera placement, in Atlas's world: Y up, a camera looks along its own -Z,
+# quaternions are [x, y, z, w], and turning left is positive about +Y.
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _atlas_forward(quaternion):
+    x, y, z, w = quaternion
+    return (-2 * (x * z + w * y), -2 * (y * z - w * x), -(1 - 2 * (x * x + y * y)))
+
+
+def worldlabs_rounds(source_camera, centroid):
+    """The target cameras of each round of views: WORLDLABS_ROUNDS around the
+    source camera, at its height and tilt, scaled by its distance to the
+    centroid of what the image shows (capped at WORLDLABS_MAX_STEP)."""
+    position = source_camera["extrinsics"]["position"]
+    fx, fy, fz = _atlas_forward(source_camera["extrinsics"]["quaternion"])
+    yaw = math.atan2(-fx, -fz)
+    pitch = math.asin(max(-1.0, min(1.0, fy)))
+    forward = (-math.sin(yaw), -math.cos(yaw))  # (x, z)
+    right = (math.cos(yaw), -math.sin(yaw))
+    if centroid and len(centroid) >= 3:
+        step = math.hypot(centroid[0] - position[0], centroid[2] - position[2])
+    else:
+        step = 2.0
+    step = min(max(step, 0.5), WORLDLABS_MAX_STEP)
+    q_pitch = (math.sin(pitch / 2), 0.0, 0.0, math.cos(pitch / 2))
+    rounds = []
+    for spots in WORLDLABS_ROUNDS:
+        cameras = []
+        for across, ahead, turn in spots:
+            x = position[0] + (across * right[0] + ahead * forward[0]) * step
+            z = position[2] + (across * right[1] + ahead * forward[1]) * step
+            heading = yaw + math.radians(turn)
+            q_yaw = (0.0, math.sin(heading / 2), 0.0, math.cos(heading / 2))
+            cameras.append({
+                "extrinsics": {"position": [round(x, 5), round(position[1], 5), round(z, 5)],
+                               "quaternion": [round(v, 6) for v in _quat_mul(q_yaw, q_pitch)],
+                               "coordinateSystem": "rub"},
+                "intrinsics": source_camera["intrinsics"],
+            })
+        rounds.append(cameras)
+    return rounds
 
 
 def _download_world_file(url, directory, file_name):
@@ -6631,63 +6874,35 @@ def _download_world_file(url, directory, file_name):
     return path
 
 
-def _set_world_panorama(path, name):
-    """Make the panorama the background of a new world, leaving the scene's
-    old world in the file. Marble's panorama is centred on the generation
-    viewpoint's forward direction, which is +Y once the world is upright; an
-    environment image's centre faces +X, hence the turn about Z."""
-    image = bpy.data.images.load(path)
-    image.pack()
-    world = bpy.data.worlds.new(f"{name} Sky")
-    with suppress(Exception):
-        world.use_nodes = True
-    tree = world.node_tree
-    if tree is None:
-        raise ValueError("this Blender gave the new world no node tree")
-    nodes = tree.nodes
-    background = next((n for n in nodes if n.type == "BACKGROUND"), None) or nodes.new("ShaderNodeBackground")
-    output = next((n for n in nodes if n.type == "OUTPUT_WORLD"), None) or nodes.new("ShaderNodeOutputWorld")
-    coords = nodes.new("ShaderNodeTexCoord")
-    mapping = nodes.new("ShaderNodeMapping")
-    environment = nodes.new("ShaderNodeTexEnvironment")
-    environment.image = image
-    mapping.inputs["Rotation"].default_value = (0.0, 0.0, -math.pi / 2)
-    tree.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
-    tree.links.new(mapping.outputs["Vector"], environment.inputs["Vector"])
-    tree.links.new(environment.outputs["Color"], background.inputs["Color"])
-    tree.links.new(background.outputs["Background"], output.inputs["Surface"])
-    bpy.context.scene.world = world
-    return world.name
-
-
-def _world_float(value, default):
+def _splat_extent(splats):
+    """The box holding most of the splats, ignoring the stray few far away
+    (a draft scatters some hundreds of metres out): [[min], [max]]."""
     try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
+        import numpy as np
+        points = splats.data.points if hasattr(splats.data, "points") else None
+        count = len(points) if points is not None else 0
+        if count:
+            positions = np.empty(count * 3, dtype=np.float32)
+            points.foreach_get("co", positions)
+            world = np.asarray(splats.matrix_world, dtype=np.float64)
+            positions = positions.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+            lo = np.percentile(positions, 2, axis=0)
+            hi = np.percentile(positions, 98, axis=0)
+            return [[round(float(v), 3) for v in lo], [round(float(v), 3) for v in hi]]
+    except Exception:
+        pass
+    return BlenderMCPServer._get_aabb(splats)
 
 
-def import_world_assets(name, splats_url, resolution, semantics=None, collider_url=None, pano_url=None):
-    """Build a World Labs world in the scene: an empty named `name` parenting
-    the splats and a hidden collision mesh, with the panorama as a new world
-    background.
+def import_world_assets(name, splats_url, source_camera=None, quality="standard"):
+    """Build a World Labs Atlas world in the scene: an empty named `name`
+    parenting the splats.
 
-    Marble files are in raw OpenCV axes (x right, y down, z forward), and
-    Blender's SPZ and glTF importers both read them as Y-up, so each part
-    turns 180 degrees about X as well. World Labs' scale factor and ground
-    offset then put it in metres with the ground at z=0 and the generation
-    viewpoint at (0, 0, offset)."""
+    Blender's SPZ importer turns Atlas's Y-up axes into Blender's, so the
+    splats need no turn: the ground is at z=0 and units are roughly metres
+    (Atlas estimates the scale)."""
     if not worldlabs_supported():
         return {"succeed": False, "error": worldlabs_needs_blender()}
-    semantics = semantics if isinstance(semantics, dict) else {}
-    scale = _world_float(semantics.get("metric_scale_factor"), 1.0)
-    scale = scale if scale > 0 else 1.0
-    ground = _world_float(semantics.get("ground_plane_offset"), 0.0)
-    upright = (mathutils.Matrix.Translation((0.0, 0.0, ground))
-               @ mathutils.Matrix.Rotation(math.pi, 4, "X")
-               @ mathutils.Matrix.Scale(scale, 4))
-    notes = []
     temp_dir = tempfile.mkdtemp(prefix="blendermcp_world_")
     try:
         splats_path = _download_world_file(splats_url, temp_dir, "splats.spz")
@@ -6716,45 +6931,25 @@ def import_world_assets(name, splats_url, resolution, semantics=None, collider_u
             break
         else:
             bpy.context.scene.collection.objects.link(root)
-
-        def place(obj):
-            basis = obj.matrix_basis.copy()
-            obj.parent = root
-            obj.matrix_parent_inverse.identity()
-            obj.matrix_basis = upright @ basis
-
-        place(splats)
-        collider = None
-        if collider_url:
-            try:
-                collider = _import_mesh_file(_download_world_file(collider_url, temp_dir, "collider.glb"), "glb",
-                                             f"{name} Collider")
-                place(collider)
-                collider.display_type = "WIRE"
-                collider.hide_render = True
-                collider.hide_set(True)
-            except Exception as e:
-                notes.append(f"The collision mesh couldn't be imported ({e}).")
-        background = None
-        if pano_url:
-            try:
-                background = _set_world_panorama(_download_world_file(pano_url, temp_dir, "panorama"), name)
-            except Exception as e:
-                notes.append(f"The panorama couldn't be set as the background ({e}).")
+        basis = splats.matrix_basis.copy()
+        splats.parent = root
+        splats.matrix_parent_inverse.identity()
+        splats.matrix_basis = basis
         bpy.context.view_layer.update()
+
         result = {
             "succeed": True,
             "name": root.name,
             "splats": splats.name,
-            "collider": collider.name if collider else None,
-            "background": background,
-            "resolution": resolution,
-            "metric": abs(scale - 1.0) > 1e-6,
-            "viewpoint": [0.0, 0.0, round(ground, 3)],
-            "notes": notes,
+            "quality": WORLDLABS_QUALITIES.get(quality, quality),
+            "world_bounding_box": _splat_extent(splats),
         }
-        if collider:
-            result["world_bounding_box"] = BlenderMCPServer._get_aabb(collider)
+        if source_camera:
+            # Atlas (x, y, z) is Blender (x, -z, y).
+            x, y, z = source_camera["extrinsics"]["position"]
+            fx, fy, fz = _atlas_forward(source_camera["extrinsics"]["quaternion"])
+            result["viewpoint"] = [round(x, 3), round(-z, 3), round(y, 3)]
+            result["view_direction"] = [round(fx, 3), round(-fz, 3), round(fy, 3)]
         return result
     except Exception as e:
         return {"succeed": False, "error": f"Failed to import the World Labs world: {e}"}
@@ -6790,7 +6985,7 @@ PREMIUM_ERROR_MESSAGES = {
 
 # The server's model name for each generator.
 PREMIUM_SERVER_MODELS = {"meshy": "meshy", "hyper3d": "rodin", "hunyuan3d": "hunyuan", "tripo": "tripo",
-                         "worldlabs": "worldlabs"}
+                         "worldlabs": "atlas"}
 
 # The preference checkboxes that turn each generator on, in both modes.
 PREMIUM_INTEGRATIONS = {
@@ -6902,7 +7097,8 @@ def premium_enabled_generators():
         if not premium_active():
             return []
         return [name for name, (_label, prop) in PREMIUM_INTEGRATIONS.items()
-                if name not in PREMIUM_MEDIA_MODELS and name != "worldlabs" and addon_setting(prop, False)]
+                if name not in PREMIUM_MEDIA_MODELS and addon_setting(prop, False)
+                and (name != "worldlabs" or worldlabs_supported())]
     except Exception:
         return []
 
@@ -7130,7 +7326,9 @@ def premium_integration_status(integration, enabled):
         "tripo": "Mode: PREMIUM. From an image, Tripo is high quality only. " + quality,
         "meshy": ("Mode: PREMIUM. Meshy uses its latest model at standard quality. Models arrive at "
                   "real-world size with their origin at the bottom."),
-        "worldlabs": "Mode: PREMIUM. Every world is Marble 1.1. One image or a text prompt per world.",
+        "worldlabs": ("Mode: PREMIUM. World Labs Atlas, from one image or a text prompt per world. "
+                      "quality=\"standard\" makes a draft world in about 3 minutes; \"high\" refines it, "
+                      "which takes 20 to 40 minutes."),
     }[integration]
     costs = premium_costs(PREMIUM_SERVER_MODELS[integration])
     if costs:
@@ -7212,7 +7410,7 @@ def _premium_mime(suffix):
     return {"jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(suffix, "image/png")
 
 
-def premium_create_job(model, quality="standard", text_prompt=None, image=None, bbox_condition=None):
+def premium_create_job(model, quality="standard", text_prompt=None, image=None, bbox_condition=None, extra=None):
     if bool(text_prompt) == bool(image):
         return {"error": "Give exactly one of a text prompt or an image."}
     if text_prompt and len(text_prompt) > 1024:
@@ -7233,6 +7431,7 @@ def premium_create_job(model, quality="standard", text_prompt=None, image=None, 
         payload.update(image_fields)
     if bbox_condition:
         payload["bbox_condition"] = bbox_condition
+    payload.update(extra or {})
     result = premium_request("POST", "/jobs", payload)
     if result.get("code") == "NETWORK_ERROR":
         # The first attempt may have reached the server; the same
@@ -7365,22 +7564,40 @@ def premium_meshy_handlers():
 
 
 # World Labs: the same {status, progress | error} replies as on the user's own
-# key. The Premium server lists the world's files, each splat file with the
-# world's scale metadata, and "prm" tells these jobs apart.
+# key. The Premium server runs the whole Atlas chain and lists the world's
+# splat file with the source camera, and "prm" tells these jobs apart.
 
 _PREMIUM_WORLD_STATUS = {"succeeded": "SUCCEEDED", "failed": "FAILED"}
 
 
-def premium_create_worldlabs_job(text_prompt=None, image=None, name=None, **_unused):
+def premium_create_worldlabs_job(text_prompt=None, image=None, name=None, quality="standard", **_unused):
     if not worldlabs_supported():
         return {"error": worldlabs_needs_blender()}
     if image and osp.isdir(str(image)):
         return {"error": "Through Premium, World Labs takes one image, not a folder. Pass one image, or use "
-                         "your own World Labs API key for several views."}
-    result = premium_create_job("worldlabs", "high", text_prompt=text_prompt, image=image)
+                         "your own World Labs Atlas API key for several photos of one place."}
+    extra = {}
+    if image:
+        # Read here (a URL too) so the server knows the image's shape, which
+        # picks the grid every view of the world is generated on.
+        try:
+            data, (width, height) = worldlabs_images(str(image).strip())[0]
+        except Exception as e:
+            return {"error": str(e)}
+        extra["image_aspect"] = round(width / height, 4)
+        image = ("." + _image_extension(data), base64.b64encode(data).decode("ascii"))
+    result = premium_create_job("atlas", quality, text_prompt=text_prompt, image=image, extra=extra)
     if not result.get("job_id"):
         return result
     return {"job_id": result["job_id"], "kind": "prm", "message": premium_summary()}
+
+
+def _image_extension(data):
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data[:4] == b"RIFF":
+        return "webp"
+    return "jpg"
 
 
 def premium_poll_worldlabs_job(job_id=None, kind=None):
@@ -7395,12 +7612,12 @@ def premium_poll_worldlabs_job(job_id=None, kind=None):
     reply = {"status": _PREMIUM_WORLD_STATUS.get(job["status"], "IN_PROGRESS")}
     if job["status"] == "failed":
         reply["error"] = (job.get("error") or "Generation failed") + ". This attempt wasn't counted."
-    elif job.get("provider_status"):
-        reply["progress"] = job["provider_status"]
+    elif job.get("progress") or job.get("provider_status"):
+        reply["progress"] = job.get("progress") or job["provider_status"]
     return reply
 
 
-def premium_import_worldlabs(name, job_id=None, kind=None, resolution="500k"):
+def premium_import_worldlabs(name, job_id=None, kind=None, **_unused):
     if not job_id:
         return {"succeed": False, "error": "job_id is required"}
     job = _premium_job(job_id)
@@ -7409,19 +7626,12 @@ def premium_import_worldlabs(name, job_id=None, kind=None, resolution="500k"):
     files = job.get("files") or []
     if job.get("status") != "succeeded" or not files:
         return {"succeed": False, "error": "The world isn't finished yet. Poll until SUCCEEDED, then import."}
-    splats = [f for f in files if isinstance(f, dict) and f.get("role") == "splats" and f.get("url")]
-    chosen = (next((f for f in splats if f.get("resolution") == resolution), None)
-              or next((f for f in splats if f.get("resolution") == "500k"), None)
-              or (splats[0] if splats else None))
-    if not chosen:
+    splats = next((f for f in files if isinstance(f, dict) and f.get("role") == "splats" and f.get("url")), None)
+    if not splats:
         return {"succeed": False, "error": "The Premium server returned no splat file for this world"}
-    collider = next((f.get("url") for f in files if isinstance(f, dict) and f.get("role") == "collider"), None)
-    pano = next((f.get("url") for f in files if isinstance(f, dict) and f.get("role") == "panorama"), None)
-    result = import_world_assets(name, chosen["url"], chosen.get("resolution") or resolution,
-                                 chosen.get("metadata"), collider, pano)
-    if result.get("succeed"):
-        result["model"] = WORLDLABS_MODELS[WORLDLABS_PREMIUM_MODEL]
-    return result
+    metadata = splats.get("metadata") or {}
+    return import_world_assets(name, splats["url"], metadata.get("source_camera"),
+                               metadata.get("quality") or "standard")
 
 
 def premium_worldlabs_handlers():
@@ -9465,7 +9675,6 @@ HUNYUAN3D_MODE_ITEMS = [
 TRIPO_MODEL_ITEMS = [(ident, label, f"{label} model") for ident, label in TRIPO_MODELS.items()]
 MESHY_MODEL_ITEMS = [(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident])
                      for ident, label in MESHY_MODELS.items()]
-WORLDLABS_MODEL_ITEMS = [(ident, label, f"{label} model") for ident, label in WORLDLABS_MODELS.items()]
 FAL_IMAGE_MODEL_ITEMS = [(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()]
 FAL_VIDEO_RESOLUTION_ITEMS = [(res, res, f"{res}; through Premium, {credits} credits per video")
                               for res, credits in PREMIUM_VIDEO_CREDITS.items()]
@@ -9586,9 +9795,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         default=""
     )
     worldlabs_api_key: bpy.props.StringProperty(
-        name="World Labs API Key",
+        name="World Labs Atlas API Key",
         subtype="PASSWORD",
-        description="Persistent World Labs API Key",
+        description="Persistent World Labs Atlas API Key",
         default=""
     )
     fal_api_key: bpy.props.StringProperty(
@@ -9719,15 +9928,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         default=MESHY_DEFAULT_MODEL,
     )
     use_worldlabs: bpy.props.BoolProperty(
-        name="Use World Labs",
-        description="Enable World Labs world generation (needs Blender 5.3 or newer)",
+        name="Use World Labs Atlas",
+        description="Enable World Labs Atlas world generation (needs Blender 5.3 or newer)",
         default=False,
-    )
-    worldlabs_model: bpy.props.EnumProperty(
-        name="World Labs Model",
-        description="World Labs model used for each world",
-        items=WORLDLABS_MODEL_ITEMS,
-        default=WORLDLABS_DEFAULT_MODEL,
     )
     use_fal_image: bpy.props.BoolProperty(
         name="Use image generation",
@@ -9831,6 +10034,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.separator()
             col.prop(self, "meshy_api_key", text="Meshy API Key")
             col.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
+            col.separator()
+            col.prop(self, "worldlabs_api_key", text="World Labs Atlas API Key")
+            col.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
             col.separator()
             col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
@@ -9977,11 +10183,23 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         # Gaussian worlds
         layout.separator()
         layout.label(text="Gaussian Worlds", icon='WORLD')
-        box = layout.box()
-        row = box.row()
-        row.enabled = False
-        row.label(text="World Labs Atlas", icon='WORLD')
-        row.label(text="Coming soon")
+        if not worldlabs_supported():
+            # Splats need Blender 5.3, so show the option but don't offer it.
+            box = layout.box()
+            row = box.row()
+            row.enabled = False
+            if prefs is not None:
+                row.prop(prefs, "use_worldlabs", text="")
+            row.label(text="World Labs Atlas", icon='WORLD')
+            box.label(text="Needs Blender 5.3 or newer", icon='INFO')
+        else:
+            sub = self._integration_header(layout, prefs, "use_worldlabs", "World Labs Atlas", 'WORLD')
+            if sub and premium:
+                sub.label(text=premium_cost_label("atlas"))
+            elif sub:
+                col = sub.column(align=True)
+                col.prop(prefs, "worldlabs_api_key", text="API Key")
+                sub.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
 
         # Images and video, saved as files
         layout.separator()
@@ -10302,7 +10520,7 @@ _LEGACY_SWITCHES = (
 _LEGACY_SETTINGS = (
     "hyper3d_mode", "hunyuan3d_mode", "hunyuan3d_intl_pro", "hunyuan3d_guidance_scale",
     "hunyuan3d_num_inference_steps", "hunyuan3d_octree_resolution", "hunyuan3d_texture",
-    "tripo_model", "meshy_model", "worldlabs_model", "fal_image_model", "fal_video_resolution",
+    "tripo_model", "meshy_model", "fal_image_model", "fal_video_resolution",
     "port", "auto_start_server",
 )
 # Keys, and the two settings that were already preferences too, by the value
@@ -10318,7 +10536,6 @@ _LEGACY_ENUM_ITEMS = {
     "hunyuan3d_mode": HUNYUAN3D_MODE_ITEMS,
     "tripo_model": TRIPO_MODEL_ITEMS,
     "meshy_model": MESHY_MODEL_ITEMS,
-    "worldlabs_model": WORLDLABS_MODEL_ITEMS,
     "fal_image_model": FAL_IMAGE_MODEL_ITEMS,
     "fal_video_resolution": FAL_VIDEO_RESOLUTION_ITEMS,
     "tripo_domain": TRIPO_DOMAINS,

@@ -54,12 +54,13 @@ MESHY_KINDS = ("t2p", "t2r", "i2m", "prm")
 MESHY_PREMIUM_PROTOCOL = 14
 # Addons from this protocol on pass pose_mode to Meshy.
 MESHY_POSE_PROTOCOL = 15
-# World Labs job kinds: an operation on the user's own key, or a Premium job.
-WORLDLABS_KINDS = ("op", "prm")
-# Addons from this protocol on have World Labs.
-WORLDLABS_PROTOCOL = 16
-# Splat files a finished world offers, smallest first.
-WORLD_RESOLUTIONS = ("100k", "500k", "full_res")
+# World Labs job kinds: an Atlas world on the user's own key (the addon runs its
+# chain of tasks), or a Premium job.
+WORLDLABS_KINDS = ("atl", "prm")
+# Addons from this protocol on run World Labs Atlas; older ones had Marble,
+# which World Labs shut down.
+WORLDLABS_PROTOCOL = 21
+WORLD_QUALITIES = ("standard", "high")
 # Media job kinds: the model on the user's own fal key (Nano Banana Pro, Nano
 # Banana 2, H3 Max), or a Premium job.
 IMAGE_KINDS = ("nbp", "nb2", "prm")
@@ -101,8 +102,6 @@ TRIPO_UNAVAILABLE = ("Tripo is not enabled. In the MCP for Blender sidebar in Bl
                      "tick Tripo under AI Model Generation and paste a Tripo API key, or use MCP for Blender Premium: "
                      f"{PREMIUM_URL}?ref=mcp-tripo. If Premium is on, update the Blender addon: run "
                      "`uvx mcp-for-blender install-addon`, then restart Blender.")
-WORLDLABS_UNAVAILABLE = ("World Labs Marble is deprecated, so Gaussian worlds are unavailable for now. "
-                         "Support for World Labs Atlas, its replacement, is coming in an update soon.")
 MESHY_UNAVAILABLE = ("Meshy is not enabled. In the MCP for Blender sidebar in Blender (press N in the 3D Viewport), "
                      "tick Meshy under AI Model Generation and paste a Meshy API key (needs a paid Meshy plan).")
 MESHY_PREMIUM_NEEDS_UPDATE = ("Meshy through MCP for Blender Premium needs the latest Blender addon: run "
@@ -347,10 +346,11 @@ def _rodin_images(image: str) -> list:
     return images
 
 
-def submit_world(send: Send, name: str, prompt: str | None, image: str | None) -> Job:
-    """Start a World Labs world. The addon reads image files and folders itself
-    and picks the model: the sidebar's on the user's key, Marble 1.1 through Premium."""
-    result = send("create_worldlabs_job", {"text_prompt": prompt, "image": image, "name": name})
+def submit_world(send: Send, name: str, prompt: str | None, image: str | None, quality: str) -> Job:
+    """Start a World Labs Atlas world. The addon reads image files and folders
+    itself; quality picks a draft ("standard") or refined ("high") world."""
+    result = send("create_worldlabs_job", {"text_prompt": prompt, "image": image, "name": name,
+                                           "quality": quality})
     _relay(result)
     if not isinstance(result, dict) or not result.get("job_id") or result.get("kind") not in WORLDLABS_KINDS:
         raise GenerationError(f"World Labs returned no job: {result}")

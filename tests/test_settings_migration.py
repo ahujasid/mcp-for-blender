@@ -40,7 +40,6 @@ def _fresh_prefs(prefs):
     prefs.hunyuan3d_texture = False
     prefs.tripo_model = "v3.1-20260211"
     prefs.meshy_model = "meshy-7.5"
-    prefs.worldlabs_model = "marble-1.1-plus"
     prefs.fal_image_model = "nano-banana-pro"
     prefs.fal_video_resolution = "480p"
     prefs.port = 9876
@@ -151,11 +150,11 @@ def test_enum_settings_stored_as_numbers_map_to_identifiers(blender):
 
 def test_invalid_old_values_are_skipped(blender):
     _migrate(blender,
-             _Scene({"blendermcp_worldlabs_model": "marble-0.1-draft", "blendermcp_hunyuan3d_mode": 7,
+             _Scene({"blendermcp_meshy_model": "meshy-0-retired", "blendermcp_hunyuan3d_mode": 7,
                      "blendermcp_port": "9999", "blendermcp_hunyuan3d_texture": "yes"}),
              _Scene({"blendermcp_port": 9001}))
 
-    assert blender.prefs.worldlabs_model == "marble-1.1-plus"
+    assert blender.prefs.meshy_model == "meshy-7.5"
     assert blender.prefs.hunyuan3d_mode == "LOCAL_API"
     assert blender.prefs.hunyuan3d_texture is False
     # The first scene's port wasn't a number, so the next scene's is used.

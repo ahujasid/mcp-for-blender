@@ -63,6 +63,8 @@ def premium_generation_guidance(generators: Any) -> str:
     tools = []
     if names:
         tools.append(", ".join(names) + " for generate_3d")
+    if "worldlabs" in generators:
+        tools.append("World Labs Atlas for generate_gaussian_world")
     if "image" in generators:
         tools.append("Nano Banana Pro for generate_image")
     if "video" in generators:

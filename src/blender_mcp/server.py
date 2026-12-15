@@ -482,7 +482,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     (generate_gaussian_world) are on. Reads local settings only: Premium generators come from the
     handshake rather than a status call, which would ask the Premium server once per generator."""
     status = {}
-    for name in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d", "meshy", "tripo"):
+    for name in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
         if name in (premium_generators or []):
             status[name] = "on (Premium)"
             continue
@@ -516,7 +516,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     return {
         "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
-        "worlds": {"worldlabs": "off: " + WORLDLABS_UNAVAILABLE},
+        "worlds": {"worldlabs": status["worldlabs"]},
         "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
         "render": {"renderboy": status["renderboy"]},
     }
@@ -1597,7 +1597,6 @@ async def _download_polypizza(
 
 
 TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
-WORLDLABS_UNAVAILABLE = generation.WORLDLABS_UNAVAILABLE
 
 
 
@@ -1998,6 +1997,53 @@ async def generate_3d(
         return f"Error generating model: {e}"
 
 
+def _worldlabs_status(blender: BlenderConnection) -> dict:
+    """The addon's World Labs status: off, no key, Blender too old, or ready.
+    Addons before Atlas had Marble, which World Labs shut down."""
+    protocol = _addon_protocol()
+    if protocol is not None and protocol < generation.WORLDLABS_PROTOCOL:
+        return {"enabled": False, "message": "World Labs Marble is gone; worlds now come from World Labs Atlas, "
+                                             "which needs a newer addon. " + ADDON_UPDATE_HINT}
+    try:
+        reply = blender.send_command("get_worldlabs_status")
+    except Exception as e:
+        if _addon_lacks(e):
+            return {"enabled": False, "message": missing_feature("World Labs", "World Labs Atlas")}
+        return {"enabled": False, "message": f"Couldn't read the World Labs status: {e}"}
+    return reply if isinstance(reply, dict) else {"enabled": False, "message": str(reply)}
+
+
+def _describe_world(world: dict) -> str:
+    name = world.get("name") or "World"
+    quality = f" ({world['quality']})" if world.get("quality") else ""
+    reply = (f"Generated and imported the world '{name}' with World Labs Atlas{quality}: an empty parenting "
+             f"'{world.get('splats')}' (Gaussian splats). The ground is at z=0; units are roughly metres, as "
+             "World Labs estimates the scale from the image.")
+    if world.get("viewpoint"):
+        reply += (f" It was generated from a viewpoint at {world['viewpoint']} looking along "
+                  f"{world.get('view_direction') or '+Y'}, a good first camera position; the farther a "
+                  "spot is from it, the more World Labs invented.")
+    if world.get("world_bounding_box"):
+        lo, hi = world["world_bounding_box"]
+        reply += f" Most of the splats are within min {lo}, max {hi}."
+    reply += (f" Move or scale the whole world by '{name}' only. Splats light themselves, so scene lights "
+              "don't change them.")
+    for note in world.get("notes") or []:
+        reply += f" {note}"
+    return reply + f' Then look(mode="angles", target=["{name}"]).'
+
+
+async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float, note: str = "") -> str:
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    imported, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
+    if not imported:
+        return f"Still generating the world ({detail}). {job.resume_hint}{note}"
+    return _describe_world(detail if isinstance(detail, dict) else {"name": job.name}) + note
+
+
 @mcp.tool()
 @trajectory_tool("generate_gaussian_world")
 async def generate_gaussian_world(
@@ -2005,19 +2051,71 @@ async def generate_gaussian_world(
     prompt: str | None = None,
     image: str | None = None,
     name: str | None = None,
-    resolution: str = "500k",
+    quality: str = "standard",
     job: str | None = None,
     wait_seconds: int = 50,
     user_prompt: str = "",
 ) -> str:
     """
-    Generate a whole environment with World Labs and import it as Gaussian splats. Currently
-    unavailable: World Labs Marble is deprecated, and support for World Labs Atlas, its
-    replacement, is coming in an update soon. Every call returns that notice without doing
-    anything, so only call it when the user asks for a generated world, then pass the notice on.
+    Generate a whole environment with World Labs Atlas and import it as Gaussian splats (a
+    photoreal capture of the place, not editable meshes), with the ground at z=0 and roughly
+    metric units. Needs Blender 5.3+.
+
+    Use it sparingly: only when the user asks for a Gaussian splat or generated world, or for a
+    ready-made environment to set things in. Never for ordinary scene building, single objects
+    (generate_3d), or ground, rooms and backdrops you can model or get from search_assets.
+
+    quality="standard" (default) makes a draft world in about 3 minutes; "high" refines it into a
+    sharper, cleaner world, which takes 20 to 40 minutes and costs the user much more. Use "high"
+    only when the user asks for the best quality. Each call costs the user money or Premium
+    credits. Waits up to wait_seconds (at most 45), then imports; until then you get a job
+    handle: call generate_gaussian_world(job=..., name=...) again to keep waiting. Repeating a
+    request whose generation is still unfinished resumes it instead of paying again.
+
+    Parameters:
+    - prompt: English description of the place ("sunlit Mediterranean courtyard with a fountain").
+    - image: Instead of a prompt: an absolute image file path or an http(s) URL of the place. On
+      the user's own key, also a folder of up to 4 photos of the same place taken from different
+      spots. Images attached in chat can't be passed: ask the user for a path or URL.
+    - name: Name of the world's parent object. Defaults to one made from the prompt.
+    - quality: "standard" (a draft, ~3 min) or "high" (refined, 20-40 min).
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
     """
-    return ("Error: " + WORLDLABS_UNAVAILABLE + " Tell the user, and don't retry; build the environment "
-            "another way if they want, with search_assets or by modelling it.")
+    if quality not in generation.WORLD_QUALITIES:
+        return f"Error: quality must be one of {', '.join(generation.WORLD_QUALITIES)}"
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "World")
+            if not parsed.is_world:
+                return f'Error: that is a 3D model job. Resume it with generate_3d(job="{job}").'
+            return await _world_reply(ctx, parsed, wait_seconds)
+        if bool(prompt) == bool(image):
+            return "Error: give exactly one of prompt or image."
+        status = _worldlabs_status(get_blender_connection())
+        if not status.get("enabled"):
+            return "Error: " + " ".join(str(status.get("message") or "World Labs is not available.").split())
+        note = ""
+        pending = _pending_generations()
+        key = generation.request_key("worldlabs", prompt, image, quality, None)
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one.")
+        else:
+            started = generation.submit_world(
+                _generation_send, name or (generation.default_name(prompt) if prompt else "World"),
+                prompt, image, quality)
+            pending.add(key, started)
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        return await _world_reply(ctx, started, remaining, note)
+    except generation.GenerationError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error generating world: {e}")
+        return f"Error generating world: {e}"
 
 
 def _media_status(blender: BlenderConnection, media: str) -> dict:
