@@ -344,6 +344,17 @@ def test_login_expires_on_its_own_clock_and_can_be_cancelled(monkeypatch, tmp_pa
     assert login.tick() is None and login.state == "cancelled"
 
 
+def test_the_sign_in_timer_survives_opening_another_file(monkeypatch, tmp_path):
+    # A plain timer is dropped when a .blend loads, so the sign-in stopped polling
+    # and Blender never learned it was approved.
+    addon, bpy, *_ = _load_addon(monkeypatch, tmp_path)
+    registered = []
+    bpy.app.timers.is_registered = lambda *_a: False
+    bpy.app.timers.register = lambda fn, **kwargs: registered.append((fn, kwargs))
+    addon._renderboy_wake()
+    assert registered == [(addon._renderboy_timer, {"first_interval": 0.1, "persistent": True})]
+
+
 def test_login_uses_renderboys_endpoints_and_sends_the_client_id(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     sent = []

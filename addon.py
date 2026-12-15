@@ -8503,10 +8503,12 @@ def _renderboy_timer():
 
 
 def _renderboy_wake():
-    """Start the sidebar timer if it isn't running. Main thread only."""
+    """Start the sidebar timer if it isn't running. Main thread only.
+    Persistent, or opening another .blend would stop a sign-in or a render
+    download halfway, with nothing to say so."""
     try:
         if not bpy.app.timers.is_registered(_renderboy_timer):
-            bpy.app.timers.register(_renderboy_timer, first_interval=0.1)
+            bpy.app.timers.register(_renderboy_timer, first_interval=0.1, persistent=True)
     except Exception:
         pass
 
