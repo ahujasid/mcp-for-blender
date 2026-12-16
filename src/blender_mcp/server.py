@@ -588,7 +588,7 @@ async def _run_update() -> str:
     if proc.returncode == 0:
         reply["next"] = ("Tell the user what was updated. A new server runs once they restart their MCP client "
                          "(this app); a new addon loads once they restart Blender, or disable and re-enable "
-                         "'Interface: MCP for Blender' in Preferences > Add-ons and click Start MCP Server.")
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and click Connect to MCP server.")
     else:
         reply["fix"] = "Show the user the output. They can also run `uvx mcp-for-blender update` in a terminal."
     return json.dumps(reply, indent=2)
@@ -610,7 +610,7 @@ async def _update_addon_from_bundle() -> str:
         reply["fix"] = "The addon isn't installed where Blender looks for it. Run `uvx mcp-for-blender setup`."
     if updated:
         reply["next"] = ("A new addon loads once the user restarts Blender, or disables and re-enables "
-                         "'Interface: MCP for Blender' in Preferences > Add-ons and clicks Start MCP Server.")
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and clicks Connect to MCP server.")
     return json.dumps(reply, indent=2)
 
 
