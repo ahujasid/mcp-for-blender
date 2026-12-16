@@ -8879,6 +8879,17 @@ def _renderboy_submission_reply(submission):
     return reply
 
 
+def _renderboy_machine_refusal(client, body):
+    """RenderBoy's refusal of the machine or memory asked for, or None: asked
+    before the scene is packed and uploaded, so a name or size it doesn't have
+    costs no wait. Anything else that goes wrong is left to creating the job."""
+    asked = {k: body[k] for k in ("machine", "memory_gib") if k in body}
+    if not asked:
+        return None
+    _farm, error = client.request("GET", "/v1/farm", params=asked)
+    return error if error and error.get("code") in ("BAD_REQUEST", "MACHINE_NOT_AVAILABLE") else None
+
+
 def _renderboy_submit_worker(client, submission, blender, source, name, body, workdir):
     def update(**fields):
         with _renderboy_lock:
@@ -8892,6 +8903,9 @@ def _renderboy_submit_worker(client, submission, blender, source, name, body, wo
             _renderboy_account_worker(client)
 
     try:
+        error = _renderboy_machine_refusal(client, body)
+        if error:
+            return fail(error)
         prepared = osp.join(workdir, "upload", name)
         os.makedirs(osp.dirname(prepared), exist_ok=True)
         report, error = renderboy_prepare_blend(blender, source, prepared)
@@ -8936,14 +8950,14 @@ def _renderboy_blend_name():
     return name if name.lower().endswith(".blend") else name + ".blend"
 
 
-def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None, memory_gib=None,
-                     max_frame_minutes=None):
+def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None, machine=None,
+                     memory_gib=None, max_frame_minutes=None):
     """Start a render of the open scene. Saves a copy (main thread, quick), then
     a worker packs, uploads and creates the job. Answers at once with a
     submission id; renderboy_check says when it has a job id. A refusal shows
     in the panel too."""
     reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key,
-                             {"memory_gib": memory_gib, "max_frame_minutes": max_frame_minutes})
+                             {"machine": machine, "memory_gib": memory_gib, "max_frame_minutes": max_frame_minutes})
     if reply.get("error") and not reply.get("submission"):
         _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
         _renderboy_wake()
@@ -8993,8 +9007,9 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None)
     if max_spend is not None:
         # As given: RenderBoy answers a limit under its minimum with its own error.
         body["max_spend_usd"] = round(max_spend, 6)
-    # Each GPU's memory and the time limit of a frame: sent as given, and
-    # only when given, so RenderBoy's defaults and its own refusals apply.
+    # The machine, its memory and the time limit of a frame: sent as given, and
+    # only when given, so RenderBoy's defaults and its own refusals apply. Which
+    # machines and sizes there are is RenderBoy's to say: none is named here.
     for name, value in (options or {}).items():
         if value is not None and value != "":
             body[name] = value

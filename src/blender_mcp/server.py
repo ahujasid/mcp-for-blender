@@ -2495,6 +2495,7 @@ async def render_cloud(
     frames: str | None = None,
     gpus: int | None = None,
     max_spend_usd: float | None = None,
+    machine: str | None = None,
     memory_gib: int | None = None,
     max_frame_minutes: int | None = None,
     job: str | None = None,
@@ -2529,12 +2530,16 @@ async def render_cloud(
     - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
       One frame ("1") is a cheap test.
     - gpus: GPUs rendering at once. More finish sooner for about the same cost, each with its own
-      start-up; 1 is right for a test frame. Omit for RenderBoy's default, 4.
+      start-up; 1 is right for a test frame. Omit for RenderBoy's default.
     - max_spend_usd: The most the render may cost, in USD. Set one; omitted, only the user's
       credit limits it. With resume, the job's new total, what it has spent included.
-    - memory_gib: Each GPU's memory, e.g. 64 (default 32). After OUT_OF_MEMORY, render again with
-      the size its fix names; a larger size costs more per GPU hour and needs an account that has
-      added credit (else MACHINE_NOT_AVAILABLE).
+    - machine: The machine each GPU is, by RenderBoy's name for it. Omit for the default, unless the
+      user or an error's fix names one. Each has its own rate per GPU hour: renderboy.dev/pricing
+      lists them, and a name RenderBoy doesn't have is refused, before any upload, with those it has.
+    - memory_gib: The system memory of each GPU's machine, in GiB. Omit for that machine's default;
+      after OUT_OF_MEMORY, render again with what its fix names. A larger size costs more per GPU hour,
+      and one the machine doesn't have is refused with those it has. MACHINE_NOT_AVAILABLE: this account
+      can't have that machine or size now; its fix says what to do.
     - max_frame_minutes: The time limit of one frame, whole minutes 1-109 (default 60). After
       FRAME_TOO_SLOW, render again with a higher one.
     - job: A handle from an earlier call, to keep waiting for that render.
@@ -2552,8 +2557,8 @@ async def render_cloud(
         if resume and not job:
             return _render_error("BAD_REQUEST", "resume needs the job to resume.",
                                  "Pass the render's handle as job, with resume=True.")
-        if resume and (frames or memory_gib is not None):
-            return _render_error("BAD_REQUEST", "A resumed render keeps its frames and memory.",
+        if resume and (frames or machine or memory_gib is not None):
+            return _render_error("BAD_REQUEST", "A resumed render keeps its frames, machine and memory.",
                                  "Pass only max_spend_usd, gpus and max_frame_minutes with resume=True.")
         if gpus is not None and gpus < 1 and (resume or not job):
             return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
@@ -2564,7 +2569,8 @@ async def render_cloud(
             handle = job.strip()
         else:
             handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
-                                      memory_gib=memory_gib, max_frame_minutes=max_frame_minutes)
+                                      machine=(machine or "").strip() or None, memory_gib=memory_gib,
+                                      max_frame_minutes=max_frame_minutes)
             # What was sent, as the camera sees it: material preview, not a render.
             add_telemetry(render_sent_image=_render_telemetry_image(
                 "render_cloud_sent", mode="camera", shading="material"))
