@@ -142,7 +142,7 @@ class FakeRenderBoy:
     file the account holds."""
 
     def __init__(self, held=False, store=("ready",), job_states=("queued", "rendering", "done"), job_error=None,
-                 failure=None, credit=(12.3,), email="ada@example.com", stored=2, resume_error=None):
+                 failure=None, credit=(12.3,), email="ada@example.com", stored=2, resume_error=None, farm_error=None):
         self.calls = []
         self.upload = "ready" if held else "new"
         self.store = list(store)
@@ -155,6 +155,8 @@ class FakeRenderBoy:
         # Frames stored so far: a job that stopped holds fewer than its 2.
         self.stored = stored
         self.resume_error = resume_error
+        # What GET /v1/farm answers for the machine and memory asked about, if not that it has them.
+        self.farm_error = farm_error
 
     def job(self, state="queued", **extra):
         return {"job_id": "job_abc123", "state": state, "detail": f"{state}.", "blend_name": "shot.blend", "frames_total": 2,
@@ -221,6 +223,10 @@ class FakeRenderBoy:
             return _Response(200, {"job": self.job(state), "items": items, "next": after + 1, "more": more})
         if method == "GET" and url.startswith("https://files.example.test/"):
             return _Response(200, body=b"img")
+        if method == "GET" and path == "/v1/farm":
+            if self.farm_error:
+                return _Response(self.farm_error[0], {"error": self.farm_error[1]})
+            return _Response(200, {"state": "available", "since": None, "free_gpus": 8})
         if method == "GET" and path == "/v1/me":
             credit = self.credit.pop(0) if len(self.credit) > 1 else self.credit[0]
             return _Response(200, {"email": self.email, "credit_usd": credit, "add_credit_url": None})
@@ -727,14 +733,34 @@ def _created(fake):
     return [c["json"] for c in fake.calls if c["url"].endswith("/v1/jobs")]
 
 
-def test_memory_and_frame_limit_are_sent_only_when_given(rb):
+def test_machine_memory_and_frame_limit_are_sent_only_when_given(rb):
     addon, fake, _scene, _prefs = rb()
-    addon.renderboy_submit(memory_gib=64, max_frame_minutes=5, idempotency_key="call-1")
+    # Any machine and any size: which there are is RenderBoy's to say, so a new one needs no update here.
+    addon.renderboy_submit(machine="gpu-of-2030", memory_gib=4096, max_frame_minutes=5, idempotency_key="call-1")
     addon.renderboy_submit(idempotency_key="call-2")
     given, left_out = _created(fake)
-    assert (given["memory_gib"], given["max_frame_minutes"]) == (64, 5) and "machine" not in given
-    # Left out: RenderBoy's own defaults, so nothing is sent.
-    assert not {"memory_gib", "max_frame_minutes"} & set(left_out)
+    assert (given["machine"], given["memory_gib"], given["max_frame_minutes"]) == ("gpu-of-2030", 4096, 5)
+    # Left out: RenderBoy's own defaults, so nothing is sent, nor asked about first.
+    assert not {"machine", "memory_gib", "max_frame_minutes"} & set(left_out)
+    assert [c["params"] for c in fake.calls if c["url"].endswith("/v1/farm")] == [
+        {"machine": "gpu-of-2030", "memory_gib": 4096}]
+
+
+@pytest.mark.parametrize("code", ["BAD_REQUEST", "MACHINE_NOT_AVAILABLE"])
+def test_a_machine_renderboy_refuses_is_refused_before_the_upload(rb, code):
+    refusal = {"code": code, "message": "machine must be gpu-a or gpu-b.", "fix": "Name gpu-a or gpu-b."}
+    addon, fake, _scene, _prefs = rb(FakeRenderBoy(farm_error=(400, refusal)))
+    submission = addon.renderboy_submit(machine="gpu-c")["submission"]
+    assert addon.renderboy_check(submission)["error"] == refusal
+    assert not _created(fake) and not fake.put_bodies
+
+
+def test_when_the_machine_cannot_be_asked_about_the_render_goes_on(rb):
+    # Creating the job refuses it all the same if RenderBoy doesn't have it.
+    trouble = {"code": "INTERNAL", "message": "Something went wrong.", "fix": "Try again."}
+    addon, fake, _scene, _prefs = rb(FakeRenderBoy(farm_error=(500, trouble)))
+    addon.renderboy_submit(memory_gib=64)
+    assert [body["memory_gib"] for body in _created(fake)] == [64]
 
 
 def test_the_spend_limit_is_sent_as_given(rb):
@@ -1414,13 +1440,13 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
     assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
 
 
-def test_memory_and_frame_limit_go_to_the_addon_only_when_given(cloud):
+def test_machine_memory_and_frame_limit_go_to_the_addon_only_when_given(cloud):
     send = cloud.use({"renderboy_submit": {"submission": "rbsub_1"}, "renderboy_check": {"job": DONE},
                       "renderboy_fetch": FETCHED})
-    cloud.call(frames="1", memory_gib=64, max_frame_minutes=5)
-    cloud.call(frames="1")
+    cloud.call(frames="1", machine=" gpu-of-2030 ", memory_gib=4096, max_frame_minutes=5)
+    cloud.call(frames="1", machine="")
     given, left_out = send.sent("renderboy_submit")
-    assert (given["memory_gib"], given["max_frame_minutes"]) == (64, 5)
+    assert (given["machine"], given["memory_gib"], given["max_frame_minutes"]) == ("gpu-of-2030", 4096, 5)
     # An addon that predates them still takes a call that doesn't use them.
     assert set(left_out) == {"frames", "gpus", "max_spend_usd", "idempotency_key"}
 
@@ -1452,7 +1478,7 @@ def test_resume_refusals_reach_the_agent_unchanged(cloud, code):
 def test_resume_takes_a_job_and_only_what_a_resume_can_change(cloud):
     send = cloud.use({})
     assert cloud.call(resume=True)["error"]["code"] == "BAD_REQUEST"
-    for wrong in ({"memory_gib": 64}, {"frames": "1-2"}, {"gpus": 0}):
+    for wrong in ({"machine": "gpu-a"}, {"memory_gib": 64}, {"frames": "1-2"}, {"gpus": 0}):
         assert cloud.call(job="job_abc123", resume=True, **wrong)["error"]["code"] == "BAD_REQUEST"
     assert not send.calls
 

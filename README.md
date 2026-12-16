@@ -765,8 +765,10 @@ preview of the first frame in the chat. A long render
 returns a handle the AI passes back to keep waiting. RenderBoy reads files saved by Blender 4.0 to 5.3, and
 renders Cycles only.
 
-A scene that runs out of memory can be rendered again with more memory per GPU (`memory_gib`, at a higher rate per
-GPU hour, for accounts that have added credit), and one whose frames take too long with a higher time limit per
+A render can ask for another of RenderBoy's machines (`machine`) or for more memory per GPU (`memory_gib`), for a
+scene that runs out of memory, each at its own rate per GPU hour: [the pricing page](https://renderboy.dev/pricing?ref=mcp-for-blender)
+lists them. RenderBoy decides which there are, so a new one needs no update of the addon, and refuses one it doesn't
+have before anything is uploaded. A render whose frames take too long can be given a higher time limit per
 frame (`max_frame_minutes`). A render that stopped at its spend limit, ran out of credit, was cancelled or failed
 through RenderBoy's fault can be resumed: it continues the same uploaded scene and renders only the frames it hasn't
 stored, and the frames already downloaded aren't downloaded again.
