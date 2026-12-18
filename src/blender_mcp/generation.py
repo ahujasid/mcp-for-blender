@@ -62,9 +62,9 @@ WORLDLABS_KINDS = ("atl", "prm")
 WORLDLABS_PROTOCOL = 21
 WORLD_QUALITIES = ("standard", "high")
 # Media job kinds: the model on the user's own fal key (Nano Banana Pro, Nano
-# Banana 2, H3 Max), or a Premium job.
-IMAGE_KINDS = ("nbp", "nb2", "prm")
-VIDEO_KINDS = ("h3", "prm")
+# Banana 2, H3 Max), Kling AI direct BYOK (klg), or a Premium job.
+IMAGE_KINDS = ("nbp", "nb2", "klg", "prm")
+VIDEO_KINDS = ("h3", "klg", "prm")
 # Addons from this protocol on have image and video generation.
 MEDIA_PROTOCOL = 17
 # Images per generate_image call, the scene camera included. Nano Banana takes
