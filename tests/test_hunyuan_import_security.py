@@ -5,12 +5,13 @@ import sys
 import types
 import zipfile
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 
-def _install_bpy_stubs(monkeypatch, scene):
+def _install_bpy_stubs(monkeypatch, prefs):
     bpy = types.ModuleType("bpy")
-    bpy.context = types.SimpleNamespace(scene=scene, selected_objects=[])
+    bpy.context = types.SimpleNamespace(
+        scene=types.SimpleNamespace(), preferences=addon_preferences(prefs), selected_objects=[])
     bpy.types = types.SimpleNamespace(
         AddonPreferences=object,
         Operator=object,
@@ -64,13 +65,13 @@ def _install_bpy_stubs(monkeypatch, scene):
 
 
 def _load_addon(monkeypatch):
-    scene = types.SimpleNamespace(
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=True,
-        blendermcp_use_sketchfab=False,
+    prefs = types.SimpleNamespace(
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=True,
+        use_sketchfab=False,
     )
-    bpy = _install_bpy_stubs(monkeypatch, scene)
+    bpy = _install_bpy_stubs(monkeypatch, prefs)
     spec = importlib.util.spec_from_file_location("blender_mcp_addon_hunyuan_test", ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)

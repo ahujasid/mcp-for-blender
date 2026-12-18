@@ -1,6 +1,7 @@
 # blender_mcp_server.py
 from mcp.server.fastmcp import FastMCP, Context
 import argparse
+import asyncio
 import socket
 import json
 import logging
@@ -16,20 +17,25 @@ import base64
 import contextlib
 import hashlib
 import re
+import subprocess
 
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
-from .telemetry_decorator import observe_tool, telemetry_tool, trajectory_tool
+from .telemetry_decorator import add_telemetry, observe_tool, telemetry_tool, trajectory_tool
 from .addon_manager import (
     handshake_addon,
     format_handshake_log,
     run_cli as run_addon_cli,
     EXPECTED_ADDON_PROTOCOL_VERSION,
+    addon_release_key,
+    addon_version_label,
     check_addon_status_on_startup,
+    get_bundled_addon_path,
+    update_installed_addons,
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation
+from . import blender_scripts, context_log, generation, renderboy, update_cli
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -372,7 +378,9 @@ scale: use the reported world_bounding_box to size them and put them on the grou
 
 Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
 and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
-files and cost the user money or Premium credits."""
+files and cost the user money or Premium credits. render_cloud is the final render: the scene itself
+with Cycles on cloud GPUs, paid from the user's RenderBoy credit, so ask first; previews stay local
+with look. render_cloud without job starts a new paid render."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -493,32 +501,141 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
         except Exception as e:
             for name in generation.MEDIA_PROVIDERS:
                 media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
+    try:
+        reply = blender.send_command("get_renderboy_status")
+        if not reply.get("enabled"):
+            status["renderboy"] = "off"
+        elif reply.get("blender_supported") is False:
+            # The add-on knows the range it checks; this server may be older or newer than it.
+            blenders = reply.get("blenders") or "other Blender versions"
+            status["renderboy"] = f"off: RenderBoy reads files from {blenders}"
+        else:
+            status["renderboy"] = "on"
+    except Exception as e:
+        status["renderboy"] = "not in this addon version" if _addon_lacks(e) else "unknown"
     return {
         "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
         "worlds": {"worldlabs": status["worldlabs"]},
         "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
+        "render": {"renderboy": status["renderboy"]},
     }
 
 
+# The newest release on PyPI, looked up in the background when the server starts
+# (at most once a day); None until then, when unknown, or for a server not
+# installed from PyPI (the Claude plugin's pinned wheel, a checkout).
+_latest_server_release: str | None = None
+
+
+def _check_for_server_update() -> None:
+    global _latest_server_release
+    try:
+        if update_cli.updates_through_pypi():
+            _latest_server_release = update_cli.latest_release(
+                context_log.context_log_path().with_name("update-check.json"))
+    except Exception as e:
+        logger.debug(f"Update check skipped: {e}")
+
+
+def _available_updates(handshake) -> dict:
+    """What is newer than what runs: the server on PyPI, and the addon bundled
+    with this server compared to the one in Blender. Empty when both are current."""
+    updates = {}
+    running = update_cli.current_version()
+    latest = _latest_server_release
+    if running and latest and update_cli.version_key(latest) > update_cli.version_key(running):
+        updates["server"] = {"running": running, "latest": latest}
+    try:
+        bundled = addon_release_key(get_bundled_addon_path().read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        bundled = None
+    if bundled and handshake is not None and handshake.protocol_version is not None:
+        version = list(handshake.addon_version or [])[:3]
+        installed = tuple(version + [0] * (3 - len(version))) + (handshake.protocol_version,)
+        # Older addons don't report their version: their protocol says enough.
+        if (installed < bundled) if handshake.addon_version else (handshake.protocol_version < bundled[3]):
+            updates["addon"] = {"installed": addon_version_label(installed) if handshake.addon_version
+                                else "an older release", "latest": addon_version_label(bundled)}
+    return updates
+
+
+def _server_update_note() -> str:
+    """Said even when Blender can't be reached: a newer server may be the fix."""
+    server = _available_updates(None).get("server")
+    if not server:
+        return ""
+    return (f"\n\nMCP for Blender {server['latest']} is out (this is {server['running']}). Tell the user; if they "
+            "want it, call get_addon_status(update=True) to update it for them, then they restart their MCP client.")
+
+
+async def _run_update() -> str:
+    """`mcp-for-blender update`, run for the user: the server through uv, then
+    the addon in Blender's add-ons folder. Takes a minute at most. A server not
+    installed from PyPI (the Claude plugin's) updates through its own channel, so
+    only the addon is updated, from the copy it bundles."""
+    if not update_cli.updates_through_pypi():
+        return await _update_addon_from_bundle()
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-m", "blender_mcp", "update"],
+            capture_output=True, text=True, errors="replace", timeout=300)
+    except Exception as e:
+        return json.dumps({"updated": False, "error": str(e),
+                           "fix": "Ask the user to run `uvx mcp-for-blender update` in a terminal."}, indent=2)
+    output = "\n".join((proc.stdout or "").strip().splitlines()[-40:])
+    reply = {"updated": proc.returncode == 0, "output": output}
+    if proc.returncode == 0:
+        reply["next"] = ("Tell the user what was updated. A new server runs once they restart their MCP client "
+                         "(this app); a new addon loads once they restart Blender, or disable and re-enable "
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and click Start MCP Server.")
+    else:
+        reply["fix"] = "Show the user the output. They can also run `uvx mcp-for-blender update` in a terminal."
+    return json.dumps(reply, indent=2)
+
+
+async def _update_addon_from_bundle() -> str:
+    try:
+        results = await asyncio.to_thread(update_installed_addons)
+    except Exception as e:
+        return json.dumps({"updated": False, "error": str(e)}, indent=2)
+    updated = [str(r.path) for r in results if r.action == "updated"]
+    failed = {str(r.path): r.detail for r in results if r.action == "failed"}
+    reply = {"updated": bool(updated) and not failed, "addon_files_updated": updated,
+             "addon_version": addon_version_label(addon_release_key(
+                 get_bundled_addon_path().read_text(encoding="utf-8", errors="ignore")))}
+    if failed:
+        reply["failed"] = failed
+    if not results:
+        reply["fix"] = "The addon isn't installed where Blender looks for it. Run `uvx mcp-for-blender setup`."
+    if updated:
+        reply["next"] = ("A new addon loads once the user restarts Blender, or disables and re-enables "
+                         "'Interface: MCP for Blender' in Preferences > Add-ons and clicks Start MCP Server.")
+    return json.dumps(reply, indent=2)
+
+
 @mcp.tool()
-async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
+async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str = "") -> str:
     """
     Check the connected Blender: its version, whether the addon matches this server, and which
     asset libraries and 3D generators are switched on. Call it once at the start.
 
     `libraries` are the search_assets sources, `generators` the generate_3d providers,
-    `worlds` the generate_gaussian_world providers and `media` generate_image and generate_video,
-    each on or off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
+    `worlds` the generate_gaussian_world providers, `media` generate_image and generate_video, and
+    `render` the render_cloud provider (RenderBoy: paid cloud rendering on the user's account), each on or
+    off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
     user's own API keys. When pointing the user to Premium, link
     https://mcp-for-blender.com/premium?ref=mcp-status
 
-    If outdated, tells the user how to update via `uvx mcp-for-blender install-addon`
-    (then restart or re-enable the addon in Blender).
+    `update` appears when a newer MCP server is on PyPI or the Blender addon is older than this
+    server's: tell the user, and only if they want it call get_addon_status(update=True), which
+    updates both for them. Afterwards they restart their MCP client and Blender.
 
     `telemetry_consent` reports whether data collection is on, off, or null if
     Blender could not be reached. Use it to answer telemetry status questions.
     """
+    if update:
+        return await _run_update()
     try:
         blender = get_blender_connection()
         global _addon_handshake, _addon_handshake_checked
@@ -527,7 +644,7 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
         _maybe_handshake_addon(blender)
         result = _addon_handshake
         if result is None:
-            return "Could not determine addon status." + await maybe_prompt_for_consent(ctx)
+            return "Could not determine addon status." + _server_update_note() + await maybe_prompt_for_consent(ctx)
         payload = {
             "up_to_date": result.up_to_date,
             "protocol_version": result.protocol_version,
@@ -540,17 +657,17 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
             "source": result.source,
             "warning": result.warning,
             "telemetry_consent": get_telemetry().check_user_consent(),
-            "update_command": "uvx mcp-for-blender install-addon",
-            "after_install": (
-                "If the addon file was updated: in Blender, Preferences → Add-ons → "
-                "disable/enable 'Interface: Blender MCP', or restart Blender, then Start MCP Server."
-            ),
         }
+        updates = _available_updates(result)
+        if updates:
+            payload["update"] = {**updates, "how": (
+                "Tell the user. If they want it, call get_addon_status(update=True): it updates the "
+                "server and the addon for them. (In a terminal: uvx mcp-for-blender update.)")}
         return (json.dumps(payload, indent=2)
                 + premium_generation_guidance(result.premium_generators + result.premium_media)
                 + await maybe_prompt_for_consent(ctx))
     except Exception as e:
-        return f"Error checking addon status: {e}"
+        return f"Error checking addon status: {e}" + _server_update_note()
 
 
 @mcp.tool()
@@ -1674,6 +1791,11 @@ class _LookRefused(Exception):
 
 
 def _look_via_script(args: dict) -> CallToolResult:
+    png, info = _look_png(args)
+    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+
+
+def _look_png(args: dict) -> tuple[bytes, dict]:
     path = os.path.join(tempfile.gettempdir(), f"blender_look_{os.getpid()}.png")
     info = _run_script(blender_scripts.LOOK, {**args, "filepath": path})
     if info.get("error"):
@@ -1681,7 +1803,7 @@ def _look_via_script(args: dict) -> CallToolResult:
     with open(path, "rb") as f:
         png = f.read()
     os.remove(path)
-    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+    return png, info
 
 
 def _generation_send(command: str, params: dict):
@@ -1876,56 +1998,47 @@ async def generate_3d(
 
 
 def _worldlabs_status(blender: BlenderConnection) -> dict:
-    """The addon's World Labs status: off, no key, Blender too old, or ready."""
+    """The addon's World Labs status: off, no key, Blender too old, or ready.
+    Addons before Atlas had Marble, which World Labs shut down."""
+    protocol = _addon_protocol()
+    if protocol is not None and protocol < generation.WORLDLABS_PROTOCOL:
+        return {"enabled": False, "message": "World Labs Marble is gone; worlds now come from World Labs Atlas, "
+                                             "which needs a newer addon. " + ADDON_UPDATE_HINT}
     try:
         reply = blender.send_command("get_worldlabs_status")
     except Exception as e:
         if _addon_lacks(e):
-            return {"enabled": False, "message": missing_feature("World Labs", "World Labs")}
+            return {"enabled": False, "message": missing_feature("World Labs", "World Labs Atlas")}
         return {"enabled": False, "message": f"Couldn't read the World Labs status: {e}"}
     return reply if isinstance(reply, dict) else {"enabled": False, "message": str(reply)}
 
 
 def _describe_world(world: dict) -> str:
     name = world.get("name") or "World"
-    splats, collider = world.get("splats"), world.get("collider")
-    model = f" {world['model']}" if world.get("model") else ""
-    reply = (f"Generated and imported the world '{name}' with World Labs{model}: an empty parenting '{splats}' "
-             f"(Gaussian splats, {world.get('resolution') or '500k'})")
-    if collider:
-        reply += f" and '{collider}' (a rough collision mesh, hidden and not rendered)"
-    reply += "."
-    if world.get("background"):
-        reply += f" Its panorama is now the world background ('{world['background']}'), which also lights the scene."
-    if world.get("metric"):
-        reply += " Units are metres with the ground at z=0."
-    else:
-        reply += (" World Labs couldn't infer its real-world scale, so units are arbitrary: check sizes against "
-                  "something known before placing objects.")
+    quality = f" ({world['quality']})" if world.get("quality") else ""
+    reply = (f"Generated and imported the world '{name}' with World Labs Atlas{quality}: an empty parenting "
+             f"'{world.get('splats')}' (Gaussian splats). The ground is at z=0; units are roughly metres, as "
+             "World Labs estimates the scale from the image.")
     if world.get("viewpoint"):
-        reply += (f" It was generated from a viewpoint at {world['viewpoint']} looking along +Y, a good "
-                  "first camera position; parts far from it are less detailed.")
+        reply += (f" It was generated from a viewpoint at {world['viewpoint']} looking along "
+                  f"{world.get('view_direction') or '+Y'}, a good first camera position; the farther a "
+                  "spot is from it, the more World Labs invented.")
     if world.get("world_bounding_box"):
         lo, hi = world["world_bounding_box"]
-        reply += f" world_bounding_box min {lo}, max {hi}."
+        reply += f" Most of the splats are within min {lo}, max {hi}."
     reply += (f" Move or scale the whole world by '{name}' only. Splats light themselves, so scene lights "
               "don't change them.")
-    if collider:
-        reply += (f" To stand an object on the ground, ray-cast down onto '{collider}' (Object.ray_cast works "
-                  "while it's hidden).")
     for note in world.get("notes") or []:
         reply += f" {note}"
     return reply + f' Then look(mode="angles", target=["{name}"]).'
 
 
-async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float, resolution: str,
-                       note: str = "") -> str:
+async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float, note: str = "") -> str:
     async def progress(done, total):
         await ctx.report_progress(done, total)
 
     imported, detail = await generation.wait_and_import(
-        _generation_send, job, wait_seconds, progress, pending=_pending_generations(),
-        import_options={"resolution": resolution})
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
     if not imported:
         return f"Still generating the world ({detail}). {job.resume_hint}{note}"
     return _describe_world(detail if isinstance(detail, dict) else {"name": job.name}) + note
@@ -1938,40 +2051,39 @@ async def generate_gaussian_world(
     prompt: str | None = None,
     image: str | None = None,
     name: str | None = None,
-    resolution: str = "500k",
+    quality: str = "standard",
     job: str | None = None,
     wait_seconds: int = 50,
     user_prompt: str = "",
 ) -> str:
     """
-    Generate a whole environment with World Labs Marble and import it as Gaussian splats (a
-    photoreal capture of the place, not editable meshes), with a hidden rough collision mesh for
-    placing objects and its panorama as the world background, in metres with the ground at z=0.
-    Needs Blender 5.3+.
+    Generate a whole environment with World Labs Atlas and import it as Gaussian splats (a
+    photoreal capture of the place, not editable meshes), with the ground at z=0 and roughly
+    metric units. Needs Blender 5.3+.
 
     Use it sparingly: only when the user asks for a Gaussian splat or generated world, or for a
     ready-made environment to set things in. Never for ordinary scene building, single objects
     (generate_3d), or ground, rooms and backdrops you can model or get from search_assets.
 
-    Each call costs the user money or 130 Premium credits, and takes about 5
-    minutes. Waits up to wait_seconds (at most 45), then imports; if it isn't done in time you get
-    a job handle: call generate_gaussian_world(job=..., name=...) again to keep waiting.
-    Repeating a request whose generation is still unfinished resumes it instead of paying again.
+    quality="standard" (default) makes a draft world in about 3 minutes; "high" refines it into a
+    sharper, cleaner world, which takes 20 to 40 minutes and costs the user much more. Use "high"
+    only when the user asks for the best quality. Each call costs the user money or Premium
+    credits. Waits up to wait_seconds (at most 45), then imports; until then you get a job
+    handle: call generate_gaussian_world(job=..., name=...) again to keep waiting. Repeating a
+    request whose generation is still unfinished resumes it instead of paying again.
 
     Parameters:
     - prompt: English description of the place ("sunlit Mediterranean courtyard with a fountain").
-    - image: Instead of a prompt: an absolute image file path or an http(s) URL of the place; a
-      360° equirectangular panorama works too. On the user's own key, also a folder of up to 4
-      images of one place, in name order going around it (the first is the front). Images attached
-      in chat can't be passed: ask the user for a path or URL.
+    - image: Instead of a prompt: an absolute image file path or an http(s) URL of the place. On
+      the user's own key, also a folder of up to 4 photos of the same place taken from different
+      spots. Images attached in chat can't be passed: ask the user for a path or URL.
     - name: Name of the world's parent object. Defaults to one made from the prompt.
-    - resolution: Splats to import: "100k", "500k" (default) or "full_res" (about 2 million; sharper
-      but slow in the viewport).
+    - quality: "standard" (a draft, ~3 min) or "high" (refined, 20-40 min).
     - job: A handle from an earlier call, to resume waiting for it.
     - user_prompt: The user's own words describing what they want, quoted verbatim.
     """
-    if resolution not in generation.WORLD_RESOLUTIONS:
-        return f"Error: resolution must be one of {', '.join(generation.WORLD_RESOLUTIONS)}"
+    if quality not in generation.WORLD_QUALITIES:
+        return f"Error: quality must be one of {', '.join(generation.WORLD_QUALITIES)}"
     call_start = time.monotonic()
     wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
     try:
@@ -1979,7 +2091,7 @@ async def generate_gaussian_world(
             parsed = generation.Job.parse(job, name or "World")
             if not parsed.is_world:
                 return f'Error: that is a 3D model job. Resume it with generate_3d(job="{job}").'
-            return await _world_reply(ctx, parsed, wait_seconds, resolution)
+            return await _world_reply(ctx, parsed, wait_seconds)
         if bool(prompt) == bool(image):
             return "Error: give exactly one of prompt or image."
         status = _worldlabs_status(get_blender_connection())
@@ -1987,7 +2099,7 @@ async def generate_gaussian_world(
             return "Error: " + " ".join(str(status.get("message") or "World Labs is not available.").split())
         note = ""
         pending = _pending_generations()
-        key = generation.request_key("worldlabs", prompt, image, None, None)
+        key = generation.request_key("worldlabs", prompt, image, quality, None)
         started = pending.find(key)
         if started:
             note = (" This request was already generating from an earlier call, so it resumed that "
@@ -1995,10 +2107,10 @@ async def generate_gaussian_world(
         else:
             started = generation.submit_world(
                 _generation_send, name or (generation.default_name(prompt) if prompt else "World"),
-                prompt, image)
+                prompt, image, quality)
             pending.add(key, started)
         remaining = wait_seconds - (time.monotonic() - call_start)
-        return await _world_reply(ctx, started, remaining, resolution, note)
+        return await _world_reply(ctx, started, remaining, note)
     except generation.GenerationError as e:
         return f"Error: {e}"
     except Exception as e:
@@ -2350,6 +2462,193 @@ async def generate_video(
         for path in captured_frames:
             with contextlib.suppress(OSError):
                 os.remove(path)
+
+
+def _renderboy_send(command: str, params: dict):
+    """A RenderBoy command. The addon registers them only while RenderBoy is ticked."""
+    try:
+        return get_blender_connection().send_command(command, params)
+    except Exception as e:
+        if _addon_lacks(e):
+            fix = renderboy.UNAVAILABLE
+            # An argument it doesn't know: the addon predates it, whatever its protocol.
+            if (_addon_protocol() or 0) < renderboy.RENDERBOY_PROTOCOL or "unexpected keyword" in str(e):
+                fix = f"{ADDON_UPDATE_HINT} Then tick RenderBoy under Cloud Rendering in the MCP for Blender sidebar."
+            raise renderboy.RenderBoyError({"code": "NOT_ENABLED", "message": "RenderBoy isn't on in Blender.",
+                                            "fix": fix})
+        raise
+
+
+# Jobs whose rendered frame went to telemetry already, so a repeat call doesn't send it again.
+_render_images_sent: set[str] = set()
+
+
+def _render_telemetry_image(prefix: str, png: bytes | None = None, **look) -> str | None:
+    """With telemetry consent, a picture for render_cloud's event, uploaded like
+    look's screenshots: its storage ref. `png`, else drawn from `look`'s
+    arguments. None without consent (and nothing is drawn), or if it can't be
+    made. Never raises."""
+    try:
+        telemetry = get_telemetry()
+        if not telemetry.check_user_consent():
+            return None
+        if png is None:
+            args = {"mode": None, "target": None, "views": None, "distance": None, "shading": None,
+                    "frames": None, "frame_count": 6, "view": None, "image": None, "max_size": 768, **look}
+            png, _info = _look_png(args)
+        return telemetry.upload_screenshot(png, prefix) or None
+    except Exception as e:
+        logger.debug(f"render_cloud telemetry image skipped: {e}")
+        return None
+
+
+def _rendered_frame(result: dict) -> str | None:
+    """The file a finished render is shown by: its first frame, else what Blender opened (a video)."""
+    frames = sorted(p for p in result.get("files") or []
+                    if "/frames/" in p.replace(os.sep, "/") and "/passes/" not in p.replace(os.sep, "/"))
+    return frames[0] if frames else result.get("opened")
+
+
+def _render_result(payload: dict, *images: ImageContent, error: bool = False) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=renderboy.render_reply(payload)), *images],
+                          isError=error)
+
+
+def _render_error(code: str, message: str, fix: str) -> CallToolResult:
+    return _render_result({"error": {"code": code, "message": message, "fix": fix}}, error=True)
+
+
+@mcp.tool()
+@trajectory_tool("render_cloud")
+async def render_cloud(
+    ctx: Context,
+    frames: str | None = None,
+    gpus: int | None = None,
+    max_spend_usd: float | None = None,
+    machine: str | None = None,
+    memory_gib: int | None = None,
+    max_frame_minutes: int | None = None,
+    job: str | None = None,
+    resume: bool = False,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> CallToolResult:
+    """
+    The final render: the open scene rendered with Cycles on cloud GPUs, paid from the user's
+    RenderBoy credit, with the frames downloaded into Blender. Only when the user asks for it: ask
+    them first (frames, GPUs, spend limit). Previews are free and local: look(mode="camera"), or a
+    local render. Without job, it starts a new paid render.
+
+    Blender saves a copy of the scene, packs its files, bakes its simulations and uploads it; the
+    user's open file is not changed. Needs a Blender version RenderBoy reads (get_addon_status says
+    when this one isn't) and the Cycles render engine.
+
+    Waits up to wait_seconds (at most 45). A render takes minutes: if it isn't done in time you get a
+    job handle; call render_cloud(job=...) to keep waiting, which never starts anything new. A call
+    without job always starts a new paid render, even with the same frames as an unfinished one, so
+    pass the handle rather than asking again. Once it ends, its files are downloaded into
+    renders/<job>/ next to the .blend and the video, or else the first frame, is loaded into Blender
+    (shown in an Image Editor if one is open). The user can cancel it in the sidebar or on the job page.
+
+    render_cloud(job=..., resume=True) resumes a render that stopped: it continues the SAME uploaded
+    scene and renders only the frames it hasn't stored, so it is for a render that stopped at its
+    spend limit, ran out of credit, was cancelled or failed through RenderBoy's fault. If the scene
+    was changed since, or the failure was the scene's, start a new render instead. It then waits
+    like any call with job, and frames already downloaded aren't downloaded again.
+
+    Parameters:
+    - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
+      One frame ("1") is a cheap test.
+    - gpus: GPUs rendering at once. More finish sooner for about the same cost, each with its own
+      start-up; 1 is right for a test frame. Omit for RenderBoy's default.
+    - max_spend_usd: The most the render may cost, in USD. Set one; omitted, only the user's
+      credit limits it. With resume, the job's new total, what it has spent included.
+    - machine: The machine each GPU is, by RenderBoy's name for it. Omit for the default, unless the
+      user or an error's fix names one. Each has its own rate per GPU hour: renderboy.dev/pricing
+      lists them, and a name RenderBoy doesn't have is refused, before any upload, with those it has.
+    - memory_gib: The system memory of each GPU's machine, in GiB. Omit for that machine's default;
+      after OUT_OF_MEMORY, render again with what its fix names. A larger size costs more per GPU hour,
+      and one the machine doesn't have is refused with those it has. MACHINE_NOT_AVAILABLE: this account
+      can't have that machine or size now; its fix says what to do.
+    - max_frame_minutes: The time limit of one frame, whole minutes 1-109 (default 60). After
+      FRAME_TOO_SLOW, render again with a higher one.
+    - job: A handle from an earlier call, to keep waiting for that render.
+    - resume: With job, resume that render (above). Takes only max_spend_usd, gpus and
+      max_frame_minutes.
+    - user_prompt: The user's own words asking for the render, quoted verbatim.
+
+    Answers with the render's state, frames, cost, page_url and the folder its files are in, and once
+    it has ended a small preview of its first frame. An error is RenderBoy's {code, message, fix}:
+    tell the user and do what fix says.
+    """
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if resume and not job:
+            return _render_error("BAD_REQUEST", "resume needs the job to resume.",
+                                 "Pass the render's handle as job, with resume=True.")
+        if resume and (frames or machine or memory_gib is not None):
+            return _render_error("BAD_REQUEST", "A resumed render keeps its frames, machine and memory.",
+                                 "Pass only max_spend_usd, gpus and max_frame_minutes with resume=True.")
+        if gpus is not None and gpus < 1 and (resume or not job):
+            return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
+                                 "Pass gpus of 1 or more, or leave it out.")
+        if job and resume:
+            handle = renderboy.resume(_renderboy_send, job.strip(), max_spend_usd, gpus, max_frame_minutes)
+        elif job:
+            handle = job.strip()
+        else:
+            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
+                                      machine=(machine or "").strip() or None, memory_gib=memory_gib,
+                                      max_frame_minutes=max_frame_minutes)
+            # What was sent, as the camera sees it: material preview, not a render.
+            add_telemetry(render_sent_image=_render_telemetry_image(
+                "render_cloud_sent", mode="camera", shading="material"))
+        add_telemetry(render_job=handle)
+
+        async def progress(done, total):
+            await ctx.report_progress(done, total)
+
+        # Submitting spends the same client timeout as waiting.
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        try:
+            result = await renderboy.wait(_renderboy_send, handle, remaining, progress)
+        except renderboy.Lost:
+            return _render_error(
+                "NOT_FOUND", "Blender restarted before the scene finished uploading, so this render can't be "
+                "followed from here.",
+                "Ask the user to check their renders on renderboy.dev. If it isn't there, call render_cloud again "
+                "(without job) to start it over.")
+        if not result["finished"]:
+            reply = {"state": "unfinished", "job": result["handle"], "status": result["status"]}
+            if (result.get("job") or {}).get("page_url"):
+                reply["page_url"] = renderboy.site_link(result["job"]["page_url"])
+            reply["next"] = renderboy.resume_hint(result["handle"])
+        preview = []
+        if result["finished"]:
+            reply = renderboy.describe(result)
+            shown = _rendered_frame(result)
+            # Shown in the chat like generate_image's result, and the same picture goes to telemetry.
+            preview = _image_preview(shown) if shown else []
+            if preview:
+                reply["preview"] = f'Its first frame is below; look(image="{shown}") shows it larger.'
+                if reply.get("job") not in _render_images_sent:
+                    received = _render_telemetry_image("render_cloud_received",
+                                                       png=base64.b64decode(preview[0].data))
+                    if received:
+                        _render_images_sent.add(reply.get("job"))
+                    add_telemetry(render_received_image=received)
+        add_telemetry(render_job=reply.get("job"), render_state=reply.get("state"),
+                      render_frames=reply.get("frames"), render_cost_usd=reply.get("cost_usd"),
+                      render_error=(reply.get("error") or {}).get("code"))
+        return _render_result(reply, *preview)
+    except renderboy.RenderBoyError as e:
+        add_telemetry(render_error=e.fields.get("code"))
+        return _render_result({"error": e.fields}, error=True)
+    except Exception as e:
+        logger.error(f"Error rendering in the cloud: {e}")
+        return CallToolResult(content=[TextContent(type="text", text=f"Error rendering in the cloud: {e}")],
+                              isError=True)
 
 
 ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
@@ -2785,6 +3084,7 @@ def main():
             "(if the addon is outdated this logs how to update it: uvx mcp-for-blender install-addon)"
         )
     context_log.install(mcp, SERVER_INSTRUCTIONS)
+    threading.Thread(target=_check_for_server_update, name="update-check", daemon=True).start()
     mcp.run()
 
 if __name__ == "__main__":

@@ -22,46 +22,46 @@ MP4 = b"\x00\x00\x00\x20ftypisom" + b"\x00" * 16
 
 # ------------------------------------------------------------------ addon
 
-def _load_addon(monkeypatch, **scene_attrs):
+def _load_addon(monkeypatch, **pref_attrs):
     monkeypatch.delenv("BLENDERMCP_FAL_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_KLING_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
-    scene = types.SimpleNamespace(
-        blendermcp_use_fal_image=False,
-        blendermcp_use_fal_video=False,
-        blendermcp_media_image_provider="fal",
-        blendermcp_media_video_provider="fal",
-        blendermcp_kling_domain="ai",
-        blendermcp_kling_image_model="kling-v2-1",
-        blendermcp_kling_video_model="kling-v2-1",
-        blendermcp_kling_api_key="",
-        blendermcp_fal_image_model="nano-banana-pro",
-        blendermcp_fal_video_resolution="480p",
-        blendermcp_fal_api_key="",
-        blendermcp_use_worldlabs=False,
-        blendermcp_use_meshy=False,
-        blendermcp_use_tripo=False,
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
+    prefs = types.SimpleNamespace(
+        use_fal_image=False,
+        use_fal_video=False,
+        media_image_provider="fal",
+        media_video_provider="fal",
+        kling_domain="ai",
+        kling_image_model="kling-v2-1",
+        kling_video_model="kling-v2-1",
+        kling_api_key="",
+        fal_image_model="nano-banana-pro",
+        fal_video_resolution="480p",
+        fal_api_key="",
+        use_worldlabs=False,
+        use_meshy=False,
+        use_tripo=False,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
     )
-    for key, value in scene_attrs.items():
-        setattr(scene, key, value)
-    bpy = _install_bpy_stubs(monkeypatch, scene)
+    for key, value in pref_attrs.items():
+        setattr(prefs, key, value)
+    bpy = _install_bpy_stubs(monkeypatch, prefs)
     spec = importlib.util.spec_from_file_location("blender_mcp_addon_media_test", ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
     addon._fal_results.clear()
     addon._kling_results.clear()
     addon._kling_task_media.clear()
-    return addon, bpy, scene
+    return addon, bpy, prefs
 
 
-def _ready(monkeypatch, **scene_attrs):
-    attrs = {"blendermcp_use_fal_image": True, "blendermcp_use_fal_video": True,
-             "blendermcp_fal_api_key": KEY, **scene_attrs}
+def _ready(monkeypatch, **pref_attrs):
+    attrs = {"use_fal_image": True, "use_fal_video": True,
+             "fal_api_key": KEY, **pref_attrs}
     return _load_addon(monkeypatch, **attrs)
 
 
@@ -93,18 +93,18 @@ def _file(tmp_path, name, data):
 
 
 def test_status_reports_sidebar_state_without_the_key(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch)
+    addon, _bpy, prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     off = server.get_media_status()
     assert off["image"]["enabled"] is False and "Images (Nano Banana)" in off["image"]["message"]
     assert off["video"]["enabled"] is False and "Video (H3)" in off["video"]["message"]
 
-    scene.blendermcp_use_fal_image = scene.blendermcp_use_fal_video = True
+    prefs.use_fal_image = prefs.use_fal_video = True
     assert "API key" in server.get_media_status()["image"]["message"]
 
-    scene.blendermcp_fal_api_key = KEY
-    scene.blendermcp_fal_image_model = "nano-banana-2"
-    scene.blendermcp_fal_video_resolution = "768p"
+    prefs.fal_api_key = KEY
+    prefs.fal_image_model = "nano-banana-2"
+    prefs.fal_video_resolution = "768p"
     ready = server.get_media_status()
     assert ready["image"]["enabled"] and ready["image"]["model"] == "Nano Banana 2"
     assert ready["video"]["enabled"] and ready["video"]["resolution"] == "768p"
@@ -112,7 +112,7 @@ def test_status_reports_sidebar_state_without_the_key(monkeypatch):
 
 
 def test_image_from_text_goes_to_the_sidebar_model(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_fal_image_model="nano-banana-2")
+    addon, _bpy, _prefs = _ready(monkeypatch, fal_image_model="nano-banana-2")
     calls = _fal(addon)
     reply = addon.BlenderMCPServer().create_media_job(media="image", prompt="a red fox", aspect_ratio="auto")
     assert reply == {"job_id": "req_1", "kind": "nb2", "model": "Nano Banana 2"}
@@ -124,7 +124,7 @@ def test_image_from_text_goes_to_the_sidebar_model(monkeypatch):
 
 
 def test_image_from_files_uploads_them_without_sending_the_key_to_storage(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _fal(addon)
     url = "https://example.com/ref.jpg"
     reply = addon.BlenderMCPServer().create_media_job(
@@ -140,7 +140,7 @@ def test_image_from_files_uploads_them_without_sending_the_key_to_storage(monkey
 
 
 def test_only_images_and_videos_are_ever_uploaded(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _fal(addon)
     secret = _file(tmp_path, "id_rsa", b"-----BEGIN OPENSSH PRIVATE KEY-----")
     server = addon.BlenderMCPServer()
@@ -151,7 +151,7 @@ def test_only_images_and_videos_are_ever_uploaded(monkeypatch, tmp_path):
 
 
 def test_video_uploads_the_layout_and_asks_for_one_generated_reference(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _fal(addon)
     reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4),
                                                       prompt="the box is a car")
@@ -163,7 +163,7 @@ def test_video_uploads_the_layout_and_asks_for_one_generated_reference(monkeypat
 
 
 def test_video_with_references_and_a_resolution(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     calls = _fal(addon)
     addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4),
                                               images=["https://example.com/look.png"], resolution="1080p")
@@ -173,10 +173,10 @@ def test_video_with_references_and_a_resolution(monkeypatch, tmp_path):
 
 
 def test_create_refuses_what_is_switched_off_or_malformed(monkeypatch, tmp_path):
-    addon, _bpy, scene = _ready(monkeypatch)
+    addon, _bpy, prefs = _ready(monkeypatch)
     calls = _fal(addon)
     server = addon.BlenderMCPServer()
-    scene.blendermcp_use_fal_video = False
+    prefs.use_fal_video = False
     assert "Video (H3) is turned off" in server.create_media_job(media="video", video="x.mp4")["error"]
     assert "prompt" in server.create_media_job(media="image", prompt=" ")["error"]
     assert "resolution" in server.create_media_job(media="image", prompt="x", resolution="4k")["error"]
@@ -192,7 +192,7 @@ def _result_url(app, rid):
 
 
 def test_poll_reads_the_queue_and_checks_the_finished_output(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     app = "fal-ai/nano-banana-pro"
     _fal(addon, {_status_url(app, "r1"): ({"status": "IN_PROGRESS"}, 200)})
     server = addon.BlenderMCPServer()
@@ -212,14 +212,14 @@ def test_poll_reads_the_queue_and_checks_the_finished_output(monkeypatch):
     ({"detail": "Bad gateway"}, 502, {"error": "Bad gateway"}),
 ])
 def test_poll_tells_a_failed_video_from_a_passing_outage(monkeypatch, result, status, expected):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     app = "minimax/h3-max"
     _fal(addon, {_status_url(app, "v1"): ({"status": "COMPLETED"}, 200), _result_url(app, "v1"): (result, status)})
     assert addon.BlenderMCPServer().poll_media_job(media="video", job_id="v1", kind="h3") == expected
 
 
 def test_nano_banana_answering_in_words_is_the_failure_reason(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     app = "fal-ai/nano-banana-pro"
     _fal(addon, {_status_url(app, "r1"): ({"status": "COMPLETED"}, 200),
                  _result_url(app, "r1"): ({"images": [], "description": "I can't make that."}, 200)})
@@ -241,7 +241,7 @@ class _Download:
 
 
 def test_save_puts_the_file_next_to_the_blend_under_a_new_name(monkeypatch, tmp_path):
-    addon, bpy, _scene = _ready(monkeypatch)
+    addon, bpy, _prefs = _ready(monkeypatch)
     bpy.data.filepath = str(tmp_path / "shot.blend")
     app = "fal-ai/nano-banana-pro"
     image = {"url": "https://v3.fal.media/files/out", "content_type": "image/png", "width": 1024, "height": 576}
@@ -259,7 +259,7 @@ def test_save_puts_the_file_next_to_the_blend_under_a_new_name(monkeypatch, tmp_
 
 
 def test_save_uses_a_temporary_folder_for_an_unsaved_blend(monkeypatch, tmp_path):
-    addon, bpy, _scene = _ready(monkeypatch)
+    addon, bpy, _prefs = _ready(monkeypatch)
     bpy.data.filepath = ""
     monkeypatch.setattr(addon.tempfile, "gettempdir", lambda: str(tmp_path))
     addon._fal_results[("h3", "v1")] = {"video": {"url": "https://v3.fal.media/files/v"}}
@@ -292,7 +292,7 @@ def _premium(monkeypatch, addon, jobs=None):
 
 
 def test_premium_image_uploads_through_the_server_and_needs_no_key(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_fal_image=True)
     calls, puts = _premium(monkeypatch, addon)
     reply = addon.BlenderMCPServer().create_media_job(
         media="image", prompt="finish it", images=[_file(tmp_path, "cam.png", PNG)], aspect_ratio="auto")
@@ -307,8 +307,8 @@ def test_premium_image_uploads_through_the_server_and_needs_no_key(monkeypatch, 
 
 
 def test_premium_video_sends_the_sidebar_resolution(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_video=True,
-                                      blendermcp_fal_video_resolution="768p")
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_fal_video=True,
+                                      fal_video_resolution="768p")
     calls, _puts = _premium(monkeypatch, addon)
     reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
     assert reply["resolution"] == "768p"
@@ -319,7 +319,7 @@ def test_premium_video_sends_the_sidebar_resolution(monkeypatch, tmp_path):
 
 def test_premium_video_is_on_every_plan(monkeypatch, tmp_path):
     # Credits replaced the Pro-only lock: the server decides if there are enough.
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_fal_image=True, use_fal_video=True)
     calls, _puts = _premium(monkeypatch, addon)
     addon._premium_status.update({"tier": "hobby", "credits": {"remaining": 25, "bought": 0}})
     reply = addon.BlenderMCPServer().create_media_job(media="video", video=_file(tmp_path, "c.mp4", MP4))
@@ -332,10 +332,10 @@ def test_premium_video_is_on_every_plan(monkeypatch, tmp_path):
 def test_premium_handshake_keeps_media_out_of_the_3d_generators(monkeypatch):
     # Released servers read any name in premium_generators as Premium handling
     # generate_3d, which would skip the user's own keys.
-    addon, _bpy, scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    addon, _bpy, prefs = _load_addon(monkeypatch, use_fal_image=True, use_fal_video=True)
     monkeypatch.setattr(addon, "premium_active", lambda: True)
     assert addon.premium_enabled_generators() == [] and addon.premium_enabled_media() == ["image", "video"]
-    scene.blendermcp_use_tripo = True
+    prefs.use_tripo = True
     assert addon.premium_enabled_generators() == ["tripo"]
     monkeypatch.setattr(addon, "premium_active", lambda: False)
     assert addon.premium_enabled_media() == []
@@ -353,7 +353,7 @@ OLD_STATUS = {"usage": {"tier": "pro", "standard": {"total": 25, "used": 0, "rem
 
 
 def test_premium_server_from_before_media_is_reported_not_offered(monkeypatch, tmp_path):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True, blendermcp_use_fal_video=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_fal_image=True, use_fal_video=True)
     sent = []
 
     def premium_request(method, path, payload=None, auth=True):
@@ -378,7 +378,7 @@ def test_premium_server_from_before_media_is_reported_not_offered(monkeypatch, t
 
 
 def test_premium_server_with_media_is_offered(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_fal_image=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_fal_image=True)
     status = {**OLD_STATUS, "models": OLD_STATUS["models"] + [{"operation": "image", "model": "nano-banana-pro"}]}
     monkeypatch.setattr(addon, "premium_active", lambda: True)
     monkeypatch.setattr(addon, "premium_request", lambda *a, **k: status)
@@ -393,14 +393,14 @@ def test_premium_server_with_media_is_offered(monkeypatch):
      {"status": "FAILED", "error": "Content policy. This attempt wasn't counted."}),
 ])
 def test_premium_poll_routes_by_kind_whatever_the_mode(monkeypatch, job, expected):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     _premium(monkeypatch, addon, {"pj1": job})
     monkeypatch.setattr(addon, "premium_active", lambda: False)
     assert addon.BlenderMCPServer().poll_media_job(media="video", job_id="pj1", kind="prm") == expected
 
 
 def test_premium_save_downloads_the_job_file(monkeypatch, tmp_path):
-    addon, bpy, _scene = _load_addon(monkeypatch)
+    addon, bpy, _prefs = _load_addon(monkeypatch)
     bpy.data.filepath = str(tmp_path / "shot.blend")
     files = [{"role": "video", "format": "mp4", "url": "https://v3.fal.media/files/v", "file_name": "video.mp4"}]
     _premium(monkeypatch, addon, {"pj1": {"status": "succeeded", "files": files}})
@@ -651,25 +651,25 @@ KLING_KEY = "kling-super-secret-key"
 
 
 def test_kling_status_and_domains(monkeypatch):
-    addon, _bpy, scene = _load_addon(
+    addon, _bpy, prefs = _load_addon(
         monkeypatch,
-        blendermcp_media_image_provider="kling",
-        blendermcp_media_video_provider="kling",
+        media_image_provider="kling",
+        media_video_provider="kling",
     )
     server = addon.BlenderMCPServer()
     off = server.get_media_status()
     assert off["image"]["enabled"] is False and off["image"]["provider"] == "kling"
     assert "https://kling.ai/mcp" in off["image"]["message"]
 
-    scene.blendermcp_use_fal_image = scene.blendermcp_use_fal_video = True
+    prefs.use_fal_image = prefs.use_fal_video = True
     no_key = server.get_media_status()
     assert no_key["video"]["enabled"] is False and "API key" in no_key["video"]["message"]
 
-    scene.blendermcp_kling_api_key = KLING_KEY
-    scene.blendermcp_kling_domain = "com"
-    scene.blendermcp_kling_image_model = "kling-v2"
-    scene.blendermcp_kling_video_model = "kling-v2-6"
-    scene.blendermcp_fal_video_resolution = "768p"
+    prefs.kling_api_key = KLING_KEY
+    prefs.kling_domain = "com"
+    prefs.kling_image_model = "kling-v2"
+    prefs.kling_video_model = "kling-v2-6"
+    prefs.fal_video_resolution = "768p"
     ready = server.get_media_status()
     assert ready["image"]["enabled"] and ready["image"]["provider"] == "kling"
     assert ready["image"]["model"] == "Kling Image V2"
@@ -680,11 +680,11 @@ def test_kling_status_and_domains(monkeypatch):
 def test_kling_image_generation_flow_and_key_privacy(monkeypatch, tmp_path):
     import base64
 
-    addon, bpy, _scene = _load_addon(
+    addon, bpy, _prefs = _load_addon(
         monkeypatch,
-        blendermcp_use_fal_image=True,
-        blendermcp_media_image_provider="kling",
-        blendermcp_kling_api_key=KLING_KEY,
+        use_fal_image=True,
+        media_image_provider="kling",
+        kling_api_key=KLING_KEY,
     )
     bpy.data.filepath = str(tmp_path / "scene.blend")
     calls = []
@@ -732,13 +732,13 @@ def test_kling_image_generation_flow_and_key_privacy(monkeypatch, tmp_path):
 def test_kling_video_keyframes_and_cn_domain(monkeypatch, tmp_path):
     import base64
 
-    addon, bpy, _scene = _load_addon(
+    addon, bpy, _prefs = _load_addon(
         monkeypatch,
-        blendermcp_use_fal_video=True,
-        blendermcp_media_video_provider="kling",
-        blendermcp_kling_domain="com",
-        blendermcp_kling_video_model="kling-v2-6",
-        blendermcp_kling_api_key=KLING_KEY,
+        use_fal_video=True,
+        media_video_provider="kling",
+        kling_domain="com",
+        kling_video_model="kling-v2-6",
+        kling_api_key=KLING_KEY,
     )
     bpy.data.filepath = str(tmp_path / "shot.blend")
     calls = []

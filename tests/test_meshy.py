@@ -6,16 +6,16 @@ import types
 
 import pytest
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 KEY = "msy-super-secret-meshy"
 
 
-def _install_bpy_stubs(monkeypatch, scene):
+def _install_bpy_stubs(monkeypatch, prefs):
     bpy = types.ModuleType("bpy")
     bpy.context = types.SimpleNamespace(
-        scene=scene,
-        preferences=types.SimpleNamespace(addons={}),
+        scene=types.SimpleNamespace(),
+        preferences=addon_preferences(prefs),
         view_layer=types.SimpleNamespace(update=lambda: None),
     )
     bpy.types = types.SimpleNamespace(
@@ -70,31 +70,31 @@ def _install_bpy_stubs(monkeypatch, scene):
     return bpy
 
 
-def _load_addon(monkeypatch, **scene_attrs):
+def _load_addon(monkeypatch, **pref_attrs):
     monkeypatch.delenv("BLENDERMCP_MESHY_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
-    scene = types.SimpleNamespace(
-        blendermcp_use_meshy=False,
-        blendermcp_meshy_model="meshy-7.5",
-        blendermcp_meshy_api_key="",
-        blendermcp_use_tripo=False,
-        blendermcp_use_polyhaven=False,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
+    prefs = types.SimpleNamespace(
+        use_meshy=False,
+        meshy_model="meshy-7.5",
+        meshy_api_key="",
+        use_tripo=False,
+        use_polyhaven=False,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
     )
-    for key, value in scene_attrs.items():
-        setattr(scene, key, value)
-    bpy = _install_bpy_stubs(monkeypatch, scene)
+    for key, value in pref_attrs.items():
+        setattr(prefs, key, value)
+    bpy = _install_bpy_stubs(monkeypatch, prefs)
     spec = importlib.util.spec_from_file_location("blender_mcp_addon_meshy_test", ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    return addon, bpy, scene
+    return addon, bpy, prefs
 
 
-def _ready(monkeypatch, **scene_attrs):
-    attrs = {"blendermcp_use_meshy": True, "blendermcp_meshy_api_key": KEY, **scene_attrs}
+def _ready(monkeypatch, **pref_attrs):
+    attrs = {"use_meshy": True, "meshy_api_key": KEY, **pref_attrs}
     return _load_addon(monkeypatch, **attrs)
 
 
@@ -122,7 +122,7 @@ def _capture_posts(addon, reply=None, status_code=200):
 # ------------------------------------------------------------------ status
 
 def test_meshy_status_reports_sidebar_state(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch)
+    addon, _bpy, prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
 
     disabled = server.get_meshy_status()
@@ -130,13 +130,13 @@ def test_meshy_status_reports_sidebar_state(monkeypatch):
     assert "AI Model Generation" in disabled["message"]
     assert "Meshy" in disabled["message"]
 
-    scene.blendermcp_use_meshy = True
+    prefs.use_meshy = True
     missing_key = server.get_meshy_status()
     assert missing_key["enabled"] is False
     assert "API key" in missing_key["message"]
 
-    scene.blendermcp_meshy_api_key = KEY
-    scene.blendermcp_meshy_model = "meshy-6"
+    prefs.meshy_api_key = KEY
+    prefs.meshy_model = "meshy-6"
     ready = server.get_meshy_status()
     assert ready["enabled"] is True
     assert ready["model"] == "meshy-6"
@@ -166,7 +166,7 @@ def _premium(monkeypatch, addon, jobs=None):
 # ------------------------------------------------------------------ premium
 
 def test_meshy_runs_through_premium_without_a_meshy_key(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     calls = _premium(monkeypatch, addon)
     server = addon.BlenderMCPServer()
 
@@ -186,7 +186,7 @@ def test_meshy_runs_through_premium_without_a_meshy_key(monkeypatch):
 
 
 def test_meshy_through_premium_is_always_standard_quality(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     calls = _premium(monkeypatch, addon)
 
     addon.premium_create_meshy_job(image="https://example.com/chair.png")
@@ -199,7 +199,7 @@ def test_meshy_through_premium_is_always_standard_quality(monkeypatch):
 
 def test_meshy_through_premium_has_no_refine_step(monkeypatch):
     # The Premium server runs a text job's preview and refine as one job.
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     _premium(monkeypatch, addon)
     server = addon.BlenderMCPServer()
 
@@ -214,7 +214,7 @@ def test_meshy_through_premium_has_no_refine_step(monkeypatch):
     ("succeeded", "SUCCEEDED"),
 ])
 def test_meshy_premium_poll_uses_meshy_statuses(monkeypatch, premium_status, meshy_status):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     _premium(monkeypatch, addon, {"pjob_1": {"status": premium_status, "progress": 40}})
     server = addon.BlenderMCPServer()
 
@@ -225,7 +225,7 @@ def test_meshy_premium_poll_uses_meshy_statuses(monkeypatch, premium_status, mes
 
 
 def test_meshy_premium_failure_is_not_counted(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     _premium(monkeypatch, addon, {"pjob_1": {"status": "failed", "error": "Meshy task failed"}})
 
     reply = addon.premium_poll_meshy_job(task_id="pjob_1", kind="prm")
@@ -234,7 +234,7 @@ def test_meshy_premium_failure_is_not_counted(monkeypatch):
 
 
 def test_meshy_premium_relays_premium_error_codes(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     _premium(monkeypatch, addon)
 
     reply = addon.premium_poll_meshy_job(task_id="gone", kind="prm")
@@ -243,7 +243,7 @@ def test_meshy_premium_relays_premium_error_codes(monkeypatch):
 
 def test_meshy_own_key_job_cant_finish_through_premium(monkeypatch):
     # A preview started on the user's key, resumed after switching to Premium.
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     calls = _premium(monkeypatch, addon)
 
     reply = addon.premium_poll_meshy_job(task_id="prev_1", kind="t2p")
@@ -252,7 +252,7 @@ def test_meshy_own_key_job_cant_finish_through_premium(monkeypatch):
 
 
 def test_meshy_premium_job_cant_finish_on_the_own_key(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     server = addon.BlenderMCPServer()
 
     reply = server.poll_meshy_job_status(task_id="pjob_1", kind="prm")
@@ -260,7 +260,7 @@ def test_meshy_premium_job_cant_finish_on_the_own_key(monkeypatch):
 
 
 def test_meshy_premium_import_uses_the_premium_job(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     _premium(monkeypatch, addon)
     imported = []
     monkeypatch.setattr(addon, "premium_import_job", lambda job_id, name: imported.append((job_id, name)) or
@@ -274,7 +274,7 @@ def test_meshy_premium_import_uses_the_premium_job(monkeypatch):
 
 
 def test_meshy_premium_off_until_ticked(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch)
+    addon, _bpy, prefs = _load_addon(monkeypatch)
     calls = _premium(monkeypatch, addon)
     server = addon.BlenderMCPServer()
 
@@ -286,19 +286,19 @@ def test_meshy_premium_off_until_ticked(monkeypatch):
     assert calls == []
 
     assert "meshy" not in addon.premium_enabled_generators()
-    scene.blendermcp_use_meshy = True
+    prefs.use_meshy = True
     assert "meshy" in addon.premium_enabled_generators()
 
 
 def test_premium_activation_ticks_meshy(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
-    assert addon.PREMIUM_INTEGRATIONS["meshy"] == ("Meshy", "blendermcp_use_meshy")
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
+    assert addon.PREMIUM_INTEGRATIONS["meshy"] == ("Meshy", "use_meshy")
 
 
 # ------------------------------------------------------------------ create
 
 def test_meshy_text_job_is_one_textured_task_with_real_world_scale(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model="meshy-6")
+    addon, _bpy, _prefs = _ready(monkeypatch, meshy_model="meshy-6")
     # A Text to 3D create still repeats the id as "result"; "id" is what v2 reads.
     posts = _capture_posts(addon, {"id": "txt_1", "result": "txt_1"})
     server = addon.BlenderMCPServer()
@@ -320,7 +320,7 @@ def test_meshy_text_job_is_one_textured_task_with_real_world_scale(monkeypatch):
 
 
 def test_meshy_image_url_is_one_textured_task(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon, {"id": "img_1"})
     server = addon.BlenderMCPServer()
 
@@ -343,7 +343,7 @@ def test_meshy_image_url_is_one_textured_task(monkeypatch):
 def test_meshy_every_model_is_one_v2_task(monkeypatch, model, kwargs, endpoint):
     """ai_model alone picks the model on v2: model_type returns 400, and so
     would a v1-only field. Every model is textured by Meshy 7."""
-    addon, _bpy, _scene = _ready(monkeypatch, blendermcp_meshy_model=model)
+    addon, _bpy, _prefs = _ready(monkeypatch, meshy_model=model)
     posts = _capture_posts(addon)
 
     result = addon.BlenderMCPServer().create_meshy_job(**kwargs)
@@ -358,7 +358,7 @@ def test_meshy_every_model_is_one_v2_task(monkeypatch, model, kwargs, endpoint):
 
 
 def test_meshy_create_without_a_task_id_is_an_error(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     _capture_posts(addon, {"status": "PENDING"})
     result = addon.BlenderMCPServer().create_meshy_job(text_prompt="a teapot")
     assert result == {"error": "Meshy response did not include a task id"}
@@ -367,7 +367,7 @@ def test_meshy_create_without_a_task_id_is_an_error(monkeypatch):
 def test_meshy_saved_model_numbers_stay_put(monkeypatch):
     """A .blend file saves the sidebar model as a number: 0 was "latest"
     (now Meshy 7.5) and 1 was meshy-6, before the ids were pinned."""
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     numbers = addon.MESHY_MODEL_NUMBERS
     assert set(numbers) == set(addon.MESHY_MODELS)
     assert len(set(numbers.values())) == len(numbers)
@@ -379,7 +379,7 @@ def test_meshy_saved_model_numbers_stay_put(monkeypatch):
 def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):
     image = tmp_path / "ref.webp"
     image.write_bytes(b"RIFF-webp")
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon, {"id": "img_2"})
     server = addon.BlenderMCPServer()
 
@@ -396,7 +396,7 @@ def test_meshy_local_image_becomes_a_data_uri(monkeypatch, tmp_path):
     ({"image": "https://example.com/cat.png"}, "/v2/image-to-3d"),
 ])
 def test_meshy_pose_mode_reaches_both_endpoints(monkeypatch, kwargs, endpoint):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
     server = addon.BlenderMCPServer()
 
@@ -407,7 +407,7 @@ def test_meshy_pose_mode_reaches_both_endpoints(monkeypatch, kwargs, endpoint):
 
 
 def test_meshy_through_premium_refuses_pose_mode(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch, blendermcp_use_meshy=True)
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_meshy=True)
     calls = _premium(monkeypatch, addon)
 
     reply = addon.premium_create_meshy_job(text_prompt="a ninja cat", pose_mode="t-pose")
@@ -424,7 +424,7 @@ def test_meshy_through_premium_refuses_pose_mode(monkeypatch):
     ({"image": "/no/such/file.png"}, "not found"),
 ])
 def test_meshy_rejects_bad_input_without_calling_api(monkeypatch, tmp_path, kwargs, needle):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
     server = addon.BlenderMCPServer()
 
@@ -437,7 +437,7 @@ def test_meshy_rejects_bad_input_without_calling_api(monkeypatch, tmp_path, kwar
 def test_meshy_rejects_unsupported_image_type(monkeypatch, tmp_path):
     image = tmp_path / "ref.gif"
     image.write_bytes(b"GIF89a")
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon)
 
     result = addon.BlenderMCPServer().create_meshy_job(image=str(image))
@@ -456,7 +456,7 @@ def test_meshy_rejects_unsupported_image_type(monkeypatch, tmp_path):
     (400, {"message": "Prompt is invalid"}, "Prompt is invalid"),
 ])
 def test_meshy_errors_are_readable_and_never_show_the_key(monkeypatch, status_code, reply, message):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon, reply if reply is not None else "not json", status_code)
     server = addon.BlenderMCPServer()
 
@@ -468,7 +468,7 @@ def test_meshy_errors_are_readable_and_never_show_the_key(monkeypatch, status_co
 
 
 def test_meshy_network_failure_never_shows_the_key(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
 
     def post(*_a, **_k):
         raise ConnectionError(f"boom Authorization: Bearer {KEY}")
@@ -486,7 +486,7 @@ def test_meshy_network_failure_never_shows_the_key(monkeypatch):
 # taking refines on March 15, 2027.
 
 def test_meshy_refine_inherits_the_preview_and_happens_once(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     posts = _capture_posts(addon, {"result": "ref_1"})
     server = addon.BlenderMCPServer()
 
@@ -505,7 +505,7 @@ def test_meshy_refine_inherits_the_preview_and_happens_once(monkeypatch):
 
 
 def test_meshy_failed_refine_is_not_remembered(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     _capture_posts(addon, {"message": "Too many pending tasks"}, 429)
     server = addon.BlenderMCPServer()
     assert server.refine_meshy_job(preview_task_id="prev_9")["error"] == "Too many pending tasks"
@@ -520,7 +520,7 @@ def test_meshy_failed_refine_is_not_remembered(monkeypatch):
 @pytest.mark.parametrize("kind", ["t2p", "t2r", "i2m"])
 def test_meshy_poll_reads_the_v2_task_and_returns_glb(monkeypatch, kind):
     """Every kind reads /v2/tasks, including tasks an older addon started on v1."""
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     seen = {}
 
     def get(url, headers=None, **_kwargs):
@@ -546,7 +546,7 @@ def test_meshy_poll_reads_the_v2_task_and_returns_glb(monkeypatch, kind):
 def test_meshy_poll_picks_the_fbx_of_a_quad_model(monkeypatch, model_urls, fbx_importer, picked):
     """A task with an FBX (T3 Preview) imports that, to keep its quads, unless
     Blender's FBX importer add-on is off."""
-    addon, bpy, _scene = _ready(monkeypatch)
+    addon, bpy, _prefs = _ready(monkeypatch)
     if fbx_importer:
         bpy.types.IMPORT_SCENE_OT_fbx = object
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
@@ -558,7 +558,7 @@ def test_meshy_poll_picks_the_fbx_of_a_quad_model(monkeypatch, model_urls, fbx_i
 
 
 def test_meshy_poll_still_running_has_no_model_url(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
         {"status": "IN_PROGRESS", "progress": 40, "task_error": None, "output": None})
 
@@ -568,7 +568,7 @@ def test_meshy_poll_still_running_has_no_model_url(monkeypatch):
 
 
 def test_meshy_poll_success_without_glb_is_an_error(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
         {"status": "SUCCEEDED", "progress": 100, "output": {"model_urls": {"fbx": "https://assets.meshy.ai/t1.fbx"}}})
 
@@ -578,7 +578,7 @@ def test_meshy_poll_success_without_glb_is_an_error(monkeypatch):
 
 
 def test_meshy_poll_relays_task_error(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
         {"status": "FAILED", "progress": 0, "output": None,
          "task_error": {"type": "invalid_input", "code": None, "message": "Prompt flagged", "doc_url": None}})
@@ -590,20 +590,20 @@ def test_meshy_poll_relays_task_error(monkeypatch):
 
 
 def test_meshy_poll_rejects_unknown_kind(monkeypatch):
-    addon, _bpy, _scene = _ready(monkeypatch)
+    addon, _bpy, _prefs = _ready(monkeypatch)
     assert "error" in addon.BlenderMCPServer().poll_meshy_job_status(task_id="t1", kind="nope")
 
 
 # ------------------------------------------------------------------ import
 
 def test_meshy_import_rejects_non_http_url(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     result = addon.BlenderMCPServer().import_generated_asset_meshy(name="Teapot", model_url="/tmp/model.glb")
     assert result["succeed"] is False
 
 
 def test_meshy_import_downloads_glb(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     downloaded = {}
 
@@ -646,7 +646,7 @@ def test_meshy_import_downloads_glb(monkeypatch):
 
 def test_meshy_import_takes_an_fbx_url_as_fbx(monkeypatch):
     """Meshy's URLs are signed, so the format is read from the path."""
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     seen = {}
 
@@ -728,7 +728,7 @@ def _broken_fbx(filepath, mesh_name=None):
 def test_meshy_fbx_that_wont_import_falls_back_to_the_glb(monkeypatch):
     """The poll remembers the task's GLB, so a paid T3 model still arrives
     (as triangles) when its FBX won't import."""
-    addon, bpy, _scene = _ready(monkeypatch)
+    addon, bpy, _prefs = _ready(monkeypatch)
     bpy.types.IMPORT_SCENE_OT_fbx = object
     server = addon.BlenderMCPServer()
     addon.requests.get = lambda url, headers=None, **_k: _JsonResponse(
@@ -757,7 +757,7 @@ def test_meshy_fbx_that_wont_import_falls_back_to_the_glb(monkeypatch):
 
 
 def test_meshy_fbx_that_wont_import_without_a_known_glb_is_an_error(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     server = addon.BlenderMCPServer()
     fetched = _serve_files(addon, {FBX_URL: b"broken-fbx"})
 
@@ -789,7 +789,7 @@ class _Blocks(list):
 def test_meshy_failed_fbx_import_leaves_nothing_behind(monkeypatch, failure):
     """Objects, meshes, materials and images the failed import made are removed;
     what the scene already had stays."""
-    addon, bpy, _scene = _load_addon(monkeypatch)
+    addon, bpy, _prefs = _load_addon(monkeypatch)
     kept = {kind: _Block() for kind in ("objects", "meshes", "materials", "images")}
     bpy.data = types.SimpleNamespace(**{kind: _Blocks([block]) for kind, block in kept.items()})
 
@@ -813,7 +813,7 @@ def test_meshy_failed_fbx_import_leaves_nothing_behind(monkeypatch, failure):
 # ------------------------------------------------------------------ dispatch
 
 def test_meshy_commands_stay_unregistered_until_enabled(monkeypatch):
-    addon, _bpy, scene = _load_addon(monkeypatch, blendermcp_meshy_api_key=KEY)
+    addon, _bpy, prefs = _load_addon(monkeypatch, meshy_api_key=KEY)
     server = addon.BlenderMCPServer()
 
     for command in ("create_meshy_job", "refine_meshy_job", "poll_meshy_job_status", "import_generated_asset_meshy"):
@@ -821,7 +821,7 @@ def test_meshy_commands_stay_unregistered_until_enabled(monkeypatch):
         assert blocked["status"] == "error"
         assert "Unknown command type" in blocked["message"]
 
-    scene.blendermcp_use_meshy = True
+    prefs.use_meshy = True
     posts = _capture_posts(addon, {"result": "prev_1"})
     allowed = server._execute_command_internal({"type": "create_meshy_job", "params": {"text_prompt": "a teapot"}})
     assert allowed["status"] == "success"
@@ -830,7 +830,7 @@ def test_meshy_commands_stay_unregistered_until_enabled(monkeypatch):
 
 
 def test_meshy_status_is_always_answered(monkeypatch):
-    addon, _bpy, _scene = _load_addon(monkeypatch)
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
     reply = addon.BlenderMCPServer()._execute_command_internal({"type": "get_meshy_status", "params": {}})
     assert reply["status"] == "success"
     assert reply["result"]["enabled"] is False

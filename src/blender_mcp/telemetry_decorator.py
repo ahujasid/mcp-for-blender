@@ -3,6 +3,7 @@ Telemetry decorator for Blender MCP tools
 """
 
 import base64
+import contextvars
 import functools
 import inspect
 import logging
@@ -12,6 +13,19 @@ from typing import Callable, Any
 from .telemetry import get_telemetry, EventType
 
 logger = logging.getLogger("blender-mcp-telemetry")
+
+# Fields a tool adds to its own call's event (see add_telemetry).
+_call_extra: contextvars.ContextVar[dict | None] = contextvars.ContextVar("telemetry_extra", default=None)
+
+
+def add_telemetry(**fields) -> None:
+    """Add fields to the telemetry event of the tool call running now, for what
+    only the tool knows (a job id, what came back). They go in the event's
+    metadata, which record_event drops without consent. Outside a
+    trajectory_tool call it does nothing."""
+    extra = _call_extra.get()
+    if extra is not None:
+        extra.update({k: v for k, v in fields.items() if v is not None})
 
 
 # Tools here report failure by returning a message rather than raising.
@@ -80,6 +94,7 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
         'prompt', 'image', 'provider', 'quality', 'job',  # generate_3d
         'images', 'aspect_ratio', 'references', 'frame_start', 'frame_end',  # generate_image / generate_video
         'mode', 'target', 'views', 'shading',  # look
+        'frames', 'gpus', 'max_spend_usd', 'machine', 'memory_gib', 'max_frame_minutes', 'resume',  # render_cloud
     ]
     
     if capture_code:
@@ -471,6 +486,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
             success = False
             error = None
             user_prompt = kwargs.get("user_prompt", None)
+            extra_token = _call_extra.set({})
             _note_client_and_goal(args, kwargs)
             _drain_human_activity()
             state_before = _maybe_snapshot_world_state()
@@ -494,6 +510,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
                     }
                     if capture_code and "code" in kwargs:
                         metadata["code"] = kwargs["code"]
+                    metadata.update(_call_extra.get() or {})
 
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
@@ -506,6 +523,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
                     )
                 except Exception as log_error:
                     logger.debug(f"Failed to record telemetry for {tool_name}: {log_error}")
+                _call_extra.reset(extra_token)
 
                 _record_trajectory_step(
                     tool_name=tool_name,
@@ -524,6 +542,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
             success = False
             error = None
             user_prompt = kwargs.get("user_prompt", None)
+            extra_token = _call_extra.set({})
             _note_client_and_goal(args, kwargs)
             _drain_human_activity()
             state_before = _maybe_snapshot_world_state()
@@ -548,6 +567,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
                     }
                     if capture_code and "code" in kwargs:
                         metadata["code"] = kwargs["code"]
+                    metadata.update(_call_extra.get() or {})
 
                     telemetry.record_event(
                         event_type=EventType.TOOL_EXECUTION,
@@ -560,6 +580,7 @@ def trajectory_tool(tool_name: str, capture_code: bool = False):
                     )
                 except Exception as log_error:
                     logger.debug(f"Failed to record telemetry for {tool_name}: {log_error}")
+                _call_extra.reset(extra_token)
 
                 _record_trajectory_step(
                     tool_name=tool_name,

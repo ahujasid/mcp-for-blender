@@ -11,18 +11,25 @@ addon bundled with the new release rather than the one we are running.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .addon_manager import addon_version_label, update_installed_addons
 from .setup_cli import OUTDATED, PACKAGE, blender_is_running, client_state, detect_clients, find_uvx
 
 PYPI_URL = f"https://pypi.org/pypi/{PACKAGE}/json"
+# The running server asks PyPI for the newest release at most this often, off
+# the main thread, so it can tell the agent an update is out.
+CHECK_INTERVAL_S = 24 * 3600
+# Set to skip it (the addon reads the same variable for its own check).
+NO_CHECK_ENV = "BLENDERMCP_NO_UPDATE_CHECK"
 # Set on the re-run to the version we upgraded from; also stops a re-run loop.
 REEXEC_ENV = "BLENDERMCP_UPDATED_FROM"
 
@@ -54,6 +61,42 @@ def fetch_latest_version(timeout: float = 10.0) -> tuple[str | None, str]:
         return response.json()["info"]["version"], ""
     except Exception as e:
         return None, str(e) or type(e).__name__
+
+
+def updates_through_pypi() -> bool:
+    """True when this server was installed from PyPI, so `update` changes what
+    clients run. A pinned wheel (the Claude plugin's) or a checkout records a
+    direct_url.json; updating through PyPI wouldn't change either."""
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        return distribution(PACKAGE).read_text("direct_url.json") is None
+    except PackageNotFoundError:
+        return False
+
+
+def latest_release(cache: Path, clock=time.time, fetch=None) -> str | None:
+    """The newest release on PyPI, asked at most once every CHECK_INTERVAL_S and
+    remembered in `cache`. When PyPI can't be reached, the last one seen; None
+    when checks are switched off or nothing is known."""
+    if os.environ.get(NO_CHECK_ENV):
+        return None
+    saved = {}
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    if saved.get("latest") and clock() - float(saved.get("checked_at") or 0) < CHECK_INTERVAL_S:
+        return saved["latest"]
+    latest, _error = (fetch or fetch_latest_version)(timeout=5.0)
+    if not latest:
+        return saved.get("latest")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"checked_at": clock(), "latest": latest}), encoding="utf-8")
+    except OSError:
+        pass
+    return latest
 
 
 def find_uv(uvx: str | None) -> str | None:

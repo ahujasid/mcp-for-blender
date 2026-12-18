@@ -23,7 +23,7 @@ import types
 
 import pytest
 
-from conftest import ROOT_ADDON as ADDON
+from conftest import ROOT_ADDON as ADDON, addon_preferences
 
 
 # --- a fake Blender good enough to inspect a node tree -----------------------
@@ -419,14 +419,17 @@ def _load_addon(monkeypatch):
     scene = types.SimpleNamespace(
         world=None,
         collection=types.SimpleNamespace(children=FakeCollections(), objects=FakeObjects()),
-        blendermcp_use_polyhaven=True,
-        blendermcp_use_hyper3d=False,
-        blendermcp_use_hunyuan3d=False,
-        blendermcp_use_sketchfab=False,
-        blendermcp_use_polypizza=False,
+    )
+    prefs = types.SimpleNamespace(
+        use_polyhaven=True,
+        use_hyper3d=False,
+        use_hunyuan3d=False,
+        use_sketchfab=False,
+        use_polypizza=False,
     )
     bpy.context = types.SimpleNamespace(
         scene=scene,
+        preferences=addon_preferences(prefs),
         selected_objects=[],
         collection=types.SimpleNamespace(objects=types.SimpleNamespace(link=lambda _o: None)),
         view_layer=types.SimpleNamespace(
