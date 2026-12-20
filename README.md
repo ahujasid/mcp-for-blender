@@ -912,6 +912,7 @@ requires your own fal.ai API key. The trial key button is hidden in fal.ai mode.
 | Problem | Fix |
 |---|---|
 | **Connection issues** | Make sure the Blender addon server is running, and the MCP server is configured on Claude. **Do not** run the `uvx` command in the terminal. Sometimes the first command won't go through, but after that it starts working. |
+| **Windows: Blender from the Microsoft Store** | Open Blender once so it creates its user folders, then run setup. If setup cannot launch the Store executable, enable the add-on in Blender under **Edit → Preferences → Add-ons**. |
 | **Windows: OS error 4551 / Code Integrity blocks `mcp-for-blender.exe`** | Smart App Control blocks the unsigned launcher. Run it with `py -m blender_mcp` instead; see [Install without uv](#install-without-uv). |
 | **Timeout errors** | Try simplifying your requests or breaking them into smaller steps. |
 | **Blender freezes during a Poly Haven download** | Assets are downloaded on Blender's main thread, so the UI stops responding until the transfer finishes. File size grows roughly fourfold per resolution step, so ask for 1k or 2k unless the asset is held close to camera. |
