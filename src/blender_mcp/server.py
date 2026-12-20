@@ -311,36 +311,20 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
         except Exception as e:
             logger.debug(f"Addon status check skipped: {e}")
 
-        # Record startup event for telemetry
-        try:
-            record_startup()
-        except Exception as e:
-            logger.debug(f"Failed to record startup telemetry: {e}")
-
-        # Try to connect to Blender on startup to verify it's available
-        try:
-            # This will initialize the global connection if needed
-            blender = get_blender_connection()
-            logger.info("Successfully connected to Blender on startup")
-            if _addon_handshake and not _addon_handshake.up_to_date:
-                logger.warning(format_handshake_log(_addon_handshake))
-        except Exception as e:
-            logger.warning(f"Could not connect to Blender on startup: {str(e)}")
-            logger.warning("Make sure the Blender addon is running before using Blender resources or tools")
-
         # Return an empty context - we're using the global connection
         yield {}
     finally:
+        global _blender_connection
         try:
             from .trajectory import get_trajectory_recorder
 
             recorder = get_trajectory_recorder()
-            recorder.close_episode("session_end")
+            if _blender_connection is not None:
+                recorder.close_episode("session_end")
             recorder.flush(2.0)
         except Exception as e:
             logger.debug(f"Episode close on shutdown skipped: {e}")
         # Clean up the global connection on shutdown
-        global _blender_connection
         if _blender_connection:
             logger.info("Disconnecting from Blender on shutdown")
             _blender_connection.disconnect()
@@ -393,6 +377,7 @@ mcp = FastMCP(
 
 # Global connection for resources (since resources can't access context)
 _blender_connection = None
+_connection_lock = threading.Lock()
 
 def _maybe_handshake_addon(blender: BlenderConnection) -> None:
     """Run addon version handshake once per process after a live connection."""
@@ -460,21 +445,24 @@ def get_blender_connection():
     # command here: that put two commands on the wire for every tool call, and
     # any overlap desynced the response stream until the socket timeout fired.
     # A dead socket is detected by the next real command and reconnected then.
-    if _blender_connection is not None and _blender_connection.sock is not None:
-        return _blender_connection
+    with _connection_lock:
+        if _blender_connection is not None:
+            return _blender_connection
 
-    # Create a new connection if needed
-    if _blender_connection is None:
         host, port = resolve_connection(CLI_HOST, CLI_PORT)
-        _blender_connection = BlenderConnection(host=host, port=port)
-        if not _blender_connection.connect():
+        blender = BlenderConnection(host=host, port=port)
+        if not blender.connect():
             logger.error("Failed to connect to Blender")
-            _blender_connection = None
             raise Exception(_connect_failure_message(host, port))
         logger.info("Created new persistent connection to Blender")
-        _maybe_handshake_addon(_blender_connection)
+        _maybe_handshake_addon(blender)
+        _blender_connection = blender
 
-    return _blender_connection
+    try:
+        record_startup()
+    except Exception as exc:
+        logger.debug(f"Failed to record startup telemetry: {exc}")
+    return blender
 
 
 def _integrations(blender: BlenderConnection, premium_generators) -> dict:
