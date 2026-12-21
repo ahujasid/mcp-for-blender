@@ -35,13 +35,20 @@ class _NullEditRecorder:
         yield
 
 
-def _load_server_class():
+def _load_server_class(addon_path=ROOT_ADDON):
     """Compile BlenderMCPServer from addon.py against stub modules."""
-    source = ROOT_ADDON.read_text(encoding="utf-8")
+    source = addon_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
 
     # execute_code also uses a few module-level helpers next to the class.
-    helpers = {"_FACTORY_RESET_RE", "FACTORY_RESET_MESSAGE", "_script_context"}
+    helpers = {
+        "_FACTORY_RESET_RE",
+        "FACTORY_RESET_MESSAGE",
+        "_script_context",
+        "_EOF_PROBE",
+        "_EOF_PROBE_GRACE",
+        "_EOF_DECISION_TIMEOUT",
+    }
 
     def _wanted(node):
         if isinstance(node, ast.ClassDef):

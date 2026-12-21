@@ -1443,6 +1443,20 @@ def _script_context():
         yield
 
 
+# #391: a client that half-closes (shutdown(SHUT_WR); Node's socket.end())
+# is done sending but still reading the response the drain owes it. TCP
+# reports that and a full close identically - EOF - until we write: the
+# fully closed peer's stack answers with RST. One whitespace byte probes
+# it; JSON readers ignore leading whitespace, so it cannot confuse the
+# response that follows. _EOF_PROBE_GRACE is how long the handler waits
+# for a possible RST before concluding the peer is still reading;
+# _EOF_DECISION_TIMEOUT bounds how long the drain waits for that
+# classification before treating the client as gone (#430).
+_EOF_PROBE = b" "
+_EOF_PROBE_GRACE = 0.05
+_EOF_DECISION_TIMEOUT = 0.25
+
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1464,6 +1478,14 @@ class BlenderMCPServer:
         # Live client sockets, so stop() can unblock threads parked in recv().
         self._clients = set()
         self._clients_lock = threading.Lock()
+        # #391: a response is sent by the drain after the client handler has
+        # already gone, so the handler must not close a socket that still
+        # owes a response. Count what is owed per client, which EOF'd
+        # clients the handler is still classifying (half-close vs. gone),
+        # and which of them a reader remains for.
+        self._pending_responses = {}
+        self._probing_clients = set()
+        self._read_closed_clients = set()
 
     def _get_config_value(self, pref_attr, env_var=None):
         """Read config in order: addon preferences -> env var."""
@@ -1623,6 +1645,9 @@ class BlenderMCPServer:
         with self._clients_lock:
             clients = list(self._clients)
             self._clients.clear()
+            self._pending_responses.clear()
+            self._probing_clients.clear()
+            self._read_closed_clients.clear()
         for client in clients:
             try:
                 client.shutdown(socket.SHUT_RDWR)
@@ -1707,9 +1732,13 @@ class BlenderMCPServer:
             # A client that gave up while an earlier command held the main
             # thread (a long import or boolean) isn't waiting for this one.
             # Running it anyway kept Blender busy with abandoned retries long
-            # after the long command finished (#430).
-            if self._client_gone(client):
+            # after the long command finished (#430). A client that only
+            # half-closed is still reading, though, and must get its answer
+            # (#391); _should_skip_command() tells the two apart.
+            if self._should_skip_command(client):
                 print(f"Skipped command {command.get('type')}: client disconnected before it ran")
+                with self._clients_lock:
+                    self._pending_responses.pop(client, None)
                 continue
 
             try:
@@ -1725,8 +1754,11 @@ class BlenderMCPServer:
 
             try:
                 client.sendall(response_json.encode('utf-8'))
+                send_failed = False
             except Exception:
+                send_failed = True
                 print("Failed to send response - client disconnected")
+            self._settle_response(client, send_failed)
 
         return 0.05
 
@@ -1758,6 +1790,121 @@ class BlenderMCPServer:
         except (OSError, ValueError):
             return True
 
+    def _should_skip_command(self, client):
+        """True when no reader is left for this client's queued response.
+
+        A client the handler already released is gone: skip it (#430). A
+        client that half-closed - done sending, still reading - is recorded
+        in _read_closed_clients and must be answered (#391). One that reads
+        as EOF while no decision is recorded yet is mid-classification:
+        wait briefly for the handler's probe instead of guessing, so a
+        response is never skipped on a timing technicality.
+        """
+        deadline = time.monotonic() + _EOF_DECISION_TIMEOUT
+        while True:
+            with self._clients_lock:
+                if client in self._read_closed_clients:
+                    return False
+                if client not in self._clients:
+                    return True
+                probing = client in self._probing_clients
+            if not probing and not self._client_gone(client):
+                return False
+            if time.monotonic() >= deadline:
+                # The handler never classified it; treat it as gone rather
+                # than run commands for a socket nobody may read.
+                return True
+            time.sleep(0.005)
+
+    def _probe_peer_still_reading(self, client):
+        """True if a peer that just sent EOF can still read our writes.
+
+        A half-close and a full close look identical to recv() - EOF - until
+        we write: a fully closed peer's stack answers with RST, which shows
+        up as SO_ERROR or a reset on the next read, while a half-closed peer
+        keeps the connection healthy (#391). See _EOF_PROBE for why the
+        probe byte is a space.
+        """
+        try:
+            client.sendall(_EOF_PROBE)
+        except OSError:
+            return False
+        deadline = time.monotonic() + _EOF_PROBE_GRACE
+        while time.monotonic() < deadline:
+            try:
+                if client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    return False
+                if select.select([client], [], [], 0)[0]:
+                    try:
+                        client.recv(1, socket.MSG_PEEK)
+                    except (OSError, ValueError):
+                        return False
+            except (OSError, ValueError):
+                return False
+            time.sleep(0.005)
+        return True
+
+    def _hold_socket_for_pending_response(self, client):
+        """EOF with responses still owed: keep the socket only if a reader remains.
+
+        The handler thread is done with the socket either way; from here the
+        drain owns it and _settle_response() closes it once the last owed
+        response is sent or lost.
+        """
+        with self._clients_lock:
+            self._probing_clients.add(client)
+        try:
+            still_reading = self._probe_peer_still_reading(client)
+        except Exception:
+            still_reading = False
+        finally:
+            with self._clients_lock:
+                self._probing_clients.discard(client)
+        keep = still_reading and self.running
+        with self._clients_lock:
+            if keep:
+                self._read_closed_clients.add(client)
+                # The drain can answer the last owed response while the probe
+                # is still running (it skipped the wait on a still-connected
+                # socket). Nothing is left to send then, so don't strand the
+                # socket in _read_closed_clients waiting for a settle that
+                # already happened (#391).
+                if self._pending_responses.get(client, 0) <= 0:
+                    self._read_closed_clients.discard(client)
+                    keep = False
+        if not keep:
+            self._release_client(client)
+
+    def _release_client(self, client):
+        """Forget a client socket everywhere and close it."""
+        with self._clients_lock:
+            self._clients.discard(client)
+            self._probing_clients.discard(client)
+            self._read_closed_clients.discard(client)
+            self._pending_responses.pop(client, None)
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    def _settle_response(self, client, send_failed):
+        """Account for one sent (or lost) response and close what is finished.
+
+        A half-closed client's socket survives each response until the last
+        one is accounted for; a failed send means the socket is dead, so
+        release it at once instead of trying the queued remainder (#391).
+        """
+        with self._clients_lock:
+            pending = self._pending_responses.get(client, 0)
+            if pending > 1:
+                self._pending_responses[client] = pending - 1
+            else:
+                self._pending_responses.pop(client, None)
+            read_closed = client in self._read_closed_clients
+            close = send_failed or (read_closed and pending <= 1)
+        if close:
+            self._release_client(client)
+
     def _handle_client(self, client):
         """Handle connected client"""
         print("Client handler started")
@@ -1774,7 +1921,15 @@ class BlenderMCPServer:
                 try:
                     data = client.recv(8192)
                     if not data:
-                        print("Client disconnected")
+                        if self.running and self._pending_responses.get(client, 0) > 0:
+                            # EOF ends the request stream, not necessarily the
+                            # connection: the client may have half-closed and
+                            # still be reading the response the drain owes it
+                            # (#391). Hand the socket over unless the probe
+                            # shows the peer is fully gone.
+                            self._hold_socket_for_pending_response(client)
+                        else:
+                            print("Client disconnected")
                         break
 
                     buffer += data
@@ -1787,7 +1942,11 @@ class BlenderMCPServer:
                         # bpy.app.timers.register() from here - it is not
                         # thread-safe and the callback can be silently lost.
                         print(f"Queued command: {command.get('type')}")
-                        self.command_queue.put((command, client))
+                        with self._clients_lock:
+                            self._pending_responses[client] = (
+                                self._pending_responses.get(client, 0) + 1
+                            )
+                            self.command_queue.put((command, client))
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         # Incomplete data, wait for more. A multi-byte UTF-8
                         # character can land split across a recv() chunk
@@ -1804,11 +1963,12 @@ class BlenderMCPServer:
             print(f"Error in client handler: {str(e)}")
         finally:
             with self._clients_lock:
-                self._clients.discard(client)
-            try:
-                client.close()
-            except:
-                pass
+                # #391: a client whose EOF was handed to the drain keeps its
+                # socket open; the drain closes it after the last owed
+                # response. Everything else is released here.
+                deferred = client in self._read_closed_clients
+            if not deferred:
+                self._release_client(client)
             print("Client handler stopped")
 
     def execute_command(self, command):
