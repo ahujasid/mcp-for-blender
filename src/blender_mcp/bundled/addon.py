@@ -28,7 +28,7 @@ import hashlib, hmac, base64
 import os.path as osp
 from collections import deque
 from urllib.parse import quote, urlencode, urljoin, urlparse, urlunparse, parse_qsl
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from bpy.app.handlers import persistent
 
 bl_info = {
@@ -1417,6 +1417,46 @@ FACTORY_RESET_MESSAGE = (
 )
 
 
+# WM operators that load a file and leave bpy.context.window cleared on exit
+# (wm_file_read_post -> CTX_wm_window_set(C, NULL)), invalidating any active
+# temp_override for the rest of the same execute_code script (#463).
+_FILE_LOAD_WM_OPS = frozenset({
+    "read_homefile",
+    "open_mainfile",
+    "revert_mainfile",
+    "recover_last_session",
+    "recover_auto_save",
+})
+
+
+def _view3d_override():
+    """Return temp_override kwargs for the first window's 3D Viewport."""
+    override = {}
+    with suppress(Exception):
+        if hasattr(bpy.context, "temp_override"):
+            window = getattr(bpy.context, "window", None)
+            if window is None:
+                wm = getattr(bpy.context, "window_manager", None)
+                if wm is None and hasattr(bpy, "data") and bpy.data.window_managers:
+                    wm = bpy.data.window_managers[0]
+                if wm is not None and wm.windows:
+                    window = wm.windows[0]
+            if window is not None:
+                override["window"] = window
+                screen = getattr(window, "screen", None)
+                area = (
+                    next((a for a in screen.areas if a.type == "VIEW_3D"), None)
+                    if screen is not None
+                    else None
+                )
+                if area is not None:
+                    override["area"] = area
+                    region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                    if region is not None:
+                        override["region"] = region
+    return override
+
+
 @contextmanager
 def _script_context():
     """The context a script would have if run from the 3D Viewport.
@@ -1424,23 +1464,78 @@ def _script_context():
     Commands run from a timer, where bpy.context has no area or region and, on
     some setups (xvfb), no window either. Operators that poll for one then
     fail, and bpy.context.object can be missing (#429).
+
+    File-loading operators like bpy.ops.wm.read_homefile() clear the window
+    context on exit, invalidating the outer override for the rest of the same
+    script (#463). Re-enter a fresh override right after those operators run.
     """
-    override = {}
-    with suppress(Exception):
-        if hasattr(bpy.context, "temp_override"):
-            window = bpy.context.window or bpy.context.window_manager.windows[0]
-            override["window"] = window
-            area = next((a for a in window.screen.areas if a.type == "VIEW_3D"), None)
-            if area is not None:
-                override["area"] = area
-                region = next((r for r in area.regions if r.type == "WINDOW"), None)
-                if region is not None:
-                    override["region"] = region
-    if not override:
-        yield
-        return
-    with bpy.context.temp_override(**override):
-        yield
+    with ExitStack() as stack:
+        active = True
+
+        def _apply_override():
+            if not active:
+                return
+            override = _view3d_override()
+            if override:
+                with suppress(Exception):
+                    stack.enter_context(bpy.context.temp_override(**override))
+
+        class _RefreshingOp:
+            def __init__(self, op):
+                self._op = op
+
+            def __call__(self, *args, **kwargs):
+                result = self._op(*args, **kwargs)
+                if result != {"CANCELLED"}:
+                    _apply_override()
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self._op, name)
+
+            def __repr__(self):
+                return repr(self._op)
+
+        class _RefreshingWmOps:
+            def __init__(self, wm_ops):
+                self._wm_ops = wm_ops
+
+            def __getattr__(self, name):
+                attr = getattr(self._wm_ops, name)
+                if name in _FILE_LOAD_WM_OPS and callable(attr):
+                    return _RefreshingOp(attr)
+                return attr
+
+            def __dir__(self):
+                return dir(self._wm_ops)
+
+        _apply_override()
+
+        ops = getattr(bpy, "ops", None)
+        ops_dict = getattr(ops, "__dict__", None) if ops is not None else None
+        had_wm = isinstance(ops_dict, dict) and "wm" in ops_dict
+        orig_wm = ops_dict["wm"] if had_wm else None
+        wm_ops = None
+        if ops is not None:
+            with suppress(Exception):
+                wm_ops = getattr(ops, "wm", None)
+
+        installed = False
+        if wm_ops is not None:
+            with suppress(Exception):
+                setattr(ops, "wm", _RefreshingWmOps(wm_ops))
+                installed = True
+
+        try:
+            yield
+        finally:
+            active = False
+            if installed:
+                if had_wm:
+                    setattr(ops, "wm", orig_wm)
+                else:
+                    with suppress(Exception):
+                        delattr(ops, "wm")
 
 
 class BlenderMCPServer:
