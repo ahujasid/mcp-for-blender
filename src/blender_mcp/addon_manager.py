@@ -223,12 +223,20 @@ def blender_config_base() -> Path | None:
 
 
 def blender_config_bases() -> list[Path]:
-    """Every per-user Blender folder: the native one, plus Flatpak's sandboxed one on Linux."""
+    """Per-user Blender folders, including sandboxed installs."""
     base = blender_config_base()
     bases = [base] if base else []
     if sys.platform.startswith("linux"):
         # Flatpak Blender keeps its config inside the sandbox, not in ~/.config.
         bases.append(Path.home() / ".var" / "app" / "org.blender.Blender" / "config" / "blender")
+    elif sys.platform == "win32" and (local_appdata := os.environ.get("LOCALAPPDATA")):
+        # The Microsoft Store package redirects Blender's roaming AppData.
+        # Discover its per-user files without accessing protected WindowsApps.
+        packages = Path(local_appdata) / "Packages"
+        for package in sorted(packages.glob("BlenderFoundation.Blender_*")):
+            store_base = package / "LocalCache" / "Roaming" / "Blender Foundation" / "Blender"
+            if store_base.is_dir():
+                bases.append(store_base)
     return bases
 
 

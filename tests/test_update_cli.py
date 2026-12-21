@@ -138,6 +138,31 @@ def test_latest_release_updates_addon_without_rerunning(quiet, monkeypatch, caps
     assert "setup" in out  # addon not installed → points at setup
 
 
+def test_update_finds_existing_microsoft_store_addon(tmp_path, quiet, monkeypatch, capsys):
+    from blender_mcp import addon_manager
+
+    monkeypatch.setattr(addon_manager.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    monkeypatch.delenv("BLENDER_USER_ADDONS", raising=False)
+    monkeypatch.delenv("BLENDERMCP_ADDONS_DIR", raising=False)
+    monkeypatch.setattr(update_cli, "fetch_latest_version", lambda: ("2.1.0", ""))
+    monkeypatch.setattr(update_cli, "update_installed_addons", update_installed_addons)
+    packages = tmp_path / "Local" / "Packages"
+    relative = Path("LocalCache/Roaming/Blender Foundation/Blender/5.3/scripts/addons")
+    old = _with_version((1, 0), 1)
+    store = _install(packages / "BlenderFoundation.Blender_ppwjx1n5r4v9t" / relative,
+                     "addon.py", old)
+    unrelated = _install(packages / "Unrelated.App_publisher" / relative, "addon.py", old)
+
+    assert run_update() == 0
+    assert str(store) in capsys.readouterr().out
+    assert store.read_text(encoding="utf-8") == BUNDLED
+    assert store.with_suffix(".py.bak").read_text(encoding="utf-8") == old
+    assert unrelated.read_text(encoding="utf-8") == old
+    assert not (tmp_path / "Roaming").exists()
+
+
 def test_rerun_does_not_check_pypi_again(quiet, monkeypatch, capsys):
     monkeypatch.setenv(REEXEC_ENV, "2.0.0")
     monkeypatch.setattr(update_cli, "fetch_latest_version", lambda: pytest.fail("should not loop"))
