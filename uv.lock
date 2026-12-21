@@ -360,7 +360,7 @@ wheels = [
 
 [[package]]
 name = "mcp-for-blender"
-version = "2.6.8"
+version = "2.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
