@@ -661,7 +661,7 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as thirteen tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as fourteen tools:
 
 | Tool | What it's for |
 |---|---|
@@ -669,6 +669,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `look` | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
 | `get_scene_info` | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
 | `generate_3d` | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
+| `rig_model` | Rig a mesh with a skeleton and skin weights. Models Tripo or Meshy generated are rigged by that service (your key or Premium); anything else is rigged in Blender, unless you ask for Tripo or Meshy |
 | `generate_gaussian_world` | Generate a whole explorable environment with World Labs Atlas and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
@@ -694,7 +695,7 @@ The toggle sits under **Tencent Hunyuan 3D → Official API** in the sidebar.
 
 [Tripo](https://www.tripo3d.ai/) generates textured 3D models from a text prompt or a reference image.
 It runs through [Premium](#premium) with no key, or on your own Tripo API key.
-Through Premium, text uses your default quality and an image counts as one high-quality generation.
+Through Premium, standard quality is H3.5 and high quality is P2.0, from text or an image.
 [Get a Tripo API key](https://developers.tripo3d.ai/en/keys).
 Tick **Tripo** under **AI Model Generation** in the sidebar, choose a **Model**, and paste the key.
 The models are H3.5 (the default), H3.1, and P2.0.

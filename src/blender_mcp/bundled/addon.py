@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 22
+ADDON_PROTOCOL_VERSION = 23
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -129,6 +129,29 @@ TRIPO_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 TRIPO_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 TRIPO_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 TRIPO_TIMEOUT = (10, 60)
+
+# Rigging (rig_model) through Tripo or Meshy, on the user's own key or through
+# Premium. A model is rigged from the task that generated it when that task
+# still has it, otherwise from a GLB of the object exported here. Both rig to
+# Mixamo bone names, so Mixamo animations retarget onto either.
+RIG_PROVIDERS = ("tripo", "meshy")
+RIG_TYPES = {
+    "tripo": ("biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"),
+    "meshy": ("biped", "quadruped"),
+}
+# Tripo's newest rig model: best for humanoids, v2.5 quality for the rest.
+TRIPO_RIG_MODEL = "v3.0-20260909"
+TRIPO_RIG_MAX_BYTES = 150 * 1024 * 1024
+# Meshy takes a data URI of up to 100 MB, which base64 makes 4/3 of the file.
+MESHY_RIG_MAX_BYTES = 75 * 1024 * 1024
+PREMIUM_RIG_MAX_BYTES = 50 * 1024 * 1024
+# How long a generated model can be rigged from its task: Tripo deletes a
+# task's model after 7 days, and Meshy's links expire after 3. Older models
+# are uploaded instead.
+RIG_SOURCE_MAX_AGE_S = {"tripo": 6 * 86400, "meshy": 2 * 86400}
+# Model URL -> (provider, task id), saved by the own-key polls, so the import
+# can tag the object with the task it came from.
+_generated_tasks = {}
 
 # World Labs Atlas: whole worlds as Gaussian splats, which Blender imports
 # from 5.3 on. Atlas has no one-call world, so a job is a chain of tasks: an
@@ -1869,6 +1892,11 @@ class BlenderMCPServer:
             "create_media_job": self.create_media_job,
             "poll_media_job": self.poll_media_job,
             "save_media_result": self.save_media_result,
+            # Rigging likewise routes by mode itself.
+            "get_rig_info": self.get_rig_info,
+            "create_rig_job": self.create_rig_job,
+            "poll_rig_job": self.poll_rig_job,
+            "import_rig_result": self.import_rig_result,
         }
 
         # Add Polyhaven handlers only if enabled
@@ -5638,6 +5666,7 @@ class BlenderMCPServer:
             if not model_url:
                 return {**result, "error": "Tripo task succeeded but returned no model URL"}
             result["model_url"] = model_url
+            _generated_tasks[model_url] = ("tripo", result["task_id"])
         elif status in ("failed", "cancelled", "banned", "expired"):
             result["error"] = data.get("error_message") or data.get("message") or data.get("error") or status
         return result
@@ -5660,6 +5689,8 @@ class BlenderMCPServer:
             obj = self._clean_imported_glb(filepath=glb_path, mesh_name=name)
             if obj is None:
                 return {"succeed": False, "error": "No mesh objects imported from GLB"}
+            if model_url in _generated_tasks:
+                tag_generated(obj, *_generated_tasks.pop(model_url))
             result = {
                 "name": obj.name,
                 "type": obj.type,
@@ -5853,6 +5884,7 @@ class BlenderMCPServer:
             if not model_url:
                 return {**result, "error": "Meshy task succeeded but returned no GLB URL"}
             result["model_url"] = model_url
+            _generated_tasks[model_url] = ("meshy", task_id)
         elif data.get("status") in ("FAILED", "CANCELED"):
             result["error"] = (data.get("task_error") or {}).get("message") or data.get("status")
         return result
@@ -5945,6 +5977,8 @@ class BlenderMCPServer:
         if obj is None:
             return {"succeed": False, "error": error}
         _meshy_glb_fallbacks.pop(model_url, None)
+        if model_url in _generated_tasks:
+            tag_generated(obj, *_generated_tasks.pop(model_url))
         try:
             result = {
                 "name": obj.name,
@@ -5958,6 +5992,200 @@ class BlenderMCPServer:
         except Exception:
             return {"succeed": False, "error": "Failed to import Meshy model"}
         return {"succeed": True, **result}
+    #endregion
+
+    #region Rigging
+    # rig_model's commands route by mode themselves, like images and video, and
+    # a rig finishes where it started (Premium or the user's key).
+    def get_rig_info(self, object_name=None):
+        """Where an object came from, and which services can rig it now."""
+        obj, error = rig_target(object_name)
+        if error:
+            return error
+        premium = premium_active()
+        providers = {}
+        for provider in RIG_PROVIDERS:
+            status = premium_rig_status(provider) if premium else self._own_key_rig_status(provider)
+            kind, _ident, reason = rig_source(obj, provider, premium)
+            providers[provider] = {**status, "from_task": bool(kind), "why_upload": reason}
+        return {
+            "object": obj.name,
+            "source": obj.get("mcp_source"),
+            "vertices": len(obj.data.vertices),
+            "already_rigged": any(m.type == "ARMATURE" for m in obj.modifiers) or obj.parent_type == "ARMATURE",
+            "providers": providers,
+        }
+
+    def _own_key_rig_status(self, provider):
+        status = self.get_tripo_status() if provider == "tripo" else self.get_meshy_status()
+        if not status.get("enabled"):
+            return {"enabled": False, "mode": "BYOK", "message": " ".join(str(status.get("message", "")).split())}
+        cost = "25 Tripo credits" if provider == "tripo" else "5 Meshy credits"
+        return {"enabled": True, "mode": "BYOK",
+                "message": f"Rigging with {provider.capitalize()} on your own key costs {cost}."}
+
+    def create_rig_job(self, object_name=None, provider=None, rig_type="biped"):
+        """Start rigging one mesh object with Tripo or Meshy."""
+        obj, error = rig_target(object_name)
+        if error:
+            return error
+        if provider not in RIG_PROVIDERS:
+            return {"error": f"provider must be one of: {', '.join(RIG_PROVIDERS)}"}
+        rig_type = rig_type or "biped"
+        if rig_type not in RIG_TYPES[provider]:
+            return {"error": f"{provider.capitalize()} rigs these types: {', '.join(RIG_TYPES[provider])}."}
+        if premium_active():
+            status = premium_rig_status(provider)
+            if not status["enabled"]:
+                return {"error": status["message"]}
+            return premium_create_rig_job(obj, provider, rig_type)
+        status = self._own_key_rig_status(provider)
+        if not status["enabled"]:
+            return {"error": status["message"]}
+        kind, ident, reason = rig_source(obj, provider, premium=False)
+        temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+        try:
+            if provider == "tripo":
+                job_id, error = self._create_tripo_rig(obj, ident, rig_type, temp_dir)
+            else:
+                job_id, error = self._create_meshy_rig(obj, ident, rig_type, temp_dir)
+        except ValueError as e:
+            return {"error": str(e)}
+        finally:
+            with suppress(Exception):
+                shutil.rmtree(temp_dir)
+        if error:
+            return error
+        return {"job_id": job_id, "kind": provider, "input": "task" if kind else "upload", "why_uploaded": reason}
+
+    def _create_tripo_rig(self, obj, task_id, rig_type, temp_dir):
+        rig_input = task_id
+        if not rig_input:
+            headers, error = self._tripo_headers()
+            if error:
+                return None, error
+            path = export_rig_glb(obj, temp_dir, TRIPO_RIG_MAX_BYTES)
+            try:
+                with open(path, "rb") as handle:
+                    response = requests.post(f"{tripo_endpoints()['api']}/files", headers=headers,
+                                             files={"file": ("model.glb", handle, "model/gltf-binary")},
+                                             timeout=(10, 300))
+            except Exception:
+                return None, {"error": "Uploading the model to Tripo failed. Check the internet connection and try again"}
+            data, error = self._tripo_parse(response)
+            if error:
+                return None, error
+            rig_input = data.get("file_token")
+            if not rig_input:
+                return None, {"error": "Tripo upload did not return a file_token"}
+        body = {"input": rig_input, "model": TRIPO_RIG_MODEL, "rig_type": rig_type, "out_format": "glb"}
+        if rig_type == "biped":
+            body["spec"] = "mixamo"
+        data, error = self._tripo_post("/animations/rig", body)
+        if error:
+            return None, error
+        if not data.get("task_id"):
+            return None, {"error": "Tripo response did not include a task id"}
+        return data["task_id"], None
+
+    def _create_meshy_rig(self, obj, task_id, rig_type, temp_dir):
+        body = {"animation_type": rig_type}
+        if task_id:
+            body["input_task_id"] = task_id
+        else:
+            path = export_rig_glb(obj, temp_dir, MESHY_RIG_MAX_BYTES)
+            with open(path, "rb") as handle:
+                body["model_url"] = "data:model/gltf-binary;base64," + base64.b64encode(handle.read()).decode("ascii")
+        headers, error = self._meshy_headers()
+        if error:
+            return None, error
+        try:
+            response = requests.post(f"{MESHY_API_BASE}/v2/rigging", headers=headers, json=body, timeout=(10, 300))
+        except Exception:
+            return None, {"error": "Meshy request failed. Check the internet connection and try again"}
+        data, error = self._meshy_parse(response)
+        if error:
+            return None, error
+        if not data.get("id"):
+            return None, {"error": "Meshy response did not include a task id"}
+        return data["id"], None
+
+    def _rig_task(self, job_id, kind):
+        """(status, progress, model URL, error) of an own-key rig task."""
+        if kind == "tripo":
+            reply = self.poll_tripo_job_status(task_id=job_id)
+            if "status" not in reply:
+                return None, None, None, reply.get("error") or "Tripo request failed"
+            _generated_tasks.pop(reply.get("model_url"), None)  # a rig, not a generated model
+            status = {"success": "SUCCEEDED", "failed": "FAILED", "cancelled": "FAILED", "banned": "FAILED",
+                      "expired": "FAILED"}.get(reply.get("status"), "IN_PROGRESS")
+            return status, reply.get("progress"), reply.get("model_url"), reply.get("error")
+        headers, error = self._meshy_headers()
+        if error:
+            return None, None, None, error["error"]
+        try:
+            response = requests.get(f"{MESHY_API_BASE}/v2/tasks/{quote(str(job_id), safe='')}",
+                                    headers=headers, timeout=MESHY_TIMEOUT)
+        except Exception:
+            return None, None, None, "Meshy request failed. Check the internet connection and try again"
+        data, error = self._meshy_parse(response)
+        if error:
+            return None, None, None, error["error"]
+        status = data.get("status")
+        if status in ("FAILED", "CANCELED"):
+            return "FAILED", None, None, (data.get("task_error") or {}).get("message") or status
+        if status == "SUCCEEDED":
+            url = (data.get("output") or {}).get("rigged_character_glb_url")
+            return "SUCCEEDED", 100, url, None if url else "Meshy rigged it but returned no GLB"
+        return "IN_PROGRESS", data.get("progress"), None, None
+
+    def poll_rig_job(self, job_id=None, kind=None):
+        """{status: IN_PROGRESS | SUCCEEDED | FAILED, progress?, error?}. Does not wait."""
+        if not job_id:
+            return {"error": "job_id is required"}
+        if kind == "prm":
+            if not premium_active():
+                return {"error": "This rig was started through Premium. Switch Generation Source back to "
+                                 "Premium in the add-on preferences to finish it."}
+            return premium_poll_rig_job(job_id)
+        if kind not in RIG_PROVIDERS:
+            return {"error": f"Unknown rig job kind: {kind}"}
+        if premium_active():
+            return {"error": "This rig was started with your own API key. Switch Generation Source back to "
+                             "Your own API keys in the add-on preferences to finish it."}
+        status, progress, url, error = self._rig_task(job_id, kind)
+        if status is None:
+            return {"error": error}
+        if status == "SUCCEEDED" and error:
+            status = "FAILED"
+        reply = {"status": status, "progress": progress}
+        if status == "FAILED":
+            reply["error"] = error or "Rigging failed"
+        return reply
+
+    def import_rig_result(self, job_id=None, kind=None, object_name=None):
+        """Import a finished rig in place of the object it was made from."""
+        obj, error = rig_target(object_name)
+        if error:
+            return {"succeed": False, **error}
+        try:
+            if kind == "prm":
+                reply = premium_import_rig(job_id, obj)
+            else:
+                status, _progress, url, error = self._rig_task(job_id, kind)
+                if status != "SUCCEEDED" or not url:
+                    return {"succeed": False, "error": error or "Rigging isn't finished yet."}
+                reply = import_rigged_url(url, obj, TRIPO_HEADERS if kind == "tripo" else MESHY_HEADERS)
+        except ValueError as e:
+            return {"succeed": False, "error": str(e)}
+        except Exception:
+            return {"succeed": False, "error": "Failed to download or import the rigged model"}
+        if reply.get("succeed"):
+            rig = bpy.data.objects.get(reply["armature"])
+            if rig is not None:
+                rig["mcp_rig_provider"] = kind
+                rig["mcp_rig_job"] = str(job_id)
+        return reply
     #endregion
 
     #region World Labs
@@ -6595,6 +6823,179 @@ def import_model_files(files, name):
     finally:
         with suppress(Exception):
             shutil.rmtree(temp_dir)
+
+
+# --- Rigging (rig_model), on either key
+
+def tag_generated(obj, source, task=None, premium_job=None):
+    """Remember which generator made a model and its task, so rig_model can rig
+    it from that task. The vertex count tells a model edited since apart."""
+    with suppress(Exception):
+        obj["mcp_source"] = str(source)
+        if task:
+            obj["mcp_source_task"] = str(task)
+        if premium_job:
+            obj["mcp_source_job"] = str(premium_job)
+        obj["mcp_source_vertices"] = len(obj.data.vertices)
+        obj["mcp_source_time"] = time.time()
+
+
+def rig_source(obj, provider, premium):
+    """(kind, id, reason): ("task", Tripo or Meshy task id) on the user's own
+    key, ("job", Premium job id) through Premium, or (None, None, why the
+    object has to be uploaded instead)."""
+    source = obj.get("mcp_source")
+    if not source:
+        return None, None, "it wasn't generated by Tripo or Meshy in this add-on"
+    if obj.get("mcp_source_vertices") != len(obj.data.vertices):
+        return None, None, "its mesh was edited after it was generated"
+    age = time.time() - float(obj.get("mcp_source_time") or 0)
+    if premium and obj.get("mcp_source_job"):
+        limit = RIG_SOURCE_MAX_AGE_S.get(source, min(RIG_SOURCE_MAX_AGE_S.values()))
+        if age > limit:
+            return None, None, "the generated files have expired"
+        return "job", obj["mcp_source_job"], None
+    if not premium and obj.get("mcp_source_task") and source == provider:
+        if age > RIG_SOURCE_MAX_AGE_S[provider]:
+            return None, None, f"{source.capitalize()} no longer keeps the generated model"
+        return "task", obj["mcp_source_task"], None
+    return None, None, f"it was generated by {source}, not {provider}, or on another key"
+
+
+def export_rig_glb(obj, directory, max_bytes):
+    """Write obj as a GLB in its own frame: no location, rotation or scale, so
+    the front it was modelled with (-Y) is the GLB's +Z, the way rigging
+    services expect a character to face. Modifiers are applied."""
+    path = osp.join(directory, "model.glb")
+    copy = obj.copy()
+    selected = list(bpy.context.selected_objects)
+    active = bpy.context.view_layer.objects.active
+    try:
+        bpy.context.scene.collection.objects.link(copy)
+        copy.parent = None
+        copy.matrix_world = mathutils.Matrix.Identity(4)
+        for other in selected:
+            other.select_set(False)
+        copy.select_set(True)
+        bpy.context.view_layer.objects.active = copy
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True,
+                                  export_apply=True, export_animations=False)
+    finally:
+        with suppress(Exception):
+            bpy.data.objects.remove(copy, do_unlink=True)
+        for other in selected:
+            with suppress(Exception):
+                other.select_set(True)
+        with suppress(Exception):
+            bpy.context.view_layer.objects.active = active
+    size = os.path.getsize(path)
+    if size > max_bytes:
+        raise ValueError(f"{obj.name} exports to a {size // (1024 * 1024)} MB GLB; this service takes up to "
+                         f"{max_bytes // (1024 * 1024)} MB. Decimate it or shrink its textures first.")
+    return path
+
+
+def _world_bounds(objects):
+    corners = [obj.matrix_world @ mathutils.Vector(corner)
+               for obj in objects if obj.type == "MESH" for corner in obj.bound_box]
+    if not corners:
+        return None
+    return (mathutils.Vector(map(min, zip(*corners))), mathutils.Vector(map(max, zip(*corners))))
+
+
+def import_rigged_glb(path, original):
+    """Import a rigged GLB in place of `original`: fitted to its height and
+    footprint, turned and placed like it, in its collections. The original is
+    hidden, not deleted. Returns the reply rig_model relays."""
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=path)
+    added = [obj for obj in bpy.data.objects if obj not in before]
+    # The importer also makes bone display shapes, kept out of the scene in
+    # its glTF_not_exported collection. They stay there, unfitted.
+    imported = [obj for obj in added
+                if not any(c.name.startswith("glTF_not_exported") for c in obj.users_collection)]
+    armatures = [obj for obj in imported if obj.type == "ARMATURE"]
+    meshes = [obj for obj in imported if obj.type == "MESH"]
+    meshes = [obj for obj in meshes if obj.find_armature() in armatures] or meshes
+    if not armatures or not meshes:
+        for obj in added:
+            with suppress(Exception):
+                bpy.data.objects.remove(obj, do_unlink=True)
+        raise ValueError("The rigged file has no skeleton or no mesh.")
+    for armature in armatures:
+        # Stand the rig in its rest pose, whatever frame an embedded clip set.
+        armature.animation_data_clear()
+        for bone in armature.pose.bones:
+            bone.matrix_basis.identity()
+    bpy.context.view_layer.update()
+
+    # The service returns the model at its own size and place. Map its bounds
+    # onto the original's local bounds (same height, same bottom centre), then
+    # through the original's transform, so the rig stands where it stood.
+    rig_low, rig_high = _world_bounds(meshes)
+    local = [mathutils.Vector(corner) for corner in original.bound_box]
+    low, high = mathutils.Vector(map(min, zip(*local))), mathutils.Vector(map(max, zip(*local)))
+    rig_height = rig_high.z - rig_low.z
+    scale = (high.z - low.z) / rig_height if rig_height > 1e-9 else 1.0
+    rig_base = mathutils.Vector(((rig_low.x + rig_high.x) / 2, (rig_low.y + rig_high.y) / 2, rig_low.z))
+    base = mathutils.Vector(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z))
+    fit = (mathutils.Matrix.Translation(base) @ mathutils.Matrix.Scale(scale, 4)
+           @ mathutils.Matrix.Translation(-rig_base))
+    to_world = original.matrix_world @ fit
+    roots = [obj for obj in imported if obj.parent not in imported]
+    for obj in roots:
+        obj.matrix_world = to_world @ obj.matrix_world
+
+    collections = list(original.users_collection) or [bpy.context.scene.collection]
+    for obj in imported:
+        for collection in list(obj.users_collection):
+            collection.objects.unlink(obj)
+        for collection in collections:
+            collection.objects.link(obj)
+
+    armature = armatures[0]
+    armature.name = f"{original.name}_Rig"
+    mesh = max(meshes, key=lambda obj: len(obj.data.vertices))
+    mesh.name = f"{original.name}_Rigged"
+    original.hide_set(True)
+    original.hide_render = True
+    bpy.context.view_layer.update()
+    lo, hi = _world_bounds(meshes)
+    return {
+        "succeed": True,
+        "armature": armature.name,
+        "mesh": mesh.name,
+        "meshes": [obj.name for obj in meshes],
+        "bones": len(armature.data.bones),
+        "bone_names": [bone.name for bone in armature.data.bones][:12],
+        "original": original.name,
+        "world_bounding_box": [list(lo), list(hi)],
+    }
+
+
+def import_rigged_url(url, original, headers=None):
+    temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+    try:
+        path = osp.join(temp_dir, "rigged.glb")
+        response = requests.get(url, headers=headers or {}, stream=True, timeout=MODEL_DOWNLOAD_TIMEOUT)
+        response.raise_for_status()
+        with open(path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        return import_rigged_glb(path, original)
+    finally:
+        with suppress(Exception):
+            shutil.rmtree(temp_dir)
+
+
+def rig_target(object_name):
+    """(object, None) for a mesh object to rig, else (None, {"error": ...})."""
+    obj = bpy.data.objects.get(str(object_name or ""))
+    if obj is None:
+        return None, {"error": f"No object named {object_name!r}."}
+    if obj.type != "MESH":
+        return None, {"error": f"{obj.name} is a {obj.type.lower()}, not a mesh. Rig a mesh object."}
+    return obj, None
 
 
 # --- World Labs worlds, on either key
@@ -7295,12 +7696,12 @@ def premium_default_quality():
     return value
 
 
-def _premium_quality(model, quality, from_image):
-    """An explicit quality wins. Otherwise Rodin, and Tripo from an image, use
-    high (their only option), and everything else the user's default."""
+def _premium_quality(model, quality):
+    """An explicit quality wins. Otherwise Rodin uses high (its only option),
+    and everything else the user's default."""
     if quality:
         return quality
-    if model == "rodin" or (model == "tripo" and from_image):
+    if model == "rodin":
         return "high"
     return premium_default_quality()
 
@@ -7328,7 +7729,7 @@ def premium_integration_status(integration, enabled):
         "hunyuan3d": ("Mode: PREMIUM. Follow the OFFICIAL_API flow: generate_hunyuan3d_model, then "
                       "poll_hunyuan_job_status, then import_generated_asset_hunyuan with the ResultFile3Ds URL. "
                       + quality),
-        "tripo": "Mode: PREMIUM. From an image, Tripo is high quality only. " + quality,
+        "tripo": "Mode: PREMIUM. " + quality,
         "meshy": ("Mode: PREMIUM. Meshy uses its latest model at standard quality. Models arrive at "
                   "real-world size with their origin at the bottom."),
         "worldlabs": ("Mode: PREMIUM. World Labs Atlas, from one image or a text prompt per world. "
@@ -7466,7 +7867,13 @@ def premium_import_job(request_id, name):
     files = _premium_job_files(job)
     if job.get("status") != "succeeded" or not files:
         return {"succeed": False, "error": "Generation isn't finished yet. Poll until COMPLETED, then import."}
-    return import_model_files(files, name)
+    result = import_model_files(files, name)
+    # The job's model key is "generate/<model>/<quality>/<input>".
+    parts = str(job.get("model") or "").split("/")
+    obj = bpy.data.objects.get(result.get("name") or "") if result.get("succeed") else None
+    if obj is not None and len(parts) == 4 and parts[0] == "generate":
+        tag_generated(obj, parts[1], premium_job=request_id)
+    return result
 
 
 # Rodin and Tripo: fal-style shapes, so the tools treat Premium like fal mode.
@@ -7506,7 +7913,7 @@ def premium_create_rodin_job(text_prompt=None, images=None, bbox_condition=None)
 
 
 def premium_create_tripo_job(text_prompt=None, image=None, quality=None):
-    quality = _premium_quality("tripo", quality, bool(image))
+    quality = _premium_quality("tripo", quality)
     return _premium_fal_reply(premium_create_job("tripo", quality, text_prompt=text_prompt, image=image))
 
 
@@ -7566,6 +7973,86 @@ def premium_meshy_handlers():
         "poll_meshy_job_status": premium_poll_meshy_job,
         "import_generated_asset_meshy": premium_import_meshy,
     }
+
+
+# Rigging: the Premium server rigs on its own Tripo or Meshy key, from a
+# Premium job's model or from a GLB of the object uploaded here.
+
+def premium_rig_status(provider):
+    """{enabled, mode, message} for rigging with provider through Premium."""
+    label, prop = PREMIUM_INTEGRATIONS[provider]
+    if not addon_setting(prop, False):
+        return {"enabled": False, "mode": "PREMIUM", "message": (
+            f"{label} is turned off. To rig with it through Premium, check '{label}' in the MCP for Blender "
+            "sidebar (press N in the 3D Viewport).")}
+    if not _premium_model_rows(provider, "rig"):
+        premium_request("GET", "/status")
+    rows = [row for row in _premium_model_rows(provider, "rig") if isinstance(row.get("credits"), int)]
+    if not rows:
+        return {"enabled": False, "mode": "PREMIUM",
+                "message": f"Rigging with {label} isn't available through Premium yet."}
+    return {"enabled": True, "mode": "PREMIUM",
+            "message": f"Rigging with {label} through Premium costs {_credits(rows[0]['credits'])}."}
+
+
+def premium_create_rig_job(obj, provider, rig_type):
+    kind, ident, reason = rig_source(obj, provider, premium=True)
+    payload = {"client_request_id": str(uuid.uuid4()), "operation": "rig", "model": provider,
+               "quality": "standard", "rig_type": rig_type}
+    if kind == "job":
+        payload["source_job_id"] = ident
+    else:
+        temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+        try:
+            path = export_rig_glb(obj, temp_dir, PREMIUM_RIG_MAX_BYTES)
+            with open(path, "rb") as f:
+                data = f.read()
+            target = premium_request("POST", "/uploads", {"file_name": "model.glb",
+                                                          "content_type": "model/gltf-binary", "size": len(data)})
+            if not target.get("upload_url") or not target.get("file_url"):
+                return target if target.get("code") else {"error": "Couldn't get a URL to upload the model to"}
+            response = requests.put(target["upload_url"], data=data,
+                                    headers={"Content-Type": "model/gltf-binary"}, timeout=FAL_UPLOAD_TIMEOUT)
+            if not 200 <= response.status_code < 300:
+                return {"error": f"Uploading the model failed (HTTP {response.status_code})"}
+            payload["model_url"] = target["file_url"]
+        except ValueError as e:
+            return {"error": str(e)}
+        except Exception:
+            return {"error": "Exporting or uploading the model failed. Check the internet connection and try again"}
+        finally:
+            with suppress(Exception):
+                shutil.rmtree(temp_dir)
+    result = premium_request("POST", "/jobs", payload)
+    if result.get("code") == "NETWORK_ERROR":
+        # The first attempt may have reached the server; the same
+        # client_request_id returns that job instead of charging again.
+        result = premium_request("POST", "/jobs", payload)
+    if not result.get("job_id"):
+        return result
+    return {"job_id": result["job_id"], "kind": "prm", "input": "task" if kind else "upload",
+            "why_uploaded": reason, "message": premium_summary()}
+
+
+def premium_poll_rig_job(job_id):
+    job = _premium_job(job_id)
+    if job.get("code") or "status" not in job:
+        return job
+    if job["status"] == "succeeded":
+        return {"status": "SUCCEEDED"}
+    if job["status"] == "failed":
+        return {"status": "FAILED", "error": (job.get("error") or "Rigging failed") + ". This attempt wasn't counted."}
+    return {"status": "IN_PROGRESS", "progress": job.get("progress")}
+
+
+def premium_import_rig(job_id, obj):
+    job = _premium_job(job_id)
+    if job.get("code"):
+        return {"succeed": False, **job}
+    files = [f for f in _premium_job_files(job) or [] if f.get("format") == "glb"]
+    if job.get("status") != "succeeded" or not files:
+        return {"succeed": False, "error": "Rigging isn't finished yet. Poll until it succeeds, then import."}
+    return import_rigged_url(files[0]["url"], obj)
 
 
 # World Labs: the same {status, progress | error} replies as on the user's own
@@ -7781,7 +8268,7 @@ _PREMIUM_TENCENT_STATUS = {"reserved": "WAIT", "running": "RUN", "succeeded": "D
 
 
 def premium_create_hunyuan_job(text_prompt=None, image=None, quality=None):
-    quality = _premium_quality("hunyuan", quality, bool(image))
+    quality = _premium_quality("hunyuan", quality)
     result = premium_create_job("hunyuan", quality, text_prompt=text_prompt, image=image)
     if not result.get("job_id"):
         return result

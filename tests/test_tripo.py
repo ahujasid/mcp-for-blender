@@ -192,6 +192,20 @@ def test_tripo_runs_through_premium_without_a_tripo_key(monkeypatch):
     assert "task_id" not in reply["result"]
 
 
+@pytest.mark.parametrize("default", ["standard", "high"])
+def test_premium_tripo_image_uses_the_default_quality(monkeypatch, default):
+    # Premium has standard Tripo (H3.5) from an image too, so an image no longer forces high.
+    addon, _bpy, _prefs = _load_addon(monkeypatch, use_tripo=True)
+    jobs = []
+    monkeypatch.setattr(addon, "premium_default_quality", lambda: default)
+    monkeypatch.setattr(addon, "premium_create_job",
+                        lambda model, quality, **kwargs: jobs.append((model, quality)) or {"job_id": "pjob_1"})
+
+    addon.premium_create_tripo_job(image="https://example.com/chair.png")
+
+    assert jobs == [("tripo", default)]
+
+
 @pytest.mark.parametrize("model", ["v3.5-20261108", "v3.1-20260211", "P2-20260801"])
 @pytest.mark.parametrize("domain", ["ai", "com"])
 def test_tripo_text_job_uses_sidebar_model(monkeypatch, domain, model):
