@@ -5303,8 +5303,10 @@ class BlenderMCPServer:
 
             # Import the GLB file in the main thread
             def import_handler():
-                bpy.ops.import_scene.gltf(filepath=temp_file_name)
-                os.unlink(temp_file.name)
+                try:
+                    bpy.ops.import_scene.gltf(filepath=temp_file_name)
+                finally:
+                    os.unlink(temp_file_name)
                 return None
             
             bpy.app.timers.register(import_handler)
