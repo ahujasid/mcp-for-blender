@@ -25,6 +25,7 @@ MP4 = b"\x00\x00\x00\x20ftypisom" + b"\x00" * 16
 def _load_addon(monkeypatch, **pref_attrs):
     monkeypatch.delenv("BLENDERMCP_FAL_API_KEY", raising=False)
     monkeypatch.delenv("BLENDERMCP_KLING_API_KEY", raising=False)
+    monkeypatch.delenv("BLENDERMCP_KLING_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("BLENDERMCP_PREMIUM_LICENSE_KEY", raising=False)
     prefs = types.SimpleNamespace(
         use_fal_image=False,
@@ -35,6 +36,11 @@ def _load_addon(monkeypatch, **pref_attrs):
         kling_image_model="kling-v2-1",
         kling_video_model="kling-v2-1",
         kling_api_key="",
+        kling_oauth_access_token="",
+        kling_oauth_refresh_token="",
+        kling_oauth_expires_at=0.0,
+        kling_oauth_client_id="",
+        kling_oauth_client_domain="",
         fal_image_model="nano-banana-pro",
         fal_video_resolution="480p",
         fal_api_key="",
@@ -659,7 +665,7 @@ def test_kling_status_and_domains(monkeypatch):
     server = addon.BlenderMCPServer()
     off = server.get_media_status()
     assert off["image"]["enabled"] is False and off["image"]["provider"] == "kling"
-    assert "https://kling.ai/mcp" in off["image"]["message"]
+    assert "https://kling.ai/mcp/plugin" in off["image"]["message"]
 
     prefs.use_fal_image = prefs.use_fal_video = True
     no_key = server.get_media_status()
@@ -801,3 +807,146 @@ def test_generate_video_with_kling_captures_camera_keyframes(monkeypatch, tmp_pa
         "resolution": "768p",
     })
     assert 'generate_video(job="video:klg:kv1", name="OrbitCamera")' in reply
+
+
+def test_kling_oauth_pkce_dcr_and_mcp_media_flow(monkeypatch, tmp_path):
+    import base64
+    import hashlib
+    import urllib.parse
+    import urllib.request
+
+    addon, bpy, prefs = _load_addon(
+        monkeypatch,
+        use_fal_image=True,
+        use_fal_video=True,
+        media_image_provider="kling",
+        media_video_provider="kling",
+        kling_domain="ai",
+        kling_video_model="kling-v2-6",
+        kling_oauth_access_token="",
+        kling_oauth_refresh_token="",
+        kling_oauth_expires_at=0.0,
+        kling_oauth_client_id="",
+        kling_oauth_client_domain="",
+    )
+    bpy.data.filepath = str(tmp_path / "oauth_shot.blend")
+    monkeypatch.setattr(addon, "save_addon_preferences", lambda: None)
+
+    http_calls = []
+
+    def request(method, url, headers=None, json=None, data=None, files=None, **kwargs):
+        http_calls.append({"method": method, "url": url, "headers": headers or {}, "json": json, "data": data})
+        if url == "https://kling.ai/auth/register":
+            assert json["client_name"] == "Blender MCP"
+            assert json["token_endpoint_auth_method"] == "none"
+            return _JsonResponse({"client_id": "blender_dcr_1"}, 201)
+        if url == "https://kling.ai/auth/token":
+            if data["grant_type"] == "authorization_code":
+                assert data["client_id"] == "blender_dcr_1"
+                assert data["resource"] == "https://kling.ai/mcp/plugin"
+                assert data["code"] == "code-xyz"
+                return _JsonResponse({
+                    "access_token": "tok-1",
+                    "refresh_token": "rt-1",
+                    "expires_in": 3600,
+                })
+            if data["grant_type"] == "refresh_token":
+                assert data["refresh_token"] == "rt-1"
+                assert data["resource"] == "https://kling.ai/mcp/plugin"
+                return _JsonResponse({"access_token": "tok-2", "refresh_token": "rt-2", "expires_in": 3600})
+        if url == "https://upload.kling.ai/direct":
+            return _JsonResponse({"data": {"url": f"https://cdn.kling.ai/{files['file'][0]}"}})
+        if url == "https://kling.ai/mcp/plugin":
+            if json["method"] == "initialize":
+                return _JsonResponse({"jsonrpc": "2.0", "id": json["id"], "result": {}}, 200)
+            if json["method"] == "notifications/initialized":
+                return _JsonResponse({}, 202)
+            tname = json["params"]["name"]
+            if tname == "who_am_i":
+                return _JsonResponse({
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {
+                        "structuredContent": {
+                            "availableModels": {
+                                "image_to_video": {
+                                    "defaultModel": "kling-video-v4_5_preview",
+                                    "models": [{
+                                        "model": "kling-video-v4_5_preview",
+                                        "arguments": [{"name": "prompt"}, {"name": "mode"}, {"name": "duration"}],
+                                        "inputs": [{"name": "first_image"}, {"name": "tail_image"}],
+                                    }],
+                                }
+                            }
+                        }
+                    },
+                })
+            if tname == "file_upload":
+                return _JsonResponse({
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {"structuredContent": {"ticket": "tk1", "uploadUrl": "https://upload.kling.ai/direct"}},
+                })
+            if tname == "image_to_video":
+                args = json["params"]["arguments"]
+                assert args["model"] == "kling-video-v4_5_preview"
+                assert args["inputs"] == [
+                    {"name": "first_image", "inputType": "URL", "url": "https://cdn.kling.ai/f1.png"},
+                    {"name": "tail_image", "inputType": "URL", "url": "https://cdn.kling.ai/f2.png"},
+                ]
+                return _JsonResponse({
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {"structuredContent": {"generationId": "mcp_vid_1"}},
+                })
+            if tname == "query_tasks":
+                return _JsonResponse({
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {"structuredContent": {"status": "COMPLETED", "works": [{"url": "https://cdn.kling.ai/v.mp4"}]}},
+                })
+        raise AssertionError(f"Unexpected {method} {url}")
+
+    addon.requests.request = request
+    addon.requests.get = lambda url, **_k: _Download(MP4)
+
+    opened_urls = []
+
+    def fake_open_browser(auth_url):
+        opened_urls.append(auth_url)
+        parsed = urllib.parse.urlparse(auth_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        cb_url = f"{qs['redirect_uri'][0]}?{urllib.parse.urlencode({'code': 'code-xyz', 'state': qs['state'][0]})}"
+        urllib.request.urlopen(cb_url, timeout=5).read()
+
+    info = addon.kling_oauth_sign_in(preferences=prefs, timeout=10, open_browser=fake_open_browser)
+    assert info == {"domain": "ai", "mcp": "https://kling.ai/mcp/plugin"}
+    assert prefs.kling_oauth_access_token == "tok-1"
+    assert prefs.kling_oauth_client_id == "blender_dcr_1"
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(opened_urls[0]).query)
+    token_call = next(c for c in http_calls if c["url"] == "https://kling.ai/auth/token")
+    expected_chal = base64.urlsafe_b64encode(
+        hashlib.sha256(token_call["data"]["code_verifier"].encode("ascii")).digest()
+    ).rstrip(b"=").decode("ascii")
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["code_challenge"] == [expected_chal]
+    assert qs["resource"] == ["https://kling.ai/mcp/plugin"]
+
+    server = addon.BlenderMCPServer()
+    status = server.get_media_status()
+    assert status["video"]["enabled"] and status["video"]["mode"] == "OAuth MCP"
+
+    # Near-expiry triggers silent refresh
+    prefs.kling_oauth_expires_at = 1.0
+    f1 = _file(tmp_path, "f1.png", PNG)
+    f2 = _file(tmp_path, "f2.png", PNG)
+    created = server.create_media_job(media="video", prompt="pan across", images=[f1, f2], resolution="768p")
+    assert "job_id" in created, f"created={created}"
+    assert created["job_id"] == "mcp|mcp_vid_1" and prefs.kling_oauth_access_token == "tok-2"
+
+    assert server.poll_media_job(media="video", job_id="mcp|mcp_vid_1", kind="klg") == {"status": "COMPLETED"}
+    saved = server.save_media_result(media="video", job_id="mcp|mcp_vid_1", kind="klg", name="OAuthPan")
+    assert saved["succeed"] is True and saved["path"].endswith("OAuthPan.mp4")
+
+    addon.kling_oauth_sign_out(preferences=prefs)
+    assert prefs.kling_oauth_access_token == "" and server.get_media_status()["video"]["enabled"] is False

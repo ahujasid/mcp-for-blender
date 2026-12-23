@@ -28,6 +28,9 @@ import hashlib, hmac, base64
 import os.path as osp
 from collections import deque
 from urllib.parse import quote, urlencode, urljoin, urlparse, urlunparse, parse_qsl
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import secrets
+import webbrowser
 from contextlib import contextmanager, redirect_stdout, suppress
 from bpy.app.handlers import persistent
 
@@ -190,19 +193,24 @@ MEDIA_DOWNLOAD_TIMEOUT = (10, 300)
 # finish reads its output, and the save that follows reuses it.
 _fal_results = {}
 
-# Kling AI (kling.ai / klingai.com) direct BYOK integration for generate_image
-# and generate_video. Inputs use raw Base64 (no data: URI prefix) or https URLs.
+# Kling AI (kling.ai / klingai.com) OAuth 2.1 + PKCE + DCR (/mcp/plugin) & BYOK API Key
+# integration for generate_image and generate_video.
 MEDIA_PROVIDERS = [
     ("fal", "fal.ai", "Use fal.ai (Nano Banana / H3 Max)"),
-    ("kling", "Kling AI", "Use Kling AI directly with a Kling API key (https://kling.ai/mcp)"),
+    ("kling", "Kling AI", "Use Kling AI via OAuth (/mcp/plugin) or API key (https://kling.ai/mcp/plugin)"),
 ]
 KLING_DOMAINS = [
-    ("ai", ".ai (Global)", "Use the global Kling AI API (api-singapore.klingai.com)"),
-    ("com", ".com (China)", "Use the mainland China Kling AI API (api-beijing.klingai.com)"),
+    ("ai", ".ai (Global)", "Use Global Kling AI (https://kling.ai/mcp/plugin)"),
+    ("com", ".com (China)", "Use Mainland China Kling AI (https://klingai.com/mcp/plugin)"),
 ]
-KLING_MCP_URL = "https://kling.ai/mcp"
+KLING_MCP_URL = "https://kling.ai/mcp/plugin"
+KLING_OAUTH_SCOPES = "generation.create generation.read account.credit.read"
+KLING_OAUTH_CLIENT_NAME = "Blender MCP"
+KLING_MCP_PROTOCOL_VERSION = "2025-03-26"
 KLING_IMAGE_DEFAULT_MODEL = "kling-v2-1"
 KLING_IMAGE_MODELS = {
+    "kling-image-v3_0": "Kling Image 3.0 (MCP)",
+    "kling-image-o1": "Kling Image O1 (MCP)",
     "kling-v2-1": "Kling Image V2.1",
     "kling-v2": "Kling Image V2",
     "kling-v1-5": "Kling Image V1.5",
@@ -211,6 +219,9 @@ KLING_IMAGE_MODELS = {
 KLING_IMAGE_MODEL_ITEMS = [(ident, label, f"{label} on Kling AI") for ident, label in KLING_IMAGE_MODELS.items()]
 KLING_VIDEO_DEFAULT_MODEL = "kling-v2-1"
 KLING_VIDEO_MODELS = {
+    "kling-video-v4_5_preview": "Kling Video 4.5 Preview (MCP)",
+    "kling-video-v4_0": "Kling Video 4.0 (MCP)",
+    "kling-video-v3_0": "Kling Video 3.0 (MCP)",
     "kling-v2-6": "Kling Video V2.6",
     "kling-v2-5-turbo": "Kling Video V2.5 Turbo",
     "kling-v2-1": "Kling Video V2.1",
@@ -218,6 +229,12 @@ KLING_VIDEO_MODELS = {
     "kling-v1-6": "Kling Video V1.6",
 }
 KLING_VIDEO_MODEL_ITEMS = [(ident, label, f"{label} on Kling AI") for ident, label in KLING_VIDEO_MODELS.items()]
+KLING_LEGACY_OPENAPI_MODELS = frozenset({
+    "kling-v2-6", "kling-v2-5-turbo", "kling-v2-1", "kling-v2-1-master",
+    "kling-v1-6", "kling-v2", "kling-v1-5", "kling-v1",
+})
+KLING_MCP_PENDING_STATUSES = frozenset({"submitted", "pending", "queuing", "queueing", "processing", "running"})
+KLING_MCP_SUCCESS_STATUSES = frozenset({"succeed", "succeeded", "success", "completed", "partial_completed"})
 KLING_ASPECT_RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"}
 KLING_ASPECT_ALIASES = {"5:4": "4:3", "4:5": "3:4"}
 KLING_RESOLUTION_MODES = {"480p": "std", "768p": "pro", "1080p": "pro"}
@@ -1394,7 +1411,7 @@ def tripo_endpoints(context=None, preferences=None):
 
 
 def kling_endpoints(context=None, preferences=None):
-    """Resolve Kling AI API base and developer portal links for .ai (global) or .com (CN)."""
+    """Resolve Kling AI OAuth, MCP (/mcp/plugin), and OpenAPI endpoints for .ai or .com."""
     prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
     domain = getattr(prefs, "kling_domain", None) if prefs is not None else addon_setting("kling_domain", "ai")
     domain = domain if domain in ("ai", "com") else "ai"
@@ -1403,13 +1420,21 @@ def kling_endpoints(context=None, preferences=None):
             "domain": "com",
             "api": "https://api-beijing.klingai.com/v1",
             "keys": "https://klingai.com/dev/api-key",
-            "mcp": "https://klingai.com/mcp",
+            "mcp": "https://klingai.com/mcp/plugin",
+            "authorize": "https://klingai.com/auth/authorize",
+            "token": "https://klingai.com/auth/token",
+            "register": "https://klingai.com/auth/register",
+            "resource": "https://klingai.com/mcp/plugin",
         }
     return {
         "domain": "ai",
         "api": "https://api-singapore.klingai.com/v1",
         "keys": "https://kling.ai/dev/api-key",
         "mcp": KLING_MCP_URL,
+        "authorize": "https://kling.ai/auth/authorize",
+        "token": "https://kling.ai/auth/token",
+        "register": "https://kling.ai/auth/register",
+        "resource": KLING_MCP_URL,
     }
 
 # Tencent Cloud exposes Hunyuan-to-3D through two different services depending on where the
@@ -1602,6 +1627,19 @@ class BlenderMCPServer:
             "kling_api_key",
             "BLENDERMCP_KLING_API_KEY",
         )
+
+    def _get_kling_oauth_token(self):
+        return self._get_config_value(
+            "kling_oauth_access_token",
+            "BLENDERMCP_KLING_OAUTH_TOKEN",
+        )
+
+    def _kling_auth_mode(self):
+        if self._get_kling_oauth_token():
+            return "oauth"
+        if self._get_kling_api_key():
+            return "api_key"
+        return None
 
     def _get_tripo_api_key(self):
         return self._get_config_value(
@@ -6201,24 +6239,27 @@ class BlenderMCPServer:
             ep = kling_endpoints()
             steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
                      f"2. Under 3D Blockout to Video, check {label} and set Provider to Kling AI "
-                     f"3. Fill in the Kling AI API Key (from {ep['keys']}; see {ep['mcp']} for Kling MCP)")
+                     f"3. Click Sign in with Kling AI (OAuth /mcp/plugin) or paste a Kling AI API Key (from {ep['keys']}; see {ep['mcp']})")
             if not addon_setting(prop, False):
                 return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
                     f"{what} generation (Kling AI) is turned off. To turn it on: {steps}. Or use MCP for "
                     f"Blender Premium, which needs no key: {PREMIUM_PRICING_URL}?ref=mcp-media")}
-            if not self._get_kling_api_key():
+            auth_mode = self._kling_auth_mode()
+            if not auth_mode:
                 return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
-                    f"{what} generation (Kling AI) is on, but the Kling AI API key is not given. "
+                    f"{what} generation (Kling AI) is on, but Kling AI is not signed in and no API key is given. "
                     f"To fix it: {steps}.")}
+            via = "your Kling AI OAuth MCP session" if auth_mode == "oauth" else "your own Kling AI key"
+            mode_label = "OAuth MCP" if auth_mode == "oauth" else "BYOK"
             if media == "image":
                 model = kling_image_model()
-                return {"enabled": True, "mode": "BYOK", "provider": "kling", "model": KLING_IMAGE_MODELS[model],
-                        "message": f"Image generation is on: {KLING_IMAGE_MODELS[model]} on your own Kling AI key."}
+                return {"enabled": True, "mode": mode_label, "provider": "kling", "model": KLING_IMAGE_MODELS[model],
+                        "message": f"Image generation is on: {KLING_IMAGE_MODELS[model]} on {via}."}
             model = kling_video_model()
             resolution = media_video_resolution()
-            return {"enabled": True, "mode": "BYOK", "provider": "kling", "model": KLING_VIDEO_MODELS[model],
+            return {"enabled": True, "mode": mode_label, "provider": "kling", "model": KLING_VIDEO_MODELS[model],
                     "resolution": resolution, "message": (
-                        f"Video generation is on: {KLING_VIDEO_MODELS[model]} on your own Kling AI key, "
+                        f"Video generation is on: {KLING_VIDEO_MODELS[model]} on {via}, "
                         f"{resolution} unless asked otherwise.")}
 
         steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
@@ -6265,8 +6306,260 @@ class BlenderMCPServer:
         detail = kling_error_detail(payload) or f"Kling AI request failed with status {response.status_code}"
         return None, {"error": detail}, response.status_code
 
+    def _kling_refresh_oauth_token(self):
+        prefs = get_blendermcp_addon_preferences()
+        refresh_token = str(getattr(prefs, "kling_oauth_refresh_token", "") or "").strip() if prefs else ""
+        client_id = str(getattr(prefs, "kling_oauth_client_id", "") or "").strip() if prefs else ""
+        if not refresh_token or not client_id:
+            return None, "Kling AI OAuth session expired. Click Sign in with Kling AI again."
+        ep = kling_endpoints(preferences=prefs)
+        try:
+            resp = requests.request(
+                "POST",
+                ep["token"],
+                headers={**KLING_HEADERS, "Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "refresh_token": refresh_token,
+                    "resource": ep["resource"],
+                },
+                timeout=KLING_TIMEOUT,
+            )
+            payload = resp.json() if hasattr(resp, "json") else {}
+        except Exception:
+            return None, "Kling AI OAuth token refresh failed. Check your connection and try again."
+        if not getattr(resp, "ok", 200 <= getattr(resp, "status_code", 500) < 300) or not isinstance(payload, dict) or not payload.get("access_token"):
+            detail = kling_error_detail(payload) or f"HTTP {getattr(resp, 'status_code', '?')}"
+            return None, f"Kling AI OAuth refresh rejected ({detail}). Sign in with Kling AI again."
+        prefs.kling_oauth_access_token = str(payload["access_token"])
+        if payload.get("refresh_token"):
+            prefs.kling_oauth_refresh_token = str(payload["refresh_token"])
+        try:
+            ttl = max(60, int(payload.get("expires_in", 3600)))
+        except (TypeError, ValueError):
+            ttl = 3600
+        prefs.kling_oauth_expires_at = time.time() + ttl
+        save_addon_preferences()
+        return prefs.kling_oauth_access_token, None
+
+    def _kling_fresh_oauth_token(self, force_refresh=False):
+        token = self._get_kling_oauth_token()
+        if not token:
+            return None, "Kling AI OAuth session is not connected."
+        prefs = get_blendermcp_addon_preferences()
+        expires_at = float(getattr(prefs, "kling_oauth_expires_at", 0.0) or 0.0) if prefs else 0.0
+        refresh_token = str(getattr(prefs, "kling_oauth_refresh_token", "") or "").strip() if prefs else ""
+        if refresh_token and (force_refresh or (expires_at and expires_at - 120 <= time.time())):
+            return self._kling_refresh_oauth_token()
+        return token, None
+
+    def _kling_mcp_session(self, force_refresh=False):
+        token, err = self._kling_fresh_oauth_token(force_refresh=force_refresh)
+        if err:
+            return None, {"error": err}
+        ep = kling_endpoints()
+        mcp_url = ep["mcp"]
+        state = {"id": 0, "sid": None, "init": False, "token": token}
+
+        def post_rpc(method, params=None, notify=False):
+            payload = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                payload["params"] = params
+            req_id = None
+            if not notify:
+                state["id"] += 1
+                req_id = state["id"]
+                payload["id"] = req_id
+            headers = {
+                **KLING_HEADERS,
+                "Authorization": f"Bearer {state['token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "X-Kling-Cli-Name": "blender-mcp",
+                "X-Kling-Cli-Version": ".".join(str(part) for part in ADDON_VERSION),
+            }
+            if state["sid"]:
+                headers["Mcp-Session-Id"] = state["sid"]
+            try:
+                resp = requests.request("POST", mcp_url, headers=headers, json=payload, timeout=KLING_TIMEOUT)
+            except Exception:
+                return None, {"error": "Kling MCP request failed. Check your internet connection."}, None
+            resp_headers = getattr(resp, "headers", None) or {}
+            sid = resp_headers.get("Mcp-Session-Id") or resp_headers.get("mcp-session-id")
+            if sid:
+                state["sid"] = str(sid)
+            status = getattr(resp, "status_code", 0)
+            if status in (401, 403):
+                return None, {"error": "Kling AI rejected the OAuth token"}, status
+            if not getattr(resp, "ok", 200 <= status < 300):
+                return None, {"error": f"Kling MCP request failed with status {status}"}, status
+            if notify or req_id is None or status == 202:
+                return {}, None, status
+            envelope = _kling_parse_mcp_rpc(resp, req_id)
+            if not isinstance(envelope, dict):
+                return None, {"error": "Kling MCP returned an unreadable JSON-RPC response"}, status
+            if envelope.get("error"):
+                err_obj = envelope["error"]
+                detail = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                return None, {"error": str(detail)[:400]}, status
+            return envelope.get("result") or {}, None, status
+
+        def call_tool(name, arguments):
+            if not state["init"]:
+                _, init_err, status = post_rpc("initialize", {
+                    "protocolVersion": KLING_MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": KLING_OAUTH_CLIENT_NAME, "version": ".".join(str(p) for p in ADDON_VERSION)},
+                })
+                if init_err:
+                    return None, init_err, status
+                post_rpc("notifications/initialized", notify=True)
+                state["init"] = True
+            res, rpc_err, status = post_rpc("tools/call", {"name": name, "arguments": arguments})
+            if rpc_err:
+                return None, rpc_err, status
+            body = _kling_unwrap_mcp_body(res)
+            if isinstance(res, dict) and res.get("isError") is True:
+                msg = (body.get("message") or body.get("error") or str(body)) if isinstance(body, dict) else str(body)
+                return None, {"error": str(msg)[:400]}, 400
+            return body, None, status
+
+        return call_tool, None
+
+    def _kling_mcp_call(self, name, arguments):
+        call_tool, err = self._kling_mcp_session()
+        if err:
+            return None, err
+        body, call_err, status = call_tool(name, arguments)
+        if status in (401, 403):
+            call_tool, refresh_err = self._kling_mcp_session(force_refresh=True)
+            if refresh_err:
+                return None, refresh_err
+            body, call_err, _status = call_tool(name, arguments)
+        return body, call_err
+
+    def _kling_mcp_upload_media(self, call_tool, source):
+        text = str(source or "").strip()
+        if re.match(r"^https?://", text, re.IGNORECASE):
+            return text, None
+        try:
+            data, mime = read_media_file(text, "image")
+        except (OSError, ValueError) as e:
+            return None, str(e)
+        filename = os.path.basename(text) or "frame.png"
+        ticket_body, err, _ = call_tool("file_upload", {
+            "filename": filename,
+            "contentType": mime or "image/png",
+            "size": len(data),
+        })
+        if err:
+            return None, err.get("error", "Kling file_upload failed")
+        if not isinstance(ticket_body, dict):
+            return None, "Kling file_upload returned unexpected payload"
+        ticket = str(ticket_body.get("ticket") or "").strip()
+        upload_url = str(ticket_body.get("uploadUrl") or ticket_body.get("upload_url") or "").strip()
+        if not ticket or not upload_url:
+            return None, "Kling file_upload ticket missing uploadUrl"
+        try:
+            resp = requests.request(
+                "POST",
+                upload_url,
+                headers=KLING_HEADERS,
+                data={"ticket": ticket},
+                files={"file": (filename, data, mime or "image/png")},
+                timeout=KLING_TIMEOUT,
+            )
+            payload = resp.json() if hasattr(resp, "json") else {}
+        except Exception:
+            return None, "Kling AI file upload failed"
+        if not getattr(resp, "ok", 200 <= getattr(resp, "status_code", 500) < 300):
+            return None, f"Kling AI file upload returned HTTP {getattr(resp, 'status_code', '?')}"
+        url = _kling_extract_url(payload)
+        if not url:
+            return None, "Kling AI file upload returned no URL"
+        return url, None
+
+    def _kling_mcp_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None):
+        call_tool, err = self._kling_mcp_session()
+        if err:
+            return err
+        if media == "video" and not images:
+            return {"error": "Kling AI video generation needs at least one keyframe or reference image"}
+        mcp_tool = "image_to_video" if media == "video" else ("image_to_image" if images else "text_to_image")
+        who_am_i, who_err, status = call_tool("who_am_i", {"tools": [mcp_tool]})
+        if status in (401, 403):
+            call_tool, refresh_err = self._kling_mcp_session(force_refresh=True)
+            if refresh_err:
+                return refresh_err
+            who_am_i, who_err, _ = call_tool("who_am_i", {"tools": [mcp_tool]})
+        if who_err:
+            return who_err
+
+        requested_model = kling_image_model() if media == "image" else kling_video_model()
+        model_name, spec = _kling_resolve_mcp_model(who_am_i, mcp_tool, requested_model)
+        uploaded_urls = []
+        for img in (images or [])[: (1 if media == "image" else 2)]:
+            url, up_err = self._kling_mcp_upload_media(call_tool, img)
+            if up_err:
+                return {"error": up_err}
+            uploaded_urls.append(url)
+
+        raw_params = {"prompt": prompt}
+        if media == "image":
+            raw_params["aspect_ratio"] = kling_aspect_ratio(aspect_ratio)
+        else:
+            res = resolution or media_video_resolution()
+            raw_params["mode"] = KLING_RESOLUTION_MODES.get(res, "std")
+            raw_params["duration"] = "5"
+        envelope = {
+            "model": model_name,
+            "arguments": _kling_match_mcp_args(spec, raw_params),
+        }
+        mcp_inputs = _kling_match_mcp_inputs(spec, mcp_tool, uploaded_urls)
+        if mcp_inputs:
+            envelope["inputs"] = mcp_inputs
+
+        created, sub_err, _ = call_tool(mcp_tool, envelope)
+        if sub_err:
+            return sub_err
+        generation_id = ""
+        if isinstance(created, dict):
+            generation_id = str(created.get("generationId") or created.get("generation_id") or "").strip()
+        if not generation_id:
+            return {"error": "Kling MCP response did not include a generationId"}
+        job_id = f"mcp|{generation_id}"
+        _kling_task_media[job_id] = media
+        model_label = KLING_IMAGE_MODELS.get(requested_model, model_name) if media == "image" else KLING_VIDEO_MODELS.get(requested_model, model_name)
+        result = {"job_id": job_id, "kind": "klg", "model": model_label}
+        if media == "video":
+            result["resolution"] = resolution or media_video_resolution()
+        return result
+
+    def _kling_mcp_poll_media_job(self, media_kind, job_id):
+        generation_id = str(job_id)[4:] if str(job_id).startswith("mcp|") else str(job_id)
+        state, err = self._kling_mcp_call("query_tasks", {"generationId": generation_id})
+        if err:
+            return err
+        status = str((state or {}).get("status") or "").lower() if isinstance(state, dict) else ""
+        if status in KLING_MCP_SUCCESS_STATUSES:
+            url = _kling_extract_url(state)
+            if not url:
+                return {"status": "FAILED", "error": (
+                    f"Kling MCP finished without a{'n image' if media_kind == 'image' else ' video'}")}
+            _kling_results[(media_kind, str(job_id))] = {"url": url}
+            return {"status": "COMPLETED"}
+        if not status or status in KLING_MCP_PENDING_STATUSES:
+            return {"status": "IN_QUEUE" if status in ("submitted", "pending", "queuing", "queueing") else "IN_PROGRESS"}
+        detail = (state.get("message") or state.get("error") or status) if isinstance(state, dict) else status
+        return {"status": "FAILED", "error": str(detail)[:400]}
+
     def _kling_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None):
-        """Submit an image or video generation task directly to the Kling AI REST API."""
+        """Submit an image or video generation task via Kling MCP (OAuth) or OpenAPI REST (API key)."""
+        if self._kling_auth_mode() == "oauth":
+            return self._kling_mcp_create_media_job(
+                media, prompt=prompt, images=images, aspect_ratio=aspect_ratio, resolution=resolution
+            )
         api_base = kling_endpoints()["api"]
         if media == "image":
             model = kling_image_model()
@@ -6318,6 +6611,8 @@ class BlenderMCPServer:
     def _kling_poll_media_job(self, media, job_id):
         """Poll a Kling AI image or video task."""
         media_kind = media if media in ("image", "video") else _kling_task_media.get(str(job_id), "image")
+        if str(job_id).startswith("mcp|"):
+            return self._kling_mcp_poll_media_job(media_kind, job_id)
         path = "images/generations" if media_kind == "image" else "videos/image2video"
         url = f"{kling_endpoints()['api']}/{path}/{quote(str(job_id), safe='')}"
         data, error, _status = self._kling_request("GET", url)
@@ -6405,7 +6700,7 @@ class BlenderMCPServer:
                 return {"error": "A video needs the layout video to follow"}
             return premium_create_media_job(media, prompt, images, video, aspect_ratio, resolution)
         if media_provider(media) == "kling":
-            if not self._get_kling_api_key():
+            if not self._kling_auth_mode():
                 return {"error": self._own_key_media_status(media)["message"]}
             return self._kling_create_media_job(media, prompt, images, aspect_ratio, resolution)
         if media == "video" and not video:
@@ -6639,6 +6934,317 @@ def kling_output_file(task, media):
     if not isinstance(item, dict) or not item.get("url"):
         return None
     return {"url": item["url"]}
+
+
+def _kling_camel_to_snake(name):
+    out = []
+    for ch in name:
+        if ch.isupper() and out:
+            out.append("_")
+        out.append(ch.lower())
+    return "".join(out)
+
+
+def _kling_snake_to_camel(name):
+    parts = name.split("_")
+    return parts[0] + "".join(p.capitalize() for p in parts[1:] if p)
+
+
+def _kling_parse_mcp_rpc(response, req_id):
+    headers = getattr(response, "headers", None) or {}
+    content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+    raw_text = getattr(response, "text", "") or ""
+    if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:") or "\ndata:" in raw_text:
+        found = None
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            data_str = stripped[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                candidate = json.loads(data_str)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict):
+                if candidate.get("id") == req_id or "result" in candidate or "error" in candidate:
+                    found = candidate
+                    if candidate.get("id") == req_id:
+                        break
+        return found
+    try:
+        parsed = response.json()
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict) and item.get("id") == req_id:
+                return item
+    return None
+
+
+def _kling_unwrap_mcp_body(result):
+    if not isinstance(result, dict):
+        return result
+    if result.get("structuredContent") is not None:
+        return result["structuredContent"]
+    content = result.get("content")
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+        if content[0].get("type") == "text" and isinstance(content[0].get("text"), str):
+            text = content[0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+    return content
+
+
+def _kling_extract_url(body):
+    if isinstance(body, dict):
+        works = body.get("works")
+        if isinstance(works, list):
+            for w in works:
+                if isinstance(w, dict):
+                    for key in ("url", "urlWithoutWatermark", "resourceUrl", "videoUrl", "imageUrl"):
+                        val = w.get(key)
+                        if isinstance(val, str) and val.startswith(("http://", "https://")):
+                            return val
+        for key in ("url", "file_url", "fileUrl", "resource_url", "resourceUrl"):
+            val = body.get(key)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                return val
+        for val in body.values():
+            found = _kling_extract_url(val)
+            if found:
+                return found
+    elif isinstance(body, list):
+        for item in body:
+            found = _kling_extract_url(item)
+            if found:
+                return found
+    return None
+
+
+def _kling_resolve_mcp_model(who_am_i_body, mcp_tool, requested_model):
+    avail = {}
+    if isinstance(who_am_i_body, dict):
+        avail = who_am_i_body.get("availableModels") or who_am_i_body.get("available_models") or {}
+    entry = avail.get(mcp_tool) if isinstance(avail, dict) else None
+    models = []
+    default_model = ""
+    if isinstance(entry, dict):
+        raw_models = entry.get("models")
+        if isinstance(raw_models, list):
+            models = [m for m in raw_models if isinstance(m, dict) and m.get("model")]
+        default_model = str(entry.get("defaultModel") or entry.get("default_model") or "").strip()
+    req = (requested_model or "").strip()
+    if models:
+        by_name = {str(m["model"]): m for m in models}
+        if req in by_name:
+            return req, by_name[req]
+        if not req or req in KLING_LEGACY_OPENAPI_MODELS:
+            if default_model and default_model in by_name:
+                return default_model, by_name[default_model]
+            return str(models[0]["model"]), models[0]
+        return req, {}
+    if req and req not in KLING_LEGACY_OPENAPI_MODELS:
+        return req, {}
+    defaults = {
+        "text_to_image": "kling-image-v3_0",
+        "image_to_image": "kling-image-v3_0",
+        "image_to_video": "kling-video-v4_0",
+    }
+    return default_model or defaults.get(mcp_tool, "kling-video-v4_0"), {}
+
+
+def _kling_match_mcp_args(spec, raw_params):
+    declared = spec.get("arguments") if isinstance(spec, dict) and isinstance(spec.get("arguments"), list) else []
+    if declared:
+        lookup = {}
+        for item in declared:
+            if isinstance(item, dict) and item.get("name"):
+                dname = str(item["name"])
+                lookup[dname] = dname
+                lookup[_kling_camel_to_snake(dname)] = dname
+                lookup[_kling_snake_to_camel(dname)] = dname
+        out = []
+        seen = set()
+        for key, value in raw_params.items():
+            if value is None or value == "":
+                continue
+            target = lookup.get(key) or lookup.get(_kling_camel_to_snake(key)) or lookup.get(_kling_snake_to_camel(key))
+            if target and target not in seen:
+                out.append({"name": target, "value": str(value)})
+                seen.add(target)
+        return out
+    return [{"name": k, "value": str(v)} for k, v in raw_params.items() if v is not None and v != ""]
+
+
+def _kling_match_mcp_inputs(spec, mcp_tool, urls):
+    if not urls:
+        return []
+    declared = spec.get("inputs") if isinstance(spec, dict) and isinstance(spec.get("inputs"), list) else []
+    slot_names = [str(item["name"]) for item in declared if isinstance(item, dict) and item.get("name")]
+    tail_slots = [n for n in slot_names if any(tok in n.lower() for tok in ("tail", "last", "end"))]
+    primary_slots = [n for n in slot_names if n not in tail_slots]
+    default_primary = "first_image" if mcp_tool == "image_to_video" else "image_1"
+    out = [{"name": primary_slots[0] if primary_slots else (slot_names[0] if slot_names else default_primary),
+            "inputType": "URL", "url": urls[0]}]
+    if len(urls) > 1:
+        tail_name = tail_slots[0] if tail_slots else (primary_slots[1] if len(primary_slots) > 1 else "tail_image")
+        out.append({"name": tail_name, "inputType": "URL", "url": urls[1]})
+    return out
+
+
+def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browser=None):
+    """Run OAuth 2.1 + S256 PKCE + RFC 7591 DCR against Kling AI using an ephemeral loopback callback."""
+    prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
+    if prefs is None:
+        raise RuntimeError("MCP for Blender preferences are unavailable.")
+    ep = kling_endpoints(context, prefs)
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    result_box = {"done": threading.Event(), "code": None, "error": None}
+
+    class _CallbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            params = dict(parse_qsl(parsed.query))
+            if params.get("state") != state:
+                body = b"<html><body><h2>Invalid state</h2><p>Return to Blender and retry sign-in.</p></body></html>"
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if params.get("error"):
+                result_box["error"] = params.get("error_description") or params["error"]
+                body = b"<html><body><h2>Kling AI sign-in failed</h2><p>You can close this window.</p></body></html>"
+            elif params.get("code"):
+                result_box["code"] = params["code"]
+                body = b"<html><body><h2>Signed in to Kling AI</h2><p>Return to Blender. You can close this window.</p></body></html>"
+            else:
+                result_box["error"] = "Missing authorization code"
+                body = b"<html><body><h2>Sign-in incomplete</h2><p>Missing authorization code.</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+            result_box["done"].set()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    try:
+        port = server.server_address[1]
+        redirect_uri = f"http://127.0.0.1:{port}/callback"
+
+        reg_resp = requests.request(
+            "POST",
+            ep["register"],
+            headers={**KLING_HEADERS, "Content-Type": "application/json"},
+            json={
+                "client_name": KLING_OAUTH_CLIENT_NAME,
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": KLING_OAUTH_SCOPES,
+            },
+            timeout=KLING_TIMEOUT,
+        )
+        reg_body = reg_resp.json() if hasattr(reg_resp, "json") else {}
+        client_id = str(reg_body.get("client_id") or "").strip() if isinstance(reg_body, dict) else ""
+        if not getattr(reg_resp, "ok", 200 <= getattr(reg_resp, "status_code", 500) < 300) or not client_id:
+            detail = kling_error_detail(reg_body) or f"HTTP {getattr(reg_resp, 'status_code', '?')}"
+            raise RuntimeError(f"Kling OAuth client registration failed: {detail}")
+
+        auth_url = f"{ep['authorize']}?" + urlencode({
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "scope": KLING_OAUTH_SCOPES,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": ep["resource"],
+        })
+
+        server.timeout = 0.5
+        stop_flag = threading.Event()
+
+        def serve():
+            while not stop_flag.is_set() and not result_box["done"].is_set():
+                server.handle_request()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        opener = open_browser or webbrowser.open
+        opener(auth_url)
+        if not result_box["done"].wait(timeout=timeout):
+            stop_flag.set()
+            raise TimeoutError("Timed out waiting for Kling AI browser authorization")
+        stop_flag.set()
+        thread.join(timeout=2.0)
+
+        if result_box["error"]:
+            raise RuntimeError(f"Kling AI authorization failed: {result_box['error']}")
+
+        tok_resp = requests.request(
+            "POST",
+            ep["token"],
+            headers={**KLING_HEADERS, "Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": result_box["code"],
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+                "resource": ep["resource"],
+            },
+            timeout=KLING_TIMEOUT,
+        )
+        tok_body = tok_resp.json() if hasattr(tok_resp, "json") else {}
+        access_token = str(tok_body.get("access_token") or "").strip() if isinstance(tok_body, dict) else ""
+        if not getattr(tok_resp, "ok", 200 <= getattr(tok_resp, "status_code", 500) < 300) or not access_token:
+            detail = kling_error_detail(tok_body) or f"HTTP {getattr(tok_resp, 'status_code', '?')}"
+            raise RuntimeError(f"Kling OAuth token exchange failed: {detail}")
+
+        prefs.kling_oauth_access_token = access_token
+        prefs.kling_oauth_refresh_token = str(tok_body.get("refresh_token") or "")
+        try:
+            ttl = max(60, int(tok_body.get("expires_in", 3600)))
+        except (TypeError, ValueError):
+            ttl = 3600
+        prefs.kling_oauth_expires_at = time.time() + ttl
+        prefs.kling_oauth_client_id = client_id
+        prefs.kling_oauth_client_domain = ep["domain"]
+        save_addon_preferences()
+        return {"domain": ep["domain"], "mcp": ep["mcp"]}
+    finally:
+        with suppress(Exception):
+            server.server_close()
+
+
+def kling_oauth_sign_out(context=None, preferences=None):
+    prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
+    if prefs is None:
+        return
+    prefs.kling_oauth_access_token = ""
+    prefs.kling_oauth_refresh_token = ""
+    prefs.kling_oauth_expires_at = 0.0
+    prefs.kling_oauth_client_id = ""
+    prefs.kling_oauth_client_domain = ""
+    save_addon_preferences()
 
 
 def media_video_resolution():
@@ -10104,7 +10710,32 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     kling_api_key: bpy.props.StringProperty(
         name="Kling AI API Key",
         subtype="PASSWORD",
-        description="Persistent Kling AI API Key, for image and video generation (https://kling.ai/mcp)",
+        description="Optional OpenAPI Key fallback (recommended: use Sign in with Kling AI OAuth)",
+        default=""
+    )
+    kling_oauth_access_token: bpy.props.StringProperty(
+        name="Kling OAuth Access Token",
+        subtype="PASSWORD",
+        description="Set by Sign in with Kling AI (OAuth 2.1 + PKCE /mcp/plugin)",
+        default=""
+    )
+    kling_oauth_refresh_token: bpy.props.StringProperty(
+        name="Kling OAuth Refresh Token",
+        subtype="PASSWORD",
+        description="Used to silently renew your Kling OAuth session",
+        default=""
+    )
+    kling_oauth_expires_at: bpy.props.FloatProperty(
+        name="Kling OAuth Expiry",
+        default=0.0,
+    )
+    kling_oauth_client_id: bpy.props.StringProperty(
+        name="Kling OAuth Client ID",
+        description="Dynamically registered PKCE client_id from Kling AI DCR",
+        default=""
+    )
+    kling_oauth_client_domain: bpy.props.StringProperty(
+        name="Kling OAuth Client Domain",
         default=""
     )
     # RenderBoy: the switch and the sign-in, kept here, not on a Scene: they
@@ -10367,8 +10998,13 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
             col.separator()
             col.prop(self, "kling_domain", text="Kling AI Domain", translate=False)
-            col.prop(self, "kling_api_key", text="Kling AI API Key (images, video)")
             kling_ep = kling_endpoints(context, self)
+            oauth_row = col.row(align=True)
+            if str(getattr(self, "kling_oauth_access_token", "") or "").strip():
+                oauth_row.operator("blendermcp.kling_sign_out", text="Kling OAuth Connected · Sign Out", icon='CHECKMARK')
+            else:
+                oauth_row.operator("blendermcp.kling_sign_in", text="Sign in with Kling AI (OAuth MCP)", icon='URL')
+            col.prop(self, "kling_api_key", text="Kling AI API Key (optional BYOK fallback)")
             row = col.row(align=True)
             row.operator("wm.url_open", text="Get Kling API Key", icon='URL').url = kling_ep["keys"]
             row.operator("wm.url_open", text="Kling MCP Docs", icon='URL').url = kling_ep["mcp"]
@@ -10406,11 +11042,15 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
 
     def _draw_kling_key(self, box, col, prefs):
         col.prop(prefs, "kling_domain", text="Domain")
-        col.prop(prefs, "kling_api_key", text="API Key")
+        if str(getattr(prefs, "kling_oauth_access_token", "") or "").strip():
+            box.operator("blendermcp.kling_sign_out", text="Kling OAuth Connected · Sign Out", icon='CHECKMARK')
+        else:
+            box.operator("blendermcp.kling_sign_in", text="Sign in with Kling AI (OAuth)", icon='URL')
+        col.prop(prefs, "kling_api_key", text="API Key (optional)")
         ep = kling_endpoints(bpy.context, prefs)
         row = box.row(align=True)
         row.operator("wm.url_open", text="Kling API keys", icon='URL').url = ep["keys"]
-        row.operator("wm.url_open", text="kling.ai/mcp", icon='URL').url = ep["mcp"]
+        row.operator("wm.url_open", text="kling.ai/mcp/plugin", icon='URL').url = ep["mcp"]
 
     def draw(self, context):
         layout = self.layout
@@ -10843,6 +11483,32 @@ class BLENDERMCP_OT_UpdateAddon(bpy.types.Operator):
 
 #endregion
 
+class BLENDERMCP_OT_KlingSignIn(bpy.types.Operator):
+    bl_idname = "blendermcp.kling_sign_in"
+    bl_label = "Sign in with Kling AI"
+    bl_description = "Connect your Kling AI account via OAuth 2.1 + PKCE (/mcp/plugin)"
+
+    def execute(self, context):
+        try:
+            info = kling_oauth_sign_in(context)
+        except Exception as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Signed in to Kling AI ({info['domain']}) via OAuth MCP")
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_KlingSignOut(bpy.types.Operator):
+    bl_idname = "blendermcp.kling_sign_out"
+    bl_label = "Sign out of Kling AI"
+    bl_description = "Clear the stored Kling AI OAuth session"
+
+    def execute(self, context):
+        kling_oauth_sign_out(context)
+        self.report({'INFO'}, "Signed out of Kling AI")
+        return {'FINISHED'}
+
+
 # Operator to open Terms and Conditions
 class BLENDERMCP_OT_OpenTerms(bpy.types.Operator):
     bl_idname = "blendermcp.open_terms"
@@ -11071,6 +11737,8 @@ def register():
     bpy.utils.register_class(BLENDERMCP_OT_OpenTerms)
     bpy.utils.register_class(BLENDERMCP_OT_CheckAddonUpdate)
     bpy.utils.register_class(BLENDERMCP_OT_UpdateAddon)
+    bpy.utils.register_class(BLENDERMCP_OT_KlingSignIn)
+    bpy.utils.register_class(BLENDERMCP_OT_KlingSignOut)
     for cls in PREMIUM_CLASSES:
         bpy.utils.register_class(cls)
     for cls in RENDERBOY_CLASSES:
@@ -11107,6 +11775,8 @@ def unregister():
     bpy.utils.unregister_class(BLENDERMCP_OT_OpenTerms)
     bpy.utils.unregister_class(BLENDERMCP_OT_CheckAddonUpdate)
     bpy.utils.unregister_class(BLENDERMCP_OT_UpdateAddon)
+    bpy.utils.unregister_class(BLENDERMCP_OT_KlingSignIn)
+    bpy.utils.unregister_class(BLENDERMCP_OT_KlingSignOut)
     for timer in (_addon_update_check_on_startup, _redraw_when_update_checked):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
