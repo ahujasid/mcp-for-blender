@@ -866,6 +866,9 @@ Here are some examples of what you can ask Claude to do:
 | *"Make the lighting like a studio"* | |
 | *"Point the camera at the scene, and make it isometric"* | |
 
+For an optional executable workflow, see [selected live mesh cleanup with Mesh Repair MCP](examples/mesh_repair_handoff.md).
+It checks a fixed geometry contract and returns a separate object for review while preserving the source.
+
 ---
 
 ## Persistent API Credentials
