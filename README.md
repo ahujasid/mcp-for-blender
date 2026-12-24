@@ -674,7 +674,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
 | `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev/?ref=mcp-for-blender), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
-| `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
+| `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models, Horrd CC0 models |
 | `get_addon_status` | Blender version, addon version, and which libraries, generators and renderers are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
 
@@ -815,6 +815,18 @@ import responses name the source and link the asset's page. On import, `polyhave
 `polyhaven_url`, `polyhaven_authors`, `polyhaven_resolution` and `polyhaven_licence` are
 written onto the imported objects, materials, images and world as custom properties, so
 whoever opens the `.blend` later can still find the asset and the artist who made it.
+
+#### Horrd
+
+Enable **Horrd (CC0)** in the MCP for Blender sidebar to search [Horrd](https://horrd.com/developers/)
+without an API key. Only Horrd's own CC0 models are included. Searches send the query to horrd.com.
+Downloads share a [daily quota per public IP](https://horrd.com/v1/quota).
+
+Try “Find a hanging pothos on Horrd and import it at its original size.”
+Use `search_assets(source="horrd", query="hanging pothos")` and pass the chosen ID to
+`import_asset(source="horrd", id=...)`. The importer checks the GLB size and SHA-256,
+keeps native scale unless you specify `target_size` in metres, and stores the source page
+and license on the root object. Multi-part models get a single parent for placement.
 
 #### Poly Pizza
 
