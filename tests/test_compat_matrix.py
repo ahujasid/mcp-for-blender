@@ -230,6 +230,7 @@ def test_addon_status_always_answers(addon):
     ("polyhaven", "search_polyhaven_assets"),
     ("sketchfab", "search_sketchfab_models"),
     ("polypizza", "search_polypizza_models"),
+    ("horrd", "search_horrd_models"),
 ])
 def test_asset_search_works_or_asks_for_an_update(addon, source, command):
     reply = _text(_run(server.search_assets(None, source=source, query="chair")))
@@ -315,7 +316,7 @@ def _server_commands(ref: str | None = None) -> set[str]:
                 if name in ("send_command", "send", "_generation_send"):
                     found.add(node.args[0].value)
     # get_{name}_status, built from a list.
-    found.update(f"get_{n}_status" for n in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d"))
+    found.update(f"get_{n}_status" for n in ("polyhaven", "sketchfab", "polypizza", "horrd", "hunyuan3d", "hyper3d"))
     return found
 
 

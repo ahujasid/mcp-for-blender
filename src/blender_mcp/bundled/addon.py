@@ -1466,6 +1466,55 @@ def _script_context():
         yield
 
 
+HORRD_BASE = "https://horrd.com"
+HORRD_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+
+
+def _horrd_get(path, params=None, max_bytes=2 * 1024 * 1024):
+    # Only fetch fixed catalog paths. Don't follow redirects to other origins.
+    with requests.get(HORRD_BASE + path, params=params, timeout=(5, 30),
+                      stream=True, allow_redirects=False) as response:
+        if response.status_code == 429:
+            raise ValueError("Horrd rate limit reached. Downloads share a daily public IP quota. "
+                             "Check https://horrd.com/v1/quota before retrying.")
+        if response.status_code != 200:
+            raise ValueError(f"Horrd request failed (HTTP {response.status_code}).")
+        data = bytearray()
+        for chunk in response.iter_content(65536):
+            if len(data) + len(chunk) > max_bytes:
+                raise ValueError("Horrd response exceeded the expected size.")
+            data.extend(chunk)
+        return data
+
+
+def _horrd_model(item):
+    return (item.get("provider") == "horrd" and item.get("kind") == "Model"
+            and item.get("license") == "CC0-1.0" and HORRD_ID.fullmatch(item.get("id") or ""))
+
+
+def _horrd_glb(model_id):
+    if not HORRD_ID.fullmatch(model_id):
+        raise ValueError("Invalid Horrd model ID.")
+    model = json.loads(_horrd_get("/v1/assets/" + model_id))
+    if not _horrd_model(model) or model["id"] != model_id:
+        raise ValueError("Expected a Horrd CC0 model matching the requested ID.")
+    file = model.get("files", {}).get("GLB") or {}
+    path = f"/assets/files/{model_id}-model.glb"
+    size = file.get("bytes")
+    if file.get("url") != HORRD_BASE + path or not isinstance(size, int) or not 0 < size <= 128 * 1024**2:
+        raise ValueError("Missing, oversized or unexpected Horrd GLB.")
+    data = _horrd_get(path, max_bytes=size)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != file.get("sha256"):
+        raise ValueError("Horrd GLB size or checksum mismatch.")
+    if data[:8] != b"glTF\x02\0\0\0" or data[16:20] != b"JSON" or int.from_bytes(data[8:12], "little") != size:
+        raise ValueError("Invalid Horrd GLB header.")
+    doc = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+    for group in ("images", "buffers"):
+        if any("uri" in entry for entry in doc.get(group, [])):
+            raise ValueError("Expected a self-contained Horrd GLB.")
+    return data
+
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1879,6 +1928,7 @@ class BlenderMCPServer:
             "get_polyhaven_status": self.get_polyhaven_status,
             "get_hyper3d_status": self.get_hyper3d_status,
             "get_sketchfab_status": self.get_sketchfab_status,
+            "get_horrd_status": self.get_horrd_status,
             "get_polypizza_status": self.get_polypizza_status,
             "get_hunyuan3d_status": self.get_hunyuan3d_status,
             "get_tripo_status": self.get_tripo_status,
@@ -1927,6 +1977,14 @@ class BlenderMCPServer:
                 "download_sketchfab_model": self.download_sketchfab_model,
             }
             handlers.update(sketchfab_handlers)
+
+        if addon_setting("use_horrd", False):
+            handlers.update({
+                "search_horrd_models": self.search_horrd_models,
+                "download_horrd_model": self.download_horrd_model,
+            })
+        elif cmd_type in ("search_horrd_models", "download_horrd_model"):
+            return {"status": "error", "message": "Enable Horrd in the MCP for Blender sidebar first."}
 
         # Add Poly Pizza handlers only if enabled
         if addon_setting("use_polypizza", False):
@@ -4700,6 +4758,68 @@ class BlenderMCPServer:
             import traceback
             traceback.print_exc()
             return {"error": f"Failed to download model: {str(e)}"}
+    #endregion
+
+    #region Horrd API
+    def get_horrd_status(self):
+        return {"enabled": addon_setting("use_horrd", False)}
+
+    def search_horrd_models(self, query, limit=20):
+        params = {"provider": "horrd", "kind": "Model", "q": query, "limit": max(1, min(limit, 50))}
+        catalog = json.loads(_horrd_get("/v1/assets", params=params))
+        results = []
+        for item in catalog["items"]:
+            if _horrd_model(item) and "GLB" in item.get("files", []):
+                ident = item["id"]
+                preview = f"{HORRD_BASE}/assets/files/{ident}-preview.png"
+                results.append({"id": ident, "title": item["title"], "page": f"{HORRD_BASE}/asset/{ident}",
+                                "preview": preview if item.get("preview") == preview else None})
+        return {"results": results}
+
+    def download_horrd_model(self, model_id, target_size=None):
+        if target_size is not None and (not math.isfinite(target_size) or target_size <= 0):
+            raise ValueError("target_size must be a positive finite number.")
+        data = _horrd_glb(model_id)
+        existing = set(bpy.data.objects)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, model_id + ".glb")
+            with open(path, "wb") as output:
+                output.write(data)
+            if "FINISHED" not in bpy.ops.import_scene.gltf(filepath=path):
+                raise ValueError("Blender could not import the Horrd GLB.")
+        objects = [obj for obj in bpy.data.objects if obj not in existing]
+        roots = [obj for obj in objects if obj.parent is None]
+        page = f"{HORRD_BASE}/asset/{model_id}"
+        try:
+            bpy.context.view_layer.update()
+            bounds = _world_bounds(objects)
+            if not bounds or max(bounds[1] - bounds[0]) <= 0:
+                raise ValueError("Horrd model has no measurable mesh.")
+            # Many models have hundreds of independent parts. Give the agent
+            # one handle to move them without changing their relative positions.
+            if len(roots) > 1:
+                group = bpy.data.objects.new(model_id, None)
+                objects.append(group)
+                bpy.context.collection.objects.link(group)
+                for part in roots:
+                    part.parent = group
+                roots = [group]
+            factor = target_size / max(bounds[1] - bounds[0]) if target_size else 1
+            for root in roots:
+                root["horrd_id"] = model_id
+                root["horrd_source"] = page
+                root["horrd_license"] = "CC0-1.0"
+                if target_size:
+                    root.scale *= factor
+                    root.location *= factor
+            bpy.context.view_layer.update()
+            return {"roots": [obj.name for obj in roots], "page": page,
+                    "bounds": [list(point) for point in _world_bounds(objects)]}
+        except Exception:
+            for obj in objects:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            raise
+
     #endregion
 
     #region Poly Pizza API
@@ -10464,6 +10584,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         items=FAL_VIDEO_RESOLUTION_ITEMS,
         default=FAL_VIDEO_DEFAULT_RESOLUTION,
     )
+    use_horrd: bpy.props.BoolProperty(
+        name="Use Horrd", description="Search and import CC0 models from horrd.com", default=False
+    )
     use_polypizza: bpy.props.BoolProperty(
         name="Use Poly Pizza",
         description="Enable Poly Pizza asset integration",
@@ -10624,6 +10747,8 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         if sub:
             col = sub.column(align=True)
             col.prop(prefs, "polypizza_api_key", text="API Key")
+
+        self._integration_header(layout, prefs, "use_horrd", "Horrd (CC0)", 'MESH_CUBE')
 
         # AI model generation
         layout.separator()

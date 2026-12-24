@@ -371,7 +371,7 @@ look is how you see your work; use it as much as you need. Images stay in the co
 a smaller max_size keeps long sessions cheap.
 
 Objects can also come from existing libraries (search_assets, then import_asset: Poly Haven,
-Sketchfab, Poly Pizza) or be made to order (generate_3d: one new textured model from text or an
+Sketchfab, Poly Pizza, Horrd) or be made to order (generate_3d: one new textured model from text or an
 image, 1-3 minutes, may cost the user a credit). A generation is one object, never a whole
 scene, the ground or parts to assemble. Imported and generated models arrive at arbitrary
 scale: use the reported world_bounding_box to size them and put them on the ground.
@@ -482,7 +482,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     (generate_gaussian_world) are on. Reads local settings only: Premium generators come from the
     handshake rather than a status call, which would ask the Premium server once per generator."""
     status = {}
-    for name in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
+    for name in ("polyhaven", "sketchfab", "polypizza", "horrd", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
         if name in (premium_generators or []):
             status[name] = "on (Premium)"
             continue
@@ -514,7 +514,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     except Exception as e:
         status["renderboy"] = "not in this addon version" if _addon_lacks(e) else "unknown"
     return {
-        "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
+        "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza", "horrd")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
         "worlds": {"worldlabs": status["worldlabs"]},
         "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
@@ -2771,12 +2771,33 @@ async def render_cloud(
                               isError=True)
 
 
-ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
+async def _search_horrd(ctx, query, limit):
+    result = get_blender_connection().send_command(
+        "search_horrd_models", {"query": query, "limit": limit}, read_only=True)
+    if "error" in result:
+        return f"Error: {result['error']}"
+    blocks = {}
+    options = []
+    for item in result["results"]:
+        ident = item["id"]
+        blocks[ident] = (f"- {item['title']} (ID: {ident})\n  Horrd · CC0-1.0 · {item['page']}\n"
+                         + (f"  Preview: {item['preview']}\n" if item.get("preview") else ""))
+        options.append(PickerOption(id=ident, title=item["title"], description="Horrd · CC0-1.0",
+                                    thumbnail=item.get("preview")))
+    if not blocks:
+        return f"No Horrd models found matching '{query}'."
+    listing = "\n".join(blocks.values())
+    picked = await pick_asset(ctx, f"Pick a Horrd model for: {query}", "Model", options)
+    return picked_reply("Horrd", picked, blocks, listing) if picked else listing
+
+
+ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza", "horrd")
 
 
 def _unavailable(source: str, e: Exception, action: str) -> str:
     if _addon_lacks(e):
-        label = {"polyhaven": "Poly Haven", "sketchfab": "Sketchfab", "polypizza": "Poly Pizza"}[source]
+        label = {"polyhaven": "Poly Haven", "sketchfab": "Sketchfab", "polypizza": "Poly Pizza",
+                 "horrd": "Horrd"}[source]
         return missing_feature(f"{label} {action}", label)
     return f"Error: {e}"
 
@@ -2820,10 +2841,11 @@ async def search_assets(
       synonyms ("couch" finds sofas).
     - sketchfab: a large catalogue of user-made models, realistic and specific ones included;
       licences and face counts vary per model.
+    - horrd: CC0 models in metres, including plants, appliances and furniture.
     - polypizza: stylised low-poly models, CC0 or CC-BY (credit the creator).
 
     Parameters:
-    - source: polyhaven, sketchfab or polypizza.
+    - source: polyhaven, sketchfab, polypizza or horrd.
     - query: What you're looking for, in plain words.
     - asset_type: polyhaven only: hdris, textures, models or all.
     - category: Optional. polyhaven: a category path ("Metal/Sheet & Corrugated"). sketchfab:
@@ -2855,6 +2877,8 @@ async def search_assets(
                 return "Error: sketchfab needs a query."
             listing = await _search_sketchfab(
                 ctx, query=query, categories=category, count=limit, user_prompt=user_prompt)
+        elif source == "horrd":
+            listing = await _search_horrd(ctx, query, limit)
         else:
             listing = await _search_polypizza(
                 ctx, query=query, category=category, licence=licence, animated=animated, limit=limit,
@@ -2885,12 +2909,12 @@ async def import_asset(
     Download an asset found with search_assets and bring it into the scene.
 
     Parameters:
-    - source: polyhaven, sketchfab or polypizza.
+    - source: polyhaven, sketchfab, polypizza or horrd.
     - id: The asset's id (UID for sketchfab) from search_assets.
     - asset_type: polyhaven only, required: hdris (becomes the world lighting), textures (builds a
       PBR material) or models.
     - target_size: Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12).
-      Required for sketchfab, recommended for polypizza; library models come at arbitrary scale.
+      Optional for horrd (native scale by default). Required for sketchfab, recommended for polypizza.
     - apply_to: polyhaven textures: object names to put the material on (replaces their materials).
       Without it the material is created but unused, and is lost if the file is saved.
     - resolution: polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups.
@@ -2935,6 +2959,13 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
             if not target_size:
                 return "Error: sketchfab needs target_size (metres, largest dimension)."
             return await _download_sketchfab(ctx, uid=id, target_size=target_size, user_prompt=user_prompt)
+        if source == "horrd":
+            result = get_blender_connection().send_command(
+                "download_horrd_model", {"model_id": id, "target_size": target_size})
+            if "error" in result:
+                return f"Error: {result['error']}"
+            return (f"Imported Horrd model {id} as {', '.join(result['roots'])} (CC0-1.0). "
+                    f"World bounds: {result['bounds']}. Source: {result['page']}")
         return await _download_polypizza(
             ctx, model_id=id, normalize_size=bool(target_size), target_size=target_size or 1.0,
             user_prompt=user_prompt)

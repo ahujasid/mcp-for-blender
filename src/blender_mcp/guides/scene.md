@@ -24,6 +24,7 @@ summary: Building a believable scene - scale, grounding, composition, choosing b
   (floors, walls, terrain), and generic realistic props. CC0.
 - **Sketchfab**: specific real-world things (a named car model, a landmark), and realistic props.
   Check the licence and face count in results.
+- **Horrd**: CC0 models in metres. Omit target_size for native scale.
 - **Poly Pizza**: stylised low-poly props, fast and light. Credit CC-BY creators.
 - **Script it** only for simple or procedural geometry: walls, floors, shelves, stairs, fences,
   arrays, scattering.
