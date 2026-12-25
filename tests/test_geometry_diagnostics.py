@@ -310,6 +310,11 @@ class _FakeBMesh:
             for f in self.faces
         ]
 
+    def clear(self):
+        self.verts = _FakeList()
+        self.edges = _FakeList()
+        self.faces = _FakeList()
+
     def free(self):
         self.freed = True
 
@@ -567,7 +572,8 @@ def _install_look_stubs(monkeypatch, *, fail_draw=False):
         type="MATERIAL",
         light="FLAT",
         color_type="OBJECT",
-        show_xray=False,
+        show_backface_culling=True,
+        show_xray=True,
         xray_alpha=0.5,
     )
     overlay = types.SimpleNamespace(
@@ -708,6 +714,8 @@ def test_look_face_orientation_sets_and_restores_viewport(monkeypatch):
     assert observed["shading"]["type"] == "SOLID"
     assert observed["shading"]["light"] == "STUDIO"
     assert observed["shading"]["color_type"] == "SINGLE"
+    assert observed["shading"]["show_backface_culling"] is False
+    assert observed["shading"]["show_xray"] is False
     assert observed["overlay"]["show_overlays"] is True
     assert observed["overlay"]["show_face_orientation"] is True
     assert observed["overlay"]["show_wireframes"] is False
@@ -715,6 +723,8 @@ def test_look_face_orientation_sets_and_restores_viewport(monkeypatch):
     assert shading.type == "MATERIAL"
     assert shading.light == "FLAT"
     assert shading.color_type == "OBJECT"
+    assert shading.show_backface_culling is True
+    assert shading.show_xray is True
     assert overlay.show_overlays is False
     assert overlay.show_face_orientation is False
     assert overlay.show_wireframes is True
@@ -727,10 +737,14 @@ def test_look_face_orientation_restores_on_draw_error(monkeypatch):
             blender_scripts.LOOK,
             {"mode": "viewport", "shading": "face_orientation", "filepath": "/tmp/fake.png", "max_size": 256},
         )
+    assert observed["shading"]["show_backface_culling"] is False
+    assert observed["shading"]["show_xray"] is False
     assert observed["overlay"]["show_face_orientation"] is True
     assert shading.type == "MATERIAL"
     assert shading.light == "FLAT"
     assert shading.color_type == "OBJECT"
+    assert shading.show_backface_culling is True
+    assert shading.show_xray is True
     assert overlay.show_overlays is False
     assert overlay.show_face_orientation is False
     assert overlay.show_wireframes is True
@@ -1389,4 +1403,161 @@ def test_server_rejects_non_finite_floats_and_blank_names(monkeypatch):
             mask_group_name="   ",
         )
     ).startswith("Error:")
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests from gstack /review pass 2
+# ---------------------------------------------------------------------------
+
+def test_repair_mesh_mask_intersections_refuses_shared_and_library_mesh_data(monkeypatch):
+    shared_mesh = _FakeMeshData("SharedShirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    shared_mesh.users = 2
+    shirt = _FakeObject("Shirt_A", data=shared_mesh)
+    jacket = _FakeObject("Jacket", data=_FakeMeshData("Jacket", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]))
+    _install_fake_blender(monkeypatch, [shirt, jacket], overlap_map={("Shirt_A", "Jacket"): [(0, 0)]})
+
+    err_shared = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Shirt_A", "operations": ["mask_intersections"], "clipping_targets": ["Jacket"]},
+    )
+    assert "shared by 2 objects" in err_shared["error"]
+    assert len(shirt.vertex_groups) == 0
+
+    shared_mesh.users = 1
+    shared_mesh.library = object()
+    err_lib = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Shirt_A", "operations": ["mask_intersections"], "clipping_targets": ["Jacket"]},
+    )
+    assert "library-linked" in err_lib["error"]
+    assert len(shirt.vertex_groups) == 0
+
+
+def test_repair_mesh_copy_object_skips_library_collections(monkeypatch):
+    mesh = _FakeMeshData("LinkedMesh", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    src = _FakeObject("LinkedObj", data=mesh)
+    lib_coll = types.SimpleNamespace(
+        library=object(),
+        objects=types.SimpleNamespace(link=lambda _o: (_ for _ in ()).throw(RuntimeError("read-only library collection"))),
+    )
+    src.users_collection = [lib_coll]
+    env = _install_fake_blender(monkeypatch, [src])
+    # Re-assign because _install_fake_blender preserves non-empty users_collection.
+    assert src.users_collection == [lib_coll]
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "LinkedObj", "operations": ["recalculate_normals"], "copy_object": True},
+    )
+    assert res["object"] == "LinkedObj_repaired"
+    assert res["copied"] is True
+    assert len(env.collection.linked) == 1
+    assert env.collection.linked[0].name == "LinkedObj_repaired"
+
+
+def test_repair_mesh_mask_intersections_preserves_deform_sync_with_collision_and_cloth(monkeypatch):
+    coat_mesh = _FakeMeshData("Coat", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    coat = _FakeObject("Coat", data=coat_mesh)
+
+    # Case 1: ARMATURE + COLLISION + WEIGHTED_NORMAL
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh, deformed_verts=[(0, 0, 0.2), (1, 0, 0.2), (1, 1, 0.2)])
+    body.modifiers.extend([
+        _FakeModifier("Armature", "ARMATURE"),
+        _FakeModifier("Collision", "COLLISION"),
+        _FakeModifier("WeightedNormal", "WEIGHTED_NORMAL"),
+    ])
+    _install_fake_blender(monkeypatch, [body, coat], overlap_map={("Body", "Coat"): [(0, 0)]})
+    res_body = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Coat"]},
+    )
+    assert res_body["operations"][0]["deformed_positions_used"] is True
+
+    # Case 2: CLOTH-only modifier
+    inner_mesh = _FakeMeshData("Inner", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    inner = _FakeObject("Inner", data=inner_mesh, deformed_verts=[(0, 0, 0.3), (1, 0, 0.3), (1, 1, 0.3)])
+    inner.modifiers.append(_FakeModifier("Cloth", "CLOTH"))
+    _install_fake_blender(monkeypatch, [inner, coat], overlap_map={("Inner", "Coat"): [(0, 0)]})
+    res_cloth = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Inner", "operations": ["mask_intersections"], "clipping_targets": ["Coat"]},
+    )
+    assert res_cloth["operations"][0]["deformed_positions_used"] is True
+
+
+def test_repair_mesh_mode_switch_failure_restores_active_and_reports_cancelled(monkeypatch):
+    mesh = _FakeMeshData("Clay", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    other = _FakeObject("Other", data=_FakeMeshData("Other", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]))
+    clay = _FakeObject("Clay", data=mesh, mode="EDIT")
+    env = _install_fake_blender(monkeypatch, [other, clay])
+    assert env.active_box["obj"] is other
+
+    # Case 1: mode_set('OBJECT') returns {'CANCELLED'} -> returns error without mutating.
+    monkeypatch.setattr(sys.modules["bpy"].ops.object, "mode_set", lambda *, mode: {"CANCELLED"})
+    err = _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "Clay", "operations": ["delete_loose"]})
+    assert "Could not switch" in err["error"]
+    assert env.active_box["obj"] is other
+    assert mesh.to_mesh_calls == 0
+
+    # Case 2: mode_set('OBJECT') raises RuntimeError -> finally restores prev_active.
+    def _boom_mode(*, mode):
+        raise RuntimeError("poll failed")
+
+    monkeypatch.setattr(sys.modules["bpy"].ops.object, "mode_set", _boom_mode)
+    with pytest.raises(RuntimeError, match="poll failed"):
+        _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "Clay", "operations": ["delete_loose"]})
+    assert env.active_box["obj"] is other
+
+    # Case 3: mode_set('OBJECT') succeeds, restore returns {'CANCELLED'} -> surfaced in warnings.
+    def _cancel_restore(*, mode):
+        if mode == "OBJECT":
+            clay.mode = "OBJECT"
+            return {"FINISHED"}
+        return {"CANCELLED"}
+
+    monkeypatch.setattr(sys.modules["bpy"].ops.object, "mode_set", _cancel_restore)
+    res = _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "Clay", "operations": ["recalculate_normals"]})
+    assert env.active_box["obj"] is other
+    assert any("Failed to restore EDIT mode" in w for w in res.get("warnings", []))
+
+
+def test_excluded_or_hidden_target_falls_back_to_base_mesh_with_warning(monkeypatch):
+    def _raise_from_object(self, _obj, _dg):
+        raise ValueError("Object not in active depsgraph")
+
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    coat_mesh = _FakeMeshData("HiddenCoat", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh)
+    coat = _FakeObject("HiddenCoat", data=coat_mesh)
+    _install_fake_blender(monkeypatch, [body, coat], overlap_map={("Body", "HiddenCoat"): [(0, 0)]})
+
+    orig_from_object = _FakeBMesh.from_object
+
+    def _from_object_fallback(self, obj, dg):
+        if obj.name == "HiddenCoat":
+            _raise_from_object(self, obj, dg)
+        return orig_from_object(self, obj, dg)
+
+    monkeypatch.setattr(_FakeBMesh, "from_object", _from_object_fallback)
+
+    diag = _exec_script(
+        blender_scripts.DIAGNOSE_GEOMETRY,
+        {"objects": ["HiddenCoat"], "checks": ["topology"], "evaluated": True},
+    )
+    assert diag["objects"]["HiddenCoat"]["evaluated_fallback"] is True
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+    rep = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": "Body",
+            "operations": ["recalculate_normals", "mask_intersections"],
+            "clipping_targets": ["HiddenCoat"],
+        },
+    )
+    assert rep["operations"][1]["intersecting_face_count"] == 1
+    assert any("HiddenCoat" in w and "base mesh" in w for w in rep.get("warnings", []))
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
 

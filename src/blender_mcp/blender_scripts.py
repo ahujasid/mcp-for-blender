@@ -567,6 +567,8 @@ try:
     elif requested == "face_orientation":
         set_attr(shading, "light", "STUDIO")
         set_attr(shading, "color_type", "SINGLE")
+        set_attr(shading, "show_backface_culling", False)
+        set_attr(shading, "show_xray", False)
         set_attr(overlay, "show_overlays", True)
         set_attr(overlay, "show_face_orientation", True)
         set_attr(overlay, "show_wireframes", False)
@@ -884,9 +886,15 @@ def world_aabb(obj):
 
 def load_bmesh(obj):
     bm = bmesh.new()
+    fallback_used = False
     try:
         if evaluated:
-            bm.from_object(obj, depsgraph)
+            try:
+                bm.from_object(obj, depsgraph)
+            except Exception:
+                bm.clear()
+                bm.from_mesh(obj.data)
+                fallback_used = True
         else:
             bm.from_mesh(obj.data)
         bm.verts.ensure_lookup_table()
@@ -896,7 +904,7 @@ def load_bmesh(obj):
         bm.edges.index_update()
         bm.faces.index_update()
         bm.normal_update()
-        return bm
+        return bm, fallback_used
     except Exception:
         bm.free()
         raise
@@ -935,7 +943,9 @@ for i, obj in enumerate(targets):
     if not need_bm:
         per_object[obj.name] = entry
         continue
-    bm = load_bmesh(obj)
+    bm, fallback_used = load_bmesh(obj)
+    if fallback_used:
+        entry["evaluated_fallback"] = True
     try:
         if "topology" in checks:
             sides = [len(f.verts) for f in bm.faces]
@@ -966,7 +976,7 @@ for i, obj in enumerate(targets):
                 ),
             }
 
-        mat = obj_matrix(obj)
+        mat = obj.matrix_world if fallback_used else obj_matrix(obj)
         if "normals" in checks:
             inconsistent_edges = [e.index for e in bm.edges if e.is_manifold and not e.is_contiguous]
             negative_scale = bool(mat.determinant() < 0)
@@ -1103,9 +1113,15 @@ VALID_OPS = (
 )
 # Only deform-only modifiers preserve base-mesh vertex indexing for 1:1 position sync.
 DEFORM_MODIFIERS = {
-    "ARMATURE", "CAST", "CORRECTIVE_SMOOTH", "CURVE", "DISPLACE",
-    "HOOK", "LAPLACIANDEFORM", "LAPLACIANSMOOTH", "LATTICE", "MESH_DEFORM",
-    "SHRINKWRAP", "SIMPLE_DEFORM", "SMOOTH", "SURFACE_DEFORM", "WARP", "WAVE",
+    "ARMATURE", "CAST", "CLOTH", "CORRECTIVE_SMOOTH", "CURVE", "DISPLACE",
+    "HOOK", "LAPLACIANDEFORM", "LAPLACIANSMOOTH", "LATTICE", "MESH_CACHE",
+    "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SMOOTH", "SOFT_BODY",
+    "SURFACE_DEFORM", "WARP", "WAVE",
+}
+NON_TOPOLOGY_MODIFIERS = DEFORM_MODIFIERS | {
+    "MASK", "COLLISION", "WEIGHTED_NORMAL", "NORMAL_EDIT", "DATA_TRANSFER",
+    "UV_PROJECT", "UV_WARP", "VERTEX_WEIGHT_EDIT", "VERTEX_WEIGHT_MIX",
+    "VERTEX_WEIGHT_PROXIMITY", "DYNAMIC_PAINT", "PARTICLE_SYSTEM",
 }
 
 scene = bpy.context.scene
@@ -1141,13 +1157,14 @@ if src_obj is None:
 if src_obj.type != "MESH":
     return {"error": f"Object {object_name!r} is not a mesh ({src_obj.type})"}
 
-mutates_mesh_data = any(op != "mask_intersections" for op in operations)
+# Enforce shared-datablock and library guards for all operations including
+# mask_intersections, since MDeformVert vertex group weights live on obj.data.
 if not copy_object:
     if getattr(src_obj, "library", None) is not None:
         return {"error": f"Object {object_name!r} is library-linked; pass copy_object=True"}
-    if mutates_mesh_data and getattr(src_obj.data, "library", None) is not None:
+    if getattr(src_obj.data, "library", None) is not None:
         return {"error": f"Mesh data for {object_name!r} is library-linked; pass copy_object=True"}
-    if mutates_mesh_data and getattr(src_obj.data, "users", 1) > 1:
+    if getattr(src_obj.data, "users", 1) > 1:
         users = getattr(src_obj.data, "users", 1)
         return {
             "error": (
@@ -1233,25 +1250,29 @@ if prev_mode != "OBJECT" and not in_view_layer:
     return {"error": f"Object {object_name!r} is in {prev_mode} mode outside the active view layer"}
 
 switched_mode = False
-if prev_mode != "OBJECT":
-    if prev_mode == "EDIT":
-        src_obj.update_from_editmode()
-    view_layer.objects.active = src_obj
-    bpy.ops.object.mode_set(mode="OBJECT")
-    switched_mode = True
-
 warnings = []
 created_obj = None
 created_mesh = None
 try:
+    if prev_mode != "OBJECT":
+        if prev_mode == "EDIT":
+            src_obj.update_from_editmode()
+        view_layer.objects.active = src_obj
+        mode_res = bpy.ops.object.mode_set(mode="OBJECT")
+        if mode_res is not None and "FINISHED" not in mode_res:
+            return {"error": f"Could not switch {object_name!r} from {prev_mode} mode to OBJECT mode"}
+        switched_mode = True
+
     if copy_object:
         work_obj = src_obj.copy()
+        created_obj = work_obj
         work_mesh = src_obj.data.copy()
+        created_mesh = work_mesh
         work_obj.data = work_mesh
         work_obj.name = f"{src_obj.name}_repaired"
-        created_obj = work_obj
-        created_mesh = work_mesh
-        collections = list(src_obj.users_collection) or [scene.collection]
+        collections = [
+            c for c in src_obj.users_collection if getattr(c, "library", None) is None
+        ] or [scene.collection]
         for coll in collections:
             coll.objects.link(work_obj)
         if hasattr(view_layer, "update"):
@@ -1377,9 +1398,7 @@ try:
                 bm_inner.faces.index_update()
 
                 has_topology_mod = any(
-                    m.type != "MASK"
-                    and m.type not in DEFORM_MODIFIERS
-                    and getattr(m, "show_viewport", True)
+                    m.type not in NON_TOPOLOGY_MODIFIERS and getattr(m, "show_viewport", True)
                     for m in work_obj.modifiers
                 )
                 has_deform = (not has_topology_mod) and (
@@ -1409,20 +1428,34 @@ try:
                     inner_hi = [max(v.co[k] for v in bm_inner.verts) for k in range(3)]
                     bvh_inner = BVHTree.FromBMesh(bm_inner, epsilon=mask_epsilon)
                     for t_obj in targets:
-                        ev_t = t_obj.evaluated_get(depsgraph)
+                        try:
+                            ev_t = t_obj.evaluated_get(depsgraph)
+                            t_mat = ev_t.matrix_world
+                        except Exception:
+                            ev_t = t_obj
+                            t_mat = t_obj.matrix_world
                         t_bb = getattr(ev_t, "bound_box", None)
                         if t_bb:
-                            t_pts = [ev_t.matrix_world @ Vector(c) for c in t_bb]
+                            t_pts = [t_mat @ Vector(c) for c in t_bb]
                             t_lo = [min(p[k] for p in t_pts) for k in range(3)]
                             t_hi = [max(p[k] for p in t_pts) for k in range(3)]
                             if not _aabb_overlaps(inner_lo, inner_hi, t_lo, t_hi, mask_epsilon):
                                 continue
                         bm_t = bmesh.new()
                         try:
-                            bm_t.from_object(t_obj, depsgraph)
+                            try:
+                                bm_t.from_object(t_obj, depsgraph)
+                            except Exception as eval_err:
+                                bm_t.clear()
+                                bm_t.from_mesh(t_obj.data)
+                                t_mat = t_obj.matrix_world
+                                warnings.append(
+                                    f"Clipping target {t_obj.name!r} fell back to base mesh "
+                                    f"({eval_err})"
+                                )
                             if len(bm_t.faces) == 0:
                                 continue
-                            bmesh.ops.transform(bm_t, matrix=ev_t.matrix_world, verts=list(bm_t.verts))
+                            bmesh.ops.transform(bm_t, matrix=t_mat, verts=list(bm_t.verts))
                             bm_t.faces.ensure_lookup_table()
                             bvh_t = BVHTree.FromBMesh(bm_t, epsilon=mask_epsilon)
                             hit_faces |= {p[0] for p in bvh_inner.overlap(bvh_t)}
@@ -1520,7 +1553,11 @@ finally:
     if switched_mode:
         try:
             view_layer.objects.active = src_obj
-            bpy.ops.object.mode_set(mode=prev_mode)
+            restore_res = bpy.ops.object.mode_set(mode=prev_mode)
+            if restore_res is not None and "FINISHED" not in restore_res:
+                warnings.append(
+                    f"Failed to restore {prev_mode} mode on {src_obj.name} (returned {restore_res})"
+                )
         except Exception as e:
             warnings.append(f"Failed to restore {prev_mode} mode on {src_obj.name}: {e}")
     try:
