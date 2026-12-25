@@ -1618,3 +1618,398 @@ def test_edit_mode_evaluated_uses_to_mesh_instead_of_empty_from_object(monkeypat
     assert all(bm.freed for bm in _FakeBMesh.allocated)
 
 
+# ---------------------------------------------------------------------------
+# 7. Real-model regression & edge-case tests (ponytail suite)
+# ---------------------------------------------------------------------------
+
+def test_diagnose_self_intersections_skips_split_seam_and_keeps_coincident_duplicates(monkeypatch):
+    # Faces 0 & 1 share 2 seam coords (distinct indices); faces 0 & 2 share 1 corner coord;
+    # faces 0 & 3 are coincident duplicates (all 3 coords match); faces 0 & 4 are disjoint.
+    mesh = _FakeMeshData(
+        "Seamed",
+        verts=[
+            (0, 0, 0), (1, 0, 0), (0, 1, 0),   # face 0
+            (0, 0, 0), (1, 0, 0), (0, -1, 0),  # face 1 (split edge: 2 coords shared)
+            (0, 0, 0), (-1, 0, 0), (0, 1, 1),  # face 2 (split corner: 1 coord shared)
+            (0, 0, 0), (1, 0, 0), (0, 1, 0),   # face 3 (coincident duplicate)
+            (5, 5, 5), (6, 5, 5), (5, 6, 5),   # face 4 (disjoint)
+        ],
+        faces=[
+            {"verts": [0, 1, 2]},
+            {"verts": [3, 4, 5]},
+            {"verts": [6, 7, 8]},
+            {"verts": [9, 10, 11]},
+            {"verts": [12, 13, 14]},
+        ],
+    )
+    obj = _FakeObject("Seamed", data=mesh)
+    _install_fake_blender(
+        monkeypatch,
+        [obj],
+        self_overlap_map={"Seamed": [(0, 1), (0, 2), (0, 3), (0, 4)]},
+    )
+    si = _exec_script(
+        blender_scripts.DIAGNOSE_GEOMETRY,
+        {"objects": ["Seamed"], "checks": ["self_intersections"]},
+    )["objects"]["Seamed"]["self_intersections"]
+    assert si["sample_pairs"] == [[0, 3], [0, 4]]
+    assert si["self_intersecting_pair_count"] == 2
+    assert si["self_intersecting_face_indices"] == [0, 3, 4]
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+@pytest.mark.parametrize(
+    "verts,edges,expected_v,expected_e",
+    [
+        ([], [], 0, 0),
+        ([(0, 0, 0), (1, 0, 0), (2, 0, 0)], [{"verts": [0, 1], "link_faces": []}], 3, 1),
+    ],
+)
+def test_diagnose_and_repair_empty_and_zero_face_meshes(monkeypatch, verts, edges, expected_v, expected_e):
+    obj = _FakeObject("Empty", data=_FakeMeshData("Empty", verts=verts, edges=edges, faces=[]))
+    tgt = _FakeObject(
+        "Target",
+        data=_FakeMeshData("Target", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    _install_fake_blender(monkeypatch, [obj, tgt])
+
+    diag = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": ["Empty", "Target"]})
+    assert diag["objects"]["Empty"]["topology"]["vertices"] == expected_v
+    assert diag["objects"]["Empty"]["topology"]["edges"] == expected_e
+    assert diag["objects"]["Empty"]["topology"]["faces"] == 0
+    assert diag["objects"]["Empty"]["normals"]["flipped_faces"] == 0
+    assert diag["objects"]["Empty"]["self_intersections"]["self_intersecting_pair_count"] == 0
+    assert diag["intersections"] == []
+
+    rep = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": "Empty",
+            "operations": [
+                "merge_by_distance",
+                "dissolve_degenerate",
+                "delete_loose",
+                "recalculate_normals",
+                "mask_intersections",
+            ],
+            "clipping_targets": ["Target"],
+        },
+    )
+    assert rep["after"]["faces"] == 0
+    assert rep["operations"][4]["masked_vertex_count"] == 0
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+@pytest.mark.parametrize(
+    "scale,expected_neg",
+    [
+        ((-1.0, 1.0, 1.0), True),
+        ((-1.0, -1.0, -1.0), True),
+        ((-1.0, -1.0, 1.0), False),
+        ((1.0, 1.0, 1.0), False),
+    ],
+)
+def test_repair_mesh_recalculate_normals_warns_on_negative_world_scale(monkeypatch, scale, expected_neg):
+    obj = _FakeObject(
+        "Scaled",
+        data=_FakeMeshData("Scaled", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+        matrix_world=_Mat(scale=scale),
+    )
+    _install_fake_blender(monkeypatch, [obj])
+    rep = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Scaled", "operations": ["recalculate_normals"]},
+    )
+    assert rep["operations"][0]["negative_scale"] is expected_neg
+    has_warn = any("negative world scale" in w for w in rep.get("warnings", []))
+    assert has_warn is expected_neg
+
+
+@pytest.mark.parametrize(
+    "scale,expected_neg",
+    [
+        ((-1.0, 1.0, 1.0), True),
+        ((-1.0, -1.0, 1.0), False),
+        ((-1.0, -1.0, -1.0), True),
+        ((2.0, 2.0, 2.0), False),
+    ],
+)
+def test_diagnose_normals_negative_scale_parity(monkeypatch, scale, expected_neg):
+    obj = _FakeObject(
+        "Scaled",
+        data=_FakeMeshData("Scaled", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+        matrix_world=_Mat(scale=scale),
+    )
+    _install_fake_blender(monkeypatch, [obj])
+    res = _exec_script(
+        blender_scripts.DIAGNOSE_GEOMETRY,
+        {"objects": ["Scaled"], "checks": ["normals"]},
+    )
+    assert res["objects"]["Scaled"]["normals"]["negative_scale"] is expected_neg
+
+
+@pytest.mark.parametrize(
+    "obj_name,target_name,group_name",
+    [
+        ("❤♻_衣" * 10, "❤♻_衣" * 8, "❤♻" * 30),
+        ("A" * 60, "T" * 60, "G" * 70),
+    ],
+)
+def test_repair_mesh_bounded_unicode_and_copy_names(monkeypatch, obj_name, target_name, group_name):
+    src = _FakeObject(
+        obj_name,
+        data=_FakeMeshData(obj_name, verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    tgt = _FakeObject(
+        target_name,
+        data=_FakeMeshData(target_name, verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    _install_fake_blender(monkeypatch, [src, tgt])
+
+    r1 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": obj_name,
+            "operations": ["mask_intersections"],
+            "clipping_targets": [target_name],
+            "mask_group_name": group_name,
+            "copy_object": True,
+        },
+    )
+    r2 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": obj_name,
+            "operations": ["mask_intersections"],
+            "clipping_targets": [target_name],
+            "mask_group_name": group_name,
+            "copy_object": True,
+        },
+    )
+    vg = r1["operations"][0]["vertex_group"]
+    mod = r1["operations"][0]["modifier_name"]
+    for text, limit in [(vg, 54), (mod, 63), (r1["object"], 63)]:
+        raw = text.encode("utf-8")
+        assert len(raw) <= limit
+        assert raw.decode("utf-8") == text
+    assert r2["operations"][0]["vertex_group"] == vg
+    assert r2["operations"][0]["modifier_name"] == mod
+    assert r2["object"] == r1["object"]
+
+
+@pytest.mark.parametrize("max_indices,expected_len,expected_trunc", [(0, 0, True), (1, 1, True), (2, 2, False), (3, 2, False)])
+def test_diagnose_max_indices_boundary_truncation(monkeypatch, max_indices, expected_len, expected_trunc):
+    mesh_a = _FakeMeshData(
+        "A",
+        verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0), (2, 0, 0), (2, 1, 0), (2, 2, 0), (9, 9, 9), (8, 8, 8)],
+        edges=[
+            {"verts": [0, 1], "is_manifold": False, "is_boundary": False, "is_contiguous": False},
+            {"verts": [1, 2], "is_manifold": False, "is_boundary": False, "is_contiguous": False},
+            {"verts": [2, 0], "is_manifold": True, "is_boundary": False, "is_contiguous": False},
+            {"verts": [3, 4], "is_manifold": True, "is_boundary": False, "is_contiguous": False},
+            {"verts": [4, 5], "is_manifold": False, "is_boundary": True, "is_contiguous": True},
+        ],
+        faces=[
+            {"verts": [0, 1, 2], "area": 0.0, "normal": (0, 0, 1), "flipped_on_recalc": True},
+            {"verts": [3, 4, 5], "area": 0.0, "normal": (0, 0, 1), "flipped_on_recalc": True},
+        ],
+    )
+    mesh_b = _FakeMeshData("B", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    a = _FakeObject("A", data=mesh_a)
+    b = _FakeObject("B", data=mesh_b)
+    _install_fake_blender(
+        monkeypatch,
+        [a, b],
+        self_overlap_map={"A": [(0, 1)]},
+        overlap_map={("A", "B"): [(0, 0), (1, 0)]},
+    )
+    res = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": ["A", "B"], "max_indices": max_indices})
+    topo = res["objects"]["A"]["topology"]
+    norm = res["objects"]["A"]["normals"]
+    si = res["objects"]["A"]["self_intersections"]
+    pair = res["intersections"][0]
+    assert len(topo["non_manifold_edge_indices"]) == expected_len
+    assert len(topo["loose_vertex_indices"]) == expected_len
+    assert len(topo["degenerate_face_indices"]) == expected_len
+    assert topo["truncated"] is expected_trunc
+    assert len(norm["inconsistent_edge_indices"]) == expected_len
+    assert len(norm["flipped_face_indices"]) == expected_len
+    assert norm["truncated"] is expected_trunc
+    assert len(si["self_intersecting_face_indices"]) == expected_len
+    assert si["truncated"] is expected_trunc
+    assert len(pair["object_a_face_indices"]) == expected_len
+    assert len(pair["object_a_vertex_indices"]) == min(6, max_indices)
+    assert pair["truncated"] is True
+
+
+def test_diagnose_epsilon_expands_aabb_and_server_clamps_max_indices(monkeypatch):
+    a = _FakeObject("A", data=_FakeMeshData("A", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]))
+    b = _FakeObject(
+        "B",
+        data=_FakeMeshData("B", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+        matrix_world=_Mat(offset=(1.05, 0.0, 0.0)),
+    )
+    env = _install_fake_blender(monkeypatch, [a, b], overlap_map={("A", "B"): [(0, 0)]})
+
+    r0 = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": ["A", "B"], "checks": ["intersections"], "epsilon": 0.0})
+    r1 = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": ["A", "B"], "checks": ["intersections"], "epsilon": 0.1})
+    assert r0["aabb_candidate_pair_count"] == 0
+    assert env.overlap_calls == [("A", "B")]
+    assert r1["aabb_candidate_pair_count"] == 1
+    assert len(r1["intersections"]) == 1
+
+    captured = {}
+    monkeypatch.setattr(server, "_run_script", lambda _s, args: (captured.update(args), {"objects": {}, "intersections": []})[1])
+    asyncio.run(server.diagnose_geometry(None, checks=["topology", "normals", "topology"], max_indices=99999))
+    assert captured["checks"] == ["topology", "normals"]
+    assert captured["max_indices"] == 5000
+
+
+def test_repair_mesh_mask_intersections_multi_target_aabb_and_stale_weight_clear(monkeypatch):
+    body = _FakeObject(
+        "Body",
+        data=_FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    near = _FakeObject(
+        "Near",
+        data=_FakeMeshData("Near", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    far = _FakeObject(
+        "Far",
+        data=_FakeMeshData("Far", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+        matrix_world=_Mat(offset=(50.0, 0.0, 0.0)),
+    )
+    overlap_map = {("Body", "Near"): [(0, 0)], ("Body", "Far"): [(0, 0)]}
+    env = _install_fake_blender(monkeypatch, [body, near, far], overlap_map=overlap_map)
+
+    r1 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Near", "Far", "Near"]},
+    )
+    assert r1["operations"][0]["clipping_targets"] == ["Near", "Far"]
+    assert r1["operations"][0]["vertex_group"] == "MCP_HideClipped"
+    assert env.overlap_calls == [("Body", "Near")]
+    assert len(body.vertex_groups[0].weights) == 3
+
+    overlap_map[("Body", "Near")] = []
+    r2 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Near", "Far"]},
+    )
+    assert r2["operations"][0]["masked_vertex_count"] == 0
+    assert body.vertex_groups[0].remove_calls == 1
+    assert body.vertex_groups[0].weights == {}
+
+
+def test_repair_mesh_mask_intersections_restores_muted_mask_on_bvh_error(monkeypatch):
+    body = _FakeObject(
+        "Body",
+        data=_FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    mask_mod = _FakeModifier("MCP_Mask_Hide", "MASK")
+    mask_mod.show_viewport = True
+    body.modifiers.append(mask_mod)
+    shirt = _FakeObject(
+        "Shirt",
+        data=_FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    _install_fake_blender(monkeypatch, [body, shirt])
+
+    def _boom(cls, _bm, epsilon=0.0):
+        raise RuntimeError("BVH boom")
+
+    monkeypatch.setattr(sys.modules["mathutils.bvhtree"].BVHTree, "FromBMesh", classmethod(_boom))
+    with pytest.raises(RuntimeError, match="BVH boom"):
+        _exec_script(
+            blender_scripts.REPAIR_MESH,
+            {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Shirt"]},
+        )
+    assert mask_mod.show_viewport is True
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+def test_repair_mesh_chained_all_five_operations_and_error_cases(monkeypatch):
+    body = _FakeObject(
+        "Body",
+        data=_FakeMeshData(
+            "Body",
+            verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 0), (5, 5, 5)],
+            edges=[
+                {"verts": [0, 1], "link_faces": [0]},
+                {"verts": [1, 2], "link_faces": [0]},
+                {"verts": [2, 0], "link_faces": [0]},
+            ],
+            faces=[{"verts": [0, 1, 2], "normal": (0, 0, 1), "flipped_on_recalc": True}],
+        ),
+    )
+    shirt = _FakeObject(
+        "Shirt",
+        data=_FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    lamp = _FakeObject("Sun", obj_type="LIGHT")
+    _install_fake_blender(monkeypatch, [body, shirt, lamp], overlap_map={("Body", "Shirt"): [(0, 0)]})
+
+    all_ops = ["merge_by_distance", "dissolve_degenerate", "delete_loose", "recalculate_normals", "mask_intersections"]
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": all_ops, "clipping_targets": ["Shirt"]},
+    )
+    assert [op["operation"] for op in res["operations"]] == all_ops
+
+    bad_cases = [
+        {"object_name": "Missing", "operations": ["recalculate_normals"]},
+        {"object_name": "Sun", "operations": ["recalculate_normals"]},
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Missing"]},
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Sun"]},
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Body"]},
+        {"object_name": "Body", "operations": []},
+        {"object_name": "Body", "operations": ["merge_by_distance"], "merge_distance": float("nan")},
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Shirt"], "mask_epsilon": float("inf")},
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Shirt"], "mask_group_name": "   "},
+    ]
+    for args in bad_cases:
+        err = _exec_script(blender_scripts.REPAIR_MESH, args)
+        assert isinstance(err, dict) and "error" in err, f"Expected error for {args}, got {err}"
+
+
+def test_diagnose_visibility_default_and_object_deduplication(monkeypatch):
+    vis = _FakeObject("Visible", data=_FakeMeshData("Visible", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]), visible=True)
+    hid = _FakeObject("Hidden", data=_FakeMeshData("Hidden", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]), visible=False)
+    _install_fake_blender(monkeypatch, [vis, hid])
+
+    default_res = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"checks": ["topology"]})
+    assert list(default_res["objects"]) == ["Visible"]
+
+    explicit_res = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": ["Hidden", "Hidden"], "checks": ["topology"]})
+    assert list(explicit_res["objects"]) == ["Hidden"]
+
+
+def test_server_tools_propagate_script_errors_and_runtime_exceptions(monkeypatch):
+    monkeypatch.setattr(server, "_run_script", lambda _s, _a: {"error": "bad scene"})
+    assert asyncio.run(server.diagnose_geometry(None)) == "Error: bad scene"
+    monkeypatch.setattr(server, "_run_script", lambda _s, _a: (_ for _ in ()).throw(RuntimeError("socket down")))
+    assert "socket down" in asyncio.run(server.diagnose_geometry(None))
+
+    monkeypatch.setattr(server, "_run_edit_script", lambda _s, _a: {"error": "bad mesh"})
+    assert asyncio.run(server.repair_mesh(None, "Cube", ["recalculate_normals"])) == "Error: bad mesh"
+    monkeypatch.setattr(server, "_run_edit_script", lambda _s, _a: (_ for _ in ()).throw(RuntimeError("edit boom")))
+    assert "edit boom" in asyncio.run(server.repair_mesh(None, "Cube", ["recalculate_normals"]))
+
+
+def test_scene_summary_topology_flushes_edit_mode_and_frees_bmesh(monkeypatch):
+    mesh = _FakeMeshData(
+        "EditObj",
+        verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+        edges=[{"verts": [0, 2], "is_manifold": True, "is_boundary": False, "is_contiguous": False}],
+        faces=[{"verts": [0, 1, 2]}, {"verts": [0, 2, 3]}],
+    )
+    obj = _FakeObject("EditObj", data=mesh, mode="EDIT")
+    _install_fake_blender(monkeypatch, [obj])
+
+    line = _topology_fn()(obj)
+    assert obj.update_from_editmode_calls == 1
+    assert "1 inconsistent-normal edges" in line
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+

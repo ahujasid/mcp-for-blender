@@ -1034,6 +1034,11 @@ for i, obj in enumerate(targets):
                             continue
                         if fv_sets[f1] & fv_sets[f2]:
                             continue
+                        # Skip UV/normal-seam adjacent faces sharing split vertices, but keep coincident duplicate faces.
+                        p1 = {tuple(v.co) for v in bm.faces[f1].verts}
+                        p2 = {tuple(v.co) for v in bm.faces[f2].verts}
+                        if (p1 & p2) and not (p1 <= p2 or p2 <= p1):
+                            continue
                         filtered_pairs.append([f1, f2])
                         hit_face_set.add(f1)
                         hit_face_set.add(f2)
@@ -1279,7 +1284,7 @@ try:
         work_mesh = src_obj.data.copy()
         created_mesh = work_mesh
         work_obj.data = work_mesh
-        work_obj.name = f"{src_obj.name}_repaired"
+        work_obj.name = _bounded_name(f"{src_obj.name}_repaired", limit=63)
         collections = [
             c for c in src_obj.users_collection if getattr(c, "library", None) is None
         ] or [scene.collection]
@@ -1377,10 +1382,20 @@ try:
                 work_obj.data.update()
             finally:
                 bm.free()
+            try:
+                neg_scale = bool(work_obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.determinant() < 0)
+            except Exception:
+                neg_scale = bool(work_obj.matrix_world.determinant() < 0)
+            if neg_scale:
+                warnings.append(
+                    f"Object {work_obj.name!r} has negative world scale (determinant < 0); "
+                    "world-space normals remain inverted in Face Orientation until scale is applied or made positive."
+                )
             applied.append({
                 "operation": op,
                 "inside": recalc_inside,
                 "faces_flipped": faces_flipped,
+                "negative_scale": neg_scale,
             })
 
         elif op == "mask_intersections":
