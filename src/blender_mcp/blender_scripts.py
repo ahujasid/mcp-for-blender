@@ -890,7 +890,17 @@ def load_bmesh(obj):
     try:
         if evaluated:
             try:
-                bm.from_object(obj, depsgraph)
+                if obj.mode == "EDIT":
+                    ev = obj.evaluated_get(depsgraph)
+                    ev_mesh = ev.to_mesh()
+                    if ev_mesh is None:
+                        raise RuntimeError(f"Evaluated Edit Mode object {obj.name!r} has no mesh")
+                    try:
+                        bm.from_mesh(ev_mesh)
+                    finally:
+                        ev.to_mesh_clear()
+                else:
+                    bm.from_object(obj, depsgraph)
             except Exception:
                 bm.clear()
                 bm.from_mesh(obj.data)
@@ -1444,7 +1454,19 @@ try:
                         bm_t = bmesh.new()
                         try:
                             try:
-                                bm_t.from_object(t_obj, depsgraph)
+                                if t_obj.mode == "EDIT":
+                                    ev_t_eval = t_obj.evaluated_get(depsgraph)
+                                    ev_t_mesh = ev_t_eval.to_mesh()
+                                    if ev_t_mesh is None:
+                                        raise RuntimeError(
+                                            f"Evaluated Edit Mode target {t_obj.name!r} has no mesh"
+                                        )
+                                    try:
+                                        bm_t.from_mesh(ev_t_mesh)
+                                    finally:
+                                        ev_t_eval.to_mesh_clear()
+                                else:
+                                    bm_t.from_object(t_obj, depsgraph)
                             except Exception as eval_err:
                                 bm_t.clear()
                                 bm_t.from_mesh(t_obj.data)

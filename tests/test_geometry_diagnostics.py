@@ -411,7 +411,7 @@ class _FakeObject:
 
     def to_mesh(self):
         if self._deformed_verts is None:
-            return None
+            return self.data
         return types.SimpleNamespace(
             vertices=[types.SimpleNamespace(co=_Vec(c)) for c in self._deformed_verts]
         )
@@ -1142,7 +1142,12 @@ def test_diagnose_flushes_edit_mode_before_depsgraph_and_uses_evaluated_matrix(m
 
     rigged = _FakeObject("Rigged", data=mesh, mode="EDIT", matrix_world=raw_mat)
     probe = _FakeObject("Probe", data=other_mesh, matrix_world=_Mat(offset=(4.5, 0.0, 0.0)))
-    ev_rigged = types.SimpleNamespace(bound_box=list(rigged.bound_box), matrix_world=eval_mat)
+    ev_rigged = types.SimpleNamespace(
+        bound_box=list(rigged.bound_box),
+        matrix_world=eval_mat,
+        to_mesh=lambda: mesh,
+        to_mesh_clear=lambda: None,
+    )
 
     rigged.update_from_editmode = lambda: events.append("update_from_editmode")
     rigged.evaluated_get = lambda _dg: ev_rigged
@@ -1258,7 +1263,12 @@ def test_repair_mesh_copy_object_updates_view_layer_and_uses_eval_matrices(monke
     shirt_eval_mat = _Mat(offset=(0.5, 0.0, 0.0))
     shirt = _FakeObject("Shirt", data=shirt_mesh, mode="EDIT", matrix_world=_Mat(offset=(20, 0, 0)))
     shirt.update_from_editmode = lambda: events.append("shirt.update_from_editmode")
-    shirt.evaluated_get = lambda _dg: types.SimpleNamespace(bound_box=list(shirt.bound_box), matrix_world=shirt_eval_mat)
+    shirt.evaluated_get = lambda _dg: types.SimpleNamespace(
+        bound_box=list(shirt.bound_box),
+        matrix_world=shirt_eval_mat,
+        to_mesh=lambda: shirt_mesh,
+        to_mesh_clear=lambda: None,
+    )
 
     _install_fake_blender(monkeypatch, [body, shirt], overlap_map={("Body_repaired", "Shirt"): [(0, 0)]})
     sys.modules["bpy"].context.view_layer.update = lambda: events.append("view_layer.update")
@@ -1558,6 +1568,53 @@ def test_excluded_or_hidden_target_falls_back_to_base_mesh_with_warning(monkeypa
     )
     assert rep["operations"][1]["intersecting_face_count"] == 1
     assert any("HiddenCoat" in w and "base mesh" in w for w in rep.get("warnings", []))
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+def test_edit_mode_evaluated_uses_to_mesh_instead_of_empty_from_object(monkeypatch):
+    """Regression test for Blender 4.0 returning 0 verts from bm.from_object() in EDIT mode."""
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    edit_mesh = _FakeMeshData("EditTarget", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh)
+    edit_target = _FakeObject("EditTarget", data=edit_mesh, mode="EDIT")
+    _install_fake_blender(monkeypatch, [body, edit_target], overlap_map={("Body", "EditTarget"): [(0, 0)]})
+
+    orig_from_object = _FakeBMesh.from_object
+
+    def _empty_in_edit_mode(self, obj, dg):
+        if obj.mode == "EDIT":
+            self.clear()
+            self.source_name = obj.name
+            self.verts = _FakeList([])
+            self.edges = _FakeList([])
+            self.faces = _FakeList([])
+            return
+        return orig_from_object(self, obj, dg)
+
+    monkeypatch.setattr(_FakeBMesh, "from_object", _empty_in_edit_mode)
+
+    diag = _exec_script(
+        blender_scripts.DIAGNOSE_GEOMETRY,
+        {"objects": ["EditTarget"], "checks": ["topology"], "evaluated": True},
+    )
+    assert diag["objects"]["EditTarget"]["topology"]["vertices"] == 3
+    assert diag["objects"]["EditTarget"]["topology"]["faces"] == 1
+    assert "evaluated_fallback" not in diag["objects"]["EditTarget"]
+    assert edit_target.to_mesh_clear_calls == 1
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+    edit_target.to_mesh_clear_calls = 0
+    rep = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": "Body",
+            "operations": ["mask_intersections"],
+            "clipping_targets": ["EditTarget"],
+        },
+    )
+    assert rep["operations"][0]["intersecting_face_count"] == 1
+    assert "warnings" not in rep
+    assert edit_target.to_mesh_clear_calls == 1
     assert all(bm.freed for bm in _FakeBMesh.allocated)
 
 
