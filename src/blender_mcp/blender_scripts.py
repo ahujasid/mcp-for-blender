@@ -808,26 +808,30 @@ REPAIR_OPERATIONS = (
 # Read-only bmesh + world-space BVHTree geometry diagnostics. Returns structured
 # JSON telemetry without modifying scene meshes or writing back to obj.data.
 DIAGNOSE_GEOMETRY = r'''
-import bpy, bmesh
+import bpy, bmesh, math
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 scene = bpy.context.scene
-depsgraph = bpy.context.evaluated_depsgraph_get()
 requested_names = ARGS.get("objects")
 checks_list = list(ARGS.get("checks") or ("topology", "normals", "self_intersections", "intersections"))
 checks = set(checks_list)
 evaluated = bool(ARGS.get("evaluated", True))
-epsilon = max(0.0, float(ARGS.get("epsilon") or 0.0))
+raw_eps = 0.0 if ARGS.get("epsilon") is None else float(ARGS.get("epsilon"))
+if not math.isfinite(raw_eps) or raw_eps < 0.0:
+    return {"error": "epsilon must be a finite number >= 0"}
+epsilon = raw_eps
 raw_max = ARGS.get("max_indices")
 max_indices = max(0, min(int(200 if raw_max is None else raw_max), 5000))
 
-if requested_names:
+if requested_names is not None:
     targets = []
     missing = []
     non_mesh = []
     seen = set()
     for name in requested_names:
+        if not isinstance(name, str) or not name.strip():
+            return {"error": "objects entries must be non-empty strings"}
         if name in seen:
             continue
         seen.add(name)
@@ -845,29 +849,40 @@ if requested_names:
 else:
     targets = [o for o in scene.objects if o.type == "MESH" and o.visible_get()]
 
+# Flush all Edit Mode targets before fetching the evaluated depsgraph snapshot
+# so evaluated_get/from_object never see stale pre-flush geometry.
+edit_flushed = False
+for obj in targets:
+    if obj.mode == "EDIT":
+        obj.update_from_editmode()
+        edit_flushed = True
+if edit_flushed and hasattr(bpy.context, "view_layer") and hasattr(bpy.context.view_layer, "update"):
+    bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+
+def obj_matrix(obj):
+    return (obj.evaluated_get(depsgraph) if evaluated else obj).matrix_world
+
 def aabb_overlaps(a_lo, a_hi, b_lo, b_hi, eps=0.0):
     return all(a_lo[k] <= b_hi[k] + eps and b_lo[k] <= a_hi[k] + eps for k in range(3))
 
 def world_aabb(obj):
-    if obj.mode == "EDIT":
-        obj.update_from_editmode()
     try:
         ev = obj.evaluated_get(depsgraph) if evaluated else obj
         bb = ev.bound_box
         if not bb:
-            return None
-        pts = [ev.matrix_world @ Vector(c) for c in bb]
-    except Exception:
-        return None
+            return None, None
+        mat = obj_matrix(obj)
+        pts = [mat @ Vector(c) for c in bb]
+    except Exception as e:
+        return None, str(e)
     if not pts:
-        return None
+        return None, None
     lo = [min(p[k] for p in pts) for k in range(3)]
     hi = [max(p[k] for p in pts) for k in range(3)]
-    return lo, hi
+    return (lo, hi), None
 
 def load_bmesh(obj):
-    if obj.mode == "EDIT":
-        obj.update_from_editmode()
     bm = bmesh.new()
     try:
         if evaluated:
@@ -888,8 +903,14 @@ def load_bmesh(obj):
 
 aabb_candidate_pairs = []
 needed_for_intersections = set()
+skipped_intersections = []
 if "intersections" in checks:
-    aabbs = [world_aabb(obj) for obj in targets]
+    aabbs = []
+    for obj in targets:
+        box, err = world_aabb(obj)
+        aabbs.append(box)
+        if err:
+            skipped_intersections.append({"object": obj.name, "reason": err})
     for i in range(len(targets)):
         if aabbs[i] is None:
             continue
@@ -904,154 +925,152 @@ if "intersections" in checks:
 need_local_checks = bool(checks & {"topology", "normals", "self_intersections"})
 per_object = {}
 intersections = []
+# Cache compact per-face vertex index tuples alongside each BVHTree so every
+# BMesh is freed immediately instead of lingering for the entire scene scan.
 bvh_cache = {}
 
-try:
-    for i, obj in enumerate(targets):
-        entry = {}
-        need_bm = need_local_checks or (i in needed_for_intersections)
-        if not need_bm:
-            per_object[obj.name] = entry
-            continue
-        bm = load_bmesh(obj)
-        keep_bm = False
-        try:
-            if "topology" in checks:
-                sides = [len(f.verts) for f in bm.faces]
-                non_manifold = [e.index for e in bm.edges if not e.is_manifold and not e.is_boundary]
-                boundary = [e.index for e in bm.edges if e.is_boundary]
-                loose_verts = [v.index for v in bm.verts if not v.link_edges]
-                loose_edges = sum(1 for e in bm.edges if not e.link_faces)
-                degenerate = [f.index for f in bm.faces if f.calc_area() <= 1e-12]
-                entry["topology"] = {
-                    "vertices": len(bm.verts),
-                    "edges": len(bm.edges),
-                    "faces": len(bm.faces),
-                    "quads": sides.count(4),
-                    "tris": sides.count(3),
-                    "ngons": sum(1 for n in sides if n > 4),
-                    "non_manifold_edges": len(non_manifold),
-                    "non_manifold_edge_indices": non_manifold[:max_indices],
-                    "boundary_edges": len(boundary),
-                    "boundary_edge_indices": boundary[:max_indices],
-                    "loose_vertices": len(loose_verts),
-                    "loose_vertex_indices": loose_verts[:max_indices],
-                    "loose_edges": loose_edges,
-                    "degenerate_faces": len(degenerate),
-                    "degenerate_face_indices": degenerate[:max_indices],
-                    "truncated": any(
-                        len(lst) > max_indices
-                        for lst in (non_manifold, boundary, loose_verts, degenerate)
-                    ),
-                }
-
-            if "normals" in checks:
-                inconsistent_edges = [e.index for e in bm.edges if e.is_manifold and not e.is_contiguous]
-                negative_scale = bool(obj.matrix_world.determinant() < 0)
-                bm_copy = bm.copy()
-                try:
-                    bm_copy.faces.ensure_lookup_table()
-                    bm_copy.normal_update()
-                    before_normals = [f.normal.copy() for f in bm_copy.faces]
-                    if bm_copy.faces:
-                        bmesh.ops.recalc_face_normals(bm_copy, faces=list(bm_copy.faces))
-                        bm_copy.normal_update()
-                    flipped = [
-                        idx for idx, (bn, f) in enumerate(zip(before_normals, bm_copy.faces))
-                        if bn.length > 0 and f.normal.length > 0 and bn.dot(f.normal) < 0
-                    ]
-                finally:
-                    bm_copy.free()
-                entry["normals"] = {
-                    "inconsistent_normal_edges": len(inconsistent_edges),
-                    "inconsistent_edge_indices": inconsistent_edges[:max_indices],
-                    "flipped_faces": len(flipped),
-                    "flipped_face_indices": flipped[:max_indices],
-                    "negative_scale": negative_scale,
-                    "truncated": len(inconsistent_edges) > max_indices or len(flipped) > max_indices,
-                }
-
-            need_bvh = ("self_intersections" in checks) or (i in needed_for_intersections)
-            if need_bvh:
-                if len(bm.faces) > 0:
-                    bmesh.ops.transform(bm, matrix=obj.matrix_world, verts=bm.verts)
-                    bm.faces.ensure_lookup_table()
-                    bvh = BVHTree.FromBMesh(bm, epsilon=epsilon)
-                else:
-                    bvh = None
-
-                if "self_intersections" in checks:
-                    if bvh is not None:
-                        face_verts = [frozenset(v.index for v in f.verts) for f in bm.faces]
-                        filtered_pairs = []
-                        hit_face_set = set()
-                        for f1, f2 in bvh.overlap(bvh):
-                            if f1 >= f2:
-                                continue
-                            if face_verts[f1] & face_verts[f2]:
-                                continue
-                            filtered_pairs.append([f1, f2])
-                            hit_face_set.add(f1)
-                            hit_face_set.add(f2)
-                        hit_faces = sorted(hit_face_set)
-                        entry["self_intersections"] = {
-                            "self_intersecting_pair_count": len(filtered_pairs),
-                            "self_intersecting_face_count": len(hit_faces),
-                            "self_intersecting_face_indices": hit_faces[:max_indices],
-                            "sample_pairs": filtered_pairs[:max_indices],
-                            "truncated": (
-                                len(hit_faces) > max_indices or len(filtered_pairs) > max_indices
-                            ),
-                        }
-                    else:
-                        entry["self_intersections"] = {
-                            "self_intersecting_pair_count": 0,
-                            "self_intersecting_face_count": 0,
-                            "self_intersecting_face_indices": [],
-                            "sample_pairs": [],
-                            "truncated": False,
-                        }
-
-                if i in needed_for_intersections and bvh is not None:
-                    bvh_cache[i] = (bm, bvh)
-                    keep_bm = True
-        finally:
-            if not keep_bm:
-                bm.free()
+for i, obj in enumerate(targets):
+    entry = {}
+    need_bm = need_local_checks or (i in needed_for_intersections)
+    if not need_bm:
         per_object[obj.name] = entry
-
-    if "intersections" in checks:
-        for i, j in aabb_candidate_pairs:
-            if i not in bvh_cache or j not in bvh_cache:
-                continue
-            bm_a, bvh_a = bvh_cache[i]
-            bm_b, bvh_b = bvh_cache[j]
-            pairs = bvh_a.overlap(bvh_b)
-            if not pairs:
-                continue
-            faces_a = sorted({p[0] for p in pairs})
-            faces_b = sorted({p[1] for p in pairs})
-            verts_a = sorted({v.index for fi in faces_a for v in bm_a.faces[fi].verts})
-            verts_b = sorted({v.index for fi in faces_b for v in bm_b.faces[fi].verts})
-            intersections.append({
-                "object_a": targets[i].name,
-                "object_b": targets[j].name,
-                "overlapping_pair_count": len(pairs),
-                "object_a_face_count": len(faces_a),
-                "object_b_face_count": len(faces_b),
-                "object_a_vertex_count": len(verts_a),
-                "object_b_vertex_count": len(verts_b),
-                "object_a_face_indices": faces_a[:max_indices],
-                "object_b_face_indices": faces_b[:max_indices],
-                "object_a_vertex_indices": verts_a[:max_indices],
-                "object_b_vertex_indices": verts_b[:max_indices],
+        continue
+    bm = load_bmesh(obj)
+    try:
+        if "topology" in checks:
+            sides = [len(f.verts) for f in bm.faces]
+            non_manifold = [e.index for e in bm.edges if not e.is_manifold and not e.is_boundary]
+            boundary = [e.index for e in bm.edges if e.is_boundary]
+            loose_verts = [v.index for v in bm.verts if not v.link_edges]
+            loose_edges = sum(1 for e in bm.edges if not e.link_faces)
+            degenerate = [f.index for f in bm.faces if f.calc_area() <= 1e-12]
+            entry["topology"] = {
+                "vertices": len(bm.verts),
+                "edges": len(bm.edges),
+                "faces": len(bm.faces),
+                "quads": sides.count(4),
+                "tris": sides.count(3),
+                "ngons": sum(1 for n in sides if n > 4),
+                "non_manifold_edges": len(non_manifold),
+                "non_manifold_edge_indices": non_manifold[:max_indices],
+                "boundary_edges": len(boundary),
+                "boundary_edge_indices": boundary[:max_indices],
+                "loose_vertices": len(loose_verts),
+                "loose_vertex_indices": loose_verts[:max_indices],
+                "loose_edges": loose_edges,
+                "degenerate_faces": len(degenerate),
+                "degenerate_face_indices": degenerate[:max_indices],
                 "truncated": any(
-                    len(lst) > max_indices for lst in (faces_a, faces_b, verts_a, verts_b)
+                    len(lst) > max_indices
+                    for lst in (non_manifold, boundary, loose_verts, degenerate)
                 ),
-            })
-finally:
-    for bm_cached, _ in bvh_cache.values():
-        bm_cached.free()
+            }
+
+        mat = obj_matrix(obj)
+        if "normals" in checks:
+            inconsistent_edges = [e.index for e in bm.edges if e.is_manifold and not e.is_contiguous]
+            negative_scale = bool(mat.determinant() < 0)
+            bm_copy = bm.copy()
+            try:
+                bm_copy.faces.ensure_lookup_table()
+                bm_copy.normal_update()
+                before_normals = [f.normal.copy() for f in bm_copy.faces]
+                if bm_copy.faces:
+                    bmesh.ops.recalc_face_normals(bm_copy, faces=list(bm_copy.faces))
+                    bm_copy.normal_update()
+                flipped = [
+                    idx for idx, (bn, f) in enumerate(zip(before_normals, bm_copy.faces))
+                    if bn.length > 0 and f.normal.length > 0 and bn.dot(f.normal) < 0
+                ]
+            finally:
+                bm_copy.free()
+            entry["normals"] = {
+                "inconsistent_normal_edges": len(inconsistent_edges),
+                "inconsistent_edge_indices": inconsistent_edges[:max_indices],
+                "flipped_faces": len(flipped),
+                "flipped_face_indices": flipped[:max_indices],
+                "negative_scale": negative_scale,
+                "truncated": len(inconsistent_edges) > max_indices or len(flipped) > max_indices,
+            }
+
+        need_bvh = ("self_intersections" in checks) or (i in needed_for_intersections)
+        if need_bvh:
+            if len(bm.faces) > 0:
+                bmesh.ops.transform(bm, matrix=mat, verts=list(bm.verts))
+                bm.faces.ensure_lookup_table()
+                bvh = BVHTree.FromBMesh(bm, epsilon=epsilon)
+                face_verts = [tuple(v.index for v in f.verts) for f in bm.faces]
+            else:
+                bvh = None
+                face_verts = []
+
+            if "self_intersections" in checks:
+                if bvh is not None:
+                    fv_sets = [frozenset(fv) for fv in face_verts]
+                    filtered_pairs = []
+                    hit_face_set = set()
+                    for f1, f2 in bvh.overlap(bvh):
+                        if f1 >= f2:
+                            continue
+                        if fv_sets[f1] & fv_sets[f2]:
+                            continue
+                        filtered_pairs.append([f1, f2])
+                        hit_face_set.add(f1)
+                        hit_face_set.add(f2)
+                    hit_faces = sorted(hit_face_set)
+                    entry["self_intersections"] = {
+                        "self_intersecting_pair_count": len(filtered_pairs),
+                        "self_intersecting_face_count": len(hit_faces),
+                        "self_intersecting_face_indices": hit_faces[:max_indices],
+                        "sample_pairs": filtered_pairs[:max_indices],
+                        "truncated": (
+                            len(hit_faces) > max_indices or len(filtered_pairs) > max_indices
+                        ),
+                    }
+                else:
+                    entry["self_intersections"] = {
+                        "self_intersecting_pair_count": 0,
+                        "self_intersecting_face_count": 0,
+                        "self_intersecting_face_indices": [],
+                        "sample_pairs": [],
+                        "truncated": False,
+                    }
+
+            if i in needed_for_intersections and bvh is not None:
+                bvh_cache[i] = (face_verts, bvh)
+    finally:
+        bm.free()
+    per_object[obj.name] = entry
+
+if "intersections" in checks:
+    for i, j in aabb_candidate_pairs:
+        if i not in bvh_cache or j not in bvh_cache:
+            continue
+        fv_a, bvh_a = bvh_cache[i]
+        fv_b, bvh_b = bvh_cache[j]
+        pairs = bvh_a.overlap(bvh_b)
+        if not pairs:
+            continue
+        faces_a = sorted({p[0] for p in pairs})
+        faces_b = sorted({p[1] for p in pairs})
+        verts_a = sorted({vi for fi in faces_a for vi in fv_a[fi]})
+        verts_b = sorted({vi for fi in faces_b for vi in fv_b[fi]})
+        intersections.append({
+            "object_a": targets[i].name,
+            "object_b": targets[j].name,
+            "overlapping_pair_count": len(pairs),
+            "object_a_face_count": len(faces_a),
+            "object_b_face_count": len(faces_b),
+            "object_a_vertex_count": len(verts_a),
+            "object_b_vertex_count": len(verts_b),
+            "object_a_face_indices": faces_a[:max_indices],
+            "object_b_face_indices": faces_b[:max_indices],
+            "object_a_vertex_indices": verts_a[:max_indices],
+            "object_b_vertex_indices": verts_b[:max_indices],
+            "truncated": any(
+                len(lst) > max_indices for lst in (faces_a, faces_b, verts_a, verts_b)
+            ),
+        })
 
 result = {
     "evaluated": evaluated,
@@ -1062,26 +1081,58 @@ result = {
 if "intersections" in checks:
     result["aabb_candidate_pair_count"] = len(aabb_candidate_pairs)
     result["intersections"] = intersections
+    if skipped_intersections:
+        result["skipped_intersections"] = skipped_intersections
 return result
 '''
 
 
 # Deterministic mesh cleanup, normal recalculation, and clipping-mask setup.
-# Returns before/after JSON telemetry and preserves Edit Mode state on exit.
+# Returns before/after JSON telemetry and preserves object mode state on exit.
 REPAIR_MESH = r'''
-import bpy, bmesh
+import bpy, bmesh, hashlib, math
+from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+
+VALID_OPS = (
+    "merge_by_distance",
+    "dissolve_degenerate",
+    "delete_loose",
+    "recalculate_normals",
+    "mask_intersections",
+)
+# Only deform-only modifiers preserve base-mesh vertex indexing for 1:1 position sync.
+DEFORM_MODIFIERS = {
+    "ARMATURE", "CAST", "CORRECTIVE_SMOOTH", "CURVE", "DISPLACE",
+    "HOOK", "LAPLACIANDEFORM", "LAPLACIANSMOOTH", "LATTICE", "MESH_DEFORM",
+    "SHRINKWRAP", "SIMPLE_DEFORM", "SMOOTH", "SURFACE_DEFORM", "WARP", "WAVE",
+}
 
 scene = bpy.context.scene
 object_name = ARGS.get("object_name") or ""
 operations = list(ARGS.get("operations") or ())
-merge_distance = max(0.0, float(ARGS.get("merge_distance") if ARGS.get("merge_distance") is not None else 0.0001))
+if not operations:
+    return {"error": "operations cannot be empty"}
+unknown_ops = [op for op in operations if op not in VALID_OPS]
+if unknown_ops:
+    return {"error": "Unknown operations: " + ", ".join(repr(op) for op in unknown_ops)}
+
+raw_merge = 0.0001 if ARGS.get("merge_distance") is None else float(ARGS.get("merge_distance"))
+if not math.isfinite(raw_merge) or raw_merge < 0.0:
+    return {"error": "merge_distance must be a finite number >= 0"}
+merge_distance = raw_merge
+
 recalc_inside = bool(ARGS.get("recalc_inside", False))
 clipping_target_names = list(ARGS.get("clipping_targets") or ())
 mask_group_name = ARGS.get("mask_group_name")
+if mask_group_name is not None and (not isinstance(mask_group_name, str) or not mask_group_name.strip()):
+    return {"error": "mask_group_name must be a non-empty string"}
 raw_rings = ARGS.get("mask_grow_rings")
 mask_grow_rings = max(0, int(1 if raw_rings is None else raw_rings))
-mask_epsilon = max(0.0, float(ARGS.get("mask_epsilon") or 0.0))
+raw_eps = 0.0 if ARGS.get("mask_epsilon") is None else float(ARGS.get("mask_epsilon"))
+if not math.isfinite(raw_eps) or raw_eps < 0.0:
+    return {"error": "mask_epsilon must be a finite number >= 0"}
+mask_epsilon = raw_eps
 copy_object = bool(ARGS.get("copy_object", False))
 
 src_obj = bpy.data.objects.get(object_name)
@@ -1090,12 +1141,29 @@ if src_obj is None:
 if src_obj.type != "MESH":
     return {"error": f"Object {object_name!r} is not a mesh ({src_obj.type})"}
 
+mutates_mesh_data = any(op != "mask_intersections" for op in operations)
+if not copy_object:
+    if getattr(src_obj, "library", None) is not None:
+        return {"error": f"Object {object_name!r} is library-linked; pass copy_object=True"}
+    if mutates_mesh_data and getattr(src_obj.data, "library", None) is not None:
+        return {"error": f"Mesh data for {object_name!r} is library-linked; pass copy_object=True"}
+    if mutates_mesh_data and getattr(src_obj.data, "users", 1) > 1:
+        users = getattr(src_obj.data, "users", 1)
+        return {
+            "error": (
+                f"Mesh datablock {src_obj.data.name!r} is shared by {users} objects; "
+                "pass copy_object=True to avoid mutating linked duplicates"
+            )
+        }
+
 targets = []
 if "mask_intersections" in operations:
     if not clipping_target_names:
         return {"error": "clipping_targets is required when 'mask_intersections' is requested"}
     seen_targets = set()
     for tname in clipping_target_names:
+        if not isinstance(tname, str) or not tname.strip():
+            return {"error": "clipping_targets entries must be non-empty strings"}
         if tname in seen_targets:
             continue
         seen_targets.add(tname)
@@ -1107,6 +1175,18 @@ if "mask_intersections" in operations:
         if t_obj == src_obj:
             return {"error": f"Clipping target {tname!r} cannot be the same object as {object_name!r}"}
         targets.append(t_obj)
+
+def _bounded_name(name, limit=63):
+    raw = name.encode("utf-8")
+    if len(raw) <= limit:
+        return name
+    digest = hashlib.sha1(raw).hexdigest()[:8]
+    keep = max(0, limit - len(digest) - 1)
+    prefix = raw[:keep].decode("utf-8", errors="ignore")
+    return f"{prefix}_{digest}"
+
+def _aabb_overlaps(a_lo, a_hi, b_lo, b_hi, eps=0.0):
+    return all(a_lo[k] <= b_hi[k] + eps and b_lo[k] <= a_hi[k] + eps for k in range(3))
 
 def _mesh_stats(obj):
     bm = bmesh.new()
@@ -1144,21 +1224,38 @@ def _mesh_stats(obj):
     finally:
         bm.free()
 
-prev_active = bpy.context.view_layer.objects.active
-src_was_edit = src_obj.mode == "EDIT"
-if src_was_edit:
-    src_obj.update_from_editmode()
-    bpy.context.view_layer.objects.active = src_obj
-    bpy.ops.object.mode_set(mode="OBJECT")
+view_layer = bpy.context.view_layer
+vl_objects = getattr(view_layer, "objects", None)
+prev_active = getattr(vl_objects, "active", None)
+prev_mode = src_obj.mode
+in_view_layer = (src_obj.name in vl_objects) if hasattr(vl_objects, "__contains__") else True
+if prev_mode != "OBJECT" and not in_view_layer:
+    return {"error": f"Object {object_name!r} is in {prev_mode} mode outside the active view layer"}
 
+switched_mode = False
+if prev_mode != "OBJECT":
+    if prev_mode == "EDIT":
+        src_obj.update_from_editmode()
+    view_layer.objects.active = src_obj
+    bpy.ops.object.mode_set(mode="OBJECT")
+    switched_mode = True
+
+warnings = []
+created_obj = None
+created_mesh = None
 try:
     if copy_object:
         work_obj = src_obj.copy()
-        work_obj.data = src_obj.data.copy()
+        work_mesh = src_obj.data.copy()
+        work_obj.data = work_mesh
         work_obj.name = f"{src_obj.name}_repaired"
+        created_obj = work_obj
+        created_mesh = work_mesh
         collections = list(src_obj.users_collection) or [scene.collection]
         for coll in collections:
             coll.objects.link(work_obj)
+        if hasattr(view_layer, "update"):
+            view_layer.update()
     else:
         work_obj = src_obj
 
@@ -1171,7 +1268,8 @@ try:
             try:
                 bm.from_mesh(work_obj.data)
                 before_v = len(bm.verts)
-                bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=merge_distance)
+                if bm.verts:
+                    bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=merge_distance)
                 vertices_merged = before_v - len(bm.verts)
                 bm.to_mesh(work_obj.data)
                 work_obj.data.update()
@@ -1189,7 +1287,8 @@ try:
                 bm.from_mesh(work_obj.data)
                 before_e = len(bm.edges)
                 before_f = len(bm.faces)
-                bmesh.ops.dissolve_degenerate(bm, edges=list(bm.edges), dist=merge_distance)
+                if bm.edges:
+                    bmesh.ops.dissolve_degenerate(bm, edges=list(bm.edges), dist=merge_distance)
                 edges_removed = before_e - len(bm.edges)
                 faces_removed = before_f - len(bm.faces)
                 bm.to_mesh(work_obj.data)
@@ -1254,18 +1353,45 @@ try:
             })
 
         elif op == "mask_intersections":
-            depsgraph = bpy.context.evaluated_depsgraph_get()
+            # Flush Edit Mode targets and temporarily mute active MASK modifiers
+            # so re-runs evaluate the full deformed vertex count before re-masking.
+            muted_masks = []
             bm_inner = bmesh.new()
             deformed_positions_used = False
             try:
+                for m in work_obj.modifiers:
+                    if m.type == "MASK" and hasattr(m, "show_viewport") and m.show_viewport:
+                        muted_masks.append((m, m.show_viewport))
+                        m.show_viewport = False
+                for t_obj in targets:
+                    if t_obj.mode == "EDIT":
+                        t_obj.update_from_editmode()
+                if hasattr(view_layer, "update"):
+                    view_layer.update()
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+
                 bm_inner.from_mesh(work_obj.data)
                 bm_inner.verts.ensure_lookup_table()
                 bm_inner.faces.ensure_lookup_table()
                 bm_inner.verts.index_update()
                 bm_inner.faces.index_update()
-                if any(m.type != "MASK" for m in work_obj.modifiers):
-                    ev = work_obj.evaluated_get(depsgraph)
-                    ev_mesh = ev.to_mesh()
+
+                has_topology_mod = any(
+                    m.type != "MASK"
+                    and m.type not in DEFORM_MODIFIERS
+                    and getattr(m, "show_viewport", True)
+                    for m in work_obj.modifiers
+                )
+                has_deform = (not has_topology_mod) and (
+                    any(
+                        m.type in DEFORM_MODIFIERS and getattr(m, "show_viewport", True)
+                        for m in work_obj.modifiers
+                    )
+                    or bool(getattr(work_obj.data, "shape_keys", None))
+                )
+                ev_work = work_obj.evaluated_get(depsgraph)
+                if has_deform:
+                    ev_mesh = ev_work.to_mesh()
                     if ev_mesh is not None:
                         try:
                             if len(ev_mesh.vertices) == len(bm_inner.verts):
@@ -1273,22 +1399,30 @@ try:
                                     v_dst.co = v_src.co.copy()
                                 deformed_positions_used = True
                         finally:
-                            ev.to_mesh_clear()
+                            ev_work.to_mesh_clear()
 
                 hit_faces = set()
                 if len(bm_inner.faces) > 0:
-                    bmesh.ops.transform(bm_inner, matrix=work_obj.matrix_world, verts=bm_inner.verts)
+                    bmesh.ops.transform(bm_inner, matrix=ev_work.matrix_world, verts=list(bm_inner.verts))
                     bm_inner.faces.ensure_lookup_table()
+                    inner_lo = [min(v.co[k] for v in bm_inner.verts) for k in range(3)]
+                    inner_hi = [max(v.co[k] for v in bm_inner.verts) for k in range(3)]
                     bvh_inner = BVHTree.FromBMesh(bm_inner, epsilon=mask_epsilon)
                     for t_obj in targets:
-                        if t_obj.mode == "EDIT":
-                            t_obj.update_from_editmode()
+                        ev_t = t_obj.evaluated_get(depsgraph)
+                        t_bb = getattr(ev_t, "bound_box", None)
+                        if t_bb:
+                            t_pts = [ev_t.matrix_world @ Vector(c) for c in t_bb]
+                            t_lo = [min(p[k] for p in t_pts) for k in range(3)]
+                            t_hi = [max(p[k] for p in t_pts) for k in range(3)]
+                            if not _aabb_overlaps(inner_lo, inner_hi, t_lo, t_hi, mask_epsilon):
+                                continue
                         bm_t = bmesh.new()
                         try:
                             bm_t.from_object(t_obj, depsgraph)
                             if len(bm_t.faces) == 0:
                                 continue
-                            bmesh.ops.transform(bm_t, matrix=t_obj.matrix_world, verts=bm_t.verts)
+                            bmesh.ops.transform(bm_t, matrix=ev_t.matrix_world, verts=list(bm_t.verts))
                             bm_t.faces.ensure_lookup_table()
                             bvh_t = BVHTree.FromBMesh(bm_t, epsilon=mask_epsilon)
                             hit_faces |= {p[0] for p in bvh_inner.overlap(bvh_t)}
@@ -1312,11 +1446,18 @@ try:
                     frontier = next_frontier
             finally:
                 bm_inner.free()
+                for m, prev_show in muted_masks:
+                    try:
+                        m.show_viewport = prev_show
+                    except Exception:
+                        pass
 
             default_group = (
                 f"MCP_HideClipped_{targets[0].name}" if len(targets) == 1 else "MCP_HideClipped"
             )
-            group_name = mask_group_name or default_group
+            cleaned_group = mask_group_name.strip() if isinstance(mask_group_name, str) else ""
+            # Respect Blender's 63-byte UTF-8 name limit (leaving room for "MCP_Mask_" prefix).
+            group_name = _bounded_name(cleaned_group or default_group, limit=54)
             vg = work_obj.vertex_groups.get(group_name)
             if vg is not None:
                 all_v = [v.index for v in work_obj.data.vertices]
@@ -1327,24 +1468,24 @@ try:
             if masked_verts:
                 vg.add(sorted(masked_verts), 1.0, "REPLACE")
 
-            mod_name = f"MCP_Mask_{group_name}"
+            mod_name = _bounded_name(f"MCP_Mask_{vg.name}", limit=63)
             mod = next(
                 (
                     m for m in work_obj.modifiers
-                    if m.type == "MASK" and (m.vertex_group == group_name or m.name == mod_name)
+                    if m.type == "MASK" and (m.vertex_group == vg.name or m.name == mod_name)
                 ),
                 None,
             )
             if mod is None:
                 mod = work_obj.modifiers.new(name=mod_name, type="MASK")
             mod.mode = "VERTEX_GROUP"
-            mod.vertex_group = group_name
+            mod.vertex_group = vg.name
             mod.invert_vertex_group = True
 
             applied.append({
                 "operation": op,
                 "clipping_targets": [t.name for t in targets],
-                "vertex_group": group_name,
+                "vertex_group": vg.name,
                 "modifier_name": mod.name,
                 "intersecting_face_count": len(hit_faces),
                 "seed_vertex_count": len(seed_verts),
@@ -1354,7 +1495,7 @@ try:
             })
 
     after = _mesh_stats(work_obj)
-    return {
+    out = {
         "source_object": src_obj.name,
         "object": work_obj.name,
         "copied": copy_object,
@@ -1362,16 +1503,32 @@ try:
         "before": before,
         "after": after,
     }
-finally:
-    if src_was_edit:
+    return out
+except Exception:
+    if created_obj is not None:
         try:
-            bpy.context.view_layer.objects.active = src_obj
-            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.data.objects.remove(created_obj, do_unlink=True)
         except Exception:
             pass
+    if created_mesh is not None:
+        try:
+            bpy.data.meshes.remove(created_mesh)
+        except Exception:
+            pass
+    raise
+finally:
+    if switched_mode:
+        try:
+            view_layer.objects.active = src_obj
+            bpy.ops.object.mode_set(mode=prev_mode)
+        except Exception as e:
+            warnings.append(f"Failed to restore {prev_mode} mode on {src_obj.name}: {e}")
     try:
-        bpy.context.view_layer.objects.active = prev_active
+        view_layer.objects.active = prev_active
     except Exception:
         pass
+    if warnings and "out" in locals():
+        out["warnings"] = warnings
 '''
+
 

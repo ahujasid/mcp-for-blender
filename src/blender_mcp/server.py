@@ -5,6 +5,7 @@ import asyncio
 import socket
 import json
 import logging
+import math
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -1012,8 +1013,10 @@ async def diagnose_geometry(
             f"Error: unknown checks {', '.join(unknown)}. Pick from: "
             + ", ".join(blender_scripts.DIAGNOSE_CHECKS)
         )
-    if epsilon < 0:
-        return "Error: epsilon must be >= 0."
+    if objects is not None and any(not isinstance(name, str) or not name.strip() for name in objects):
+        return "Error: objects entries must be non-empty strings."
+    if not math.isfinite(epsilon) or epsilon < 0:
+        return "Error: epsilon must be a finite number >= 0."
     if max_indices < 0:
         return "Error: max_indices must be >= 0."
     args = {
@@ -1113,15 +1116,21 @@ async def repair_mesh(
             f"Error: unknown operations {', '.join(unknown)}. Pick from: "
             + ", ".join(blender_scripts.REPAIR_OPERATIONS)
         )
-    if merge_distance < 0:
-        return "Error: merge_distance must be >= 0."
+    if not math.isfinite(merge_distance) or merge_distance < 0:
+        return "Error: merge_distance must be a finite number >= 0."
     if mask_grow_rings < 0:
         return "Error: mask_grow_rings must be >= 0."
-    if mask_epsilon < 0:
-        return "Error: mask_epsilon must be >= 0."
+    if not math.isfinite(mask_epsilon) or mask_epsilon < 0:
+        return "Error: mask_epsilon must be a finite number >= 0."
+    if mask_group_name is not None:
+        mask_group_name = mask_group_name.strip()
+        if not mask_group_name:
+            return "Error: mask_group_name cannot be blank."
     if "mask_intersections" in ops:
         if not clipping_targets:
             return "Error: clipping_targets is required when 'mask_intersections' is in operations."
+        if any(not isinstance(t, str) or not t.strip() for t in clipping_targets):
+            return "Error: clipping_targets entries must be non-empty strings."
         if object_name in clipping_targets:
             return f"Error: clipping_targets cannot include '{object_name}' itself."
 

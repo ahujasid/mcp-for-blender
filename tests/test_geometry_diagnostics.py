@@ -347,6 +347,7 @@ class _FakeModifier:
         self.mode = None
         self.vertex_group = None
         self.invert_vertex_group = False
+        self.show_viewport = True
 
 
 class _FakeModifiers(list):
@@ -1112,3 +1113,280 @@ def test_repair_mesh_copy_object_preserves_original_and_restores_edit_mode(monke
     assert env.collection.linked[0].name == "Src_repaired"
     assert src.mode == "EDIT"
     assert env.mode_changes == [("Src", "OBJECT"), ("Src", "EDIT")]
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests from gstack /review pass 1
+# ---------------------------------------------------------------------------
+
+def test_diagnose_flushes_edit_mode_before_depsgraph_and_uses_evaluated_matrix(monkeypatch):
+    events = []
+    raw_mat = _Mat(offset=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0))
+    eval_mat = _Mat(offset=(5.0, 0.0, 0.0), scale=(-1.0, 1.0, 1.0))
+    mesh = _FakeMeshData("Rigged", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    other_mesh = _FakeMeshData("Probe", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+
+    rigged = _FakeObject("Rigged", data=mesh, mode="EDIT", matrix_world=raw_mat)
+    probe = _FakeObject("Probe", data=other_mesh, matrix_world=_Mat(offset=(4.5, 0.0, 0.0)))
+    ev_rigged = types.SimpleNamespace(bound_box=list(rigged.bound_box), matrix_world=eval_mat)
+
+    rigged.update_from_editmode = lambda: events.append("update_from_editmode")
+    rigged.evaluated_get = lambda _dg: ev_rigged
+
+    env = _install_fake_blender(monkeypatch, [rigged, probe], overlap_map={("Rigged", "Probe"): [(0, 0)]})
+    bpy_mod = sys.modules["bpy"]
+    bpy_mod.context.view_layer.update = lambda: events.append("view_layer.update")
+    bpy_mod.context.evaluated_depsgraph_get = lambda: (events.append("evaluated_depsgraph_get"), object())[1]
+
+    res = _exec_script(
+        blender_scripts.DIAGNOSE_GEOMETRY,
+        {"objects": ["Rigged", "Probe"], "checks": ["normals", "intersections"], "evaluated": True},
+    )
+    assert events == ["update_from_editmode", "view_layer.update", "evaluated_depsgraph_get"]
+    assert res["objects"]["Rigged"]["normals"]["negative_scale"] is True
+    assert res["aabb_candidate_pair_count"] == 1
+    assert env.overlap_calls == [("Rigged", "Probe")]
+    assert _FakeBMesh.transforms[0] == ("Rigged", eval_mat)
+    assert all(bm.freed for bm in _FakeBMesh.allocated)
+
+
+def test_diagnose_explicit_empty_objects_list_does_not_scan_scene(monkeypatch):
+    cube = _FakeObject("Cube", data=_FakeMeshData("Cube", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]))
+    _install_fake_blender(monkeypatch, [cube])
+    res = _exec_script(blender_scripts.DIAGNOSE_GEOMETRY, {"objects": []})
+    assert res["objects"] == {}
+    assert res["aabb_candidate_pair_count"] == 0
+    assert res["intersections"] == []
+
+
+def test_repair_mesh_mask_intersections_rerun_mutes_existing_mask_for_deformed_positions(monkeypatch):
+    body_mesh = _FakeMeshData(
+        "Body",
+        verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)],
+        faces=[{"verts": [0, 1, 2]}],
+        edges=[{"verts": [0, 1], "link_faces": [0]}, {"verts": [1, 2], "link_faces": [0]}, {"verts": [2, 0], "link_faces": [0]}],
+    )
+    shirt_mesh = _FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh)
+    shirt = _FakeObject("Shirt", data=shirt_mesh)
+
+    arm_mod = _FakeModifier("Armature", "ARMATURE")
+    arm_mod.show_viewport = True
+    existing_mask = _FakeModifier("MCP_Mask_Hide", "MASK")
+    existing_mask.vertex_group = "Hide"
+    existing_mask.show_viewport = True
+    body.modifiers.extend([arm_mod, existing_mask])
+
+    seen_show_viewport = []
+
+    def _to_mesh():
+        seen_show_viewport.append(existing_mask.show_viewport)
+        # Simulate MASK shrinking evaluated vertex count when left enabled.
+        verts = [(0, 0, 0), (1, 0, 0)] if existing_mask.show_viewport else [(0, 0, 1), (1, 0, 1), (1, 1, 1)]
+        return types.SimpleNamespace(vertices=[types.SimpleNamespace(co=_Vec(c)) for c in verts])
+
+    body.to_mesh = _to_mesh
+    _install_fake_blender(monkeypatch, [body, shirt], overlap_map={("Body", "Shirt"): [(0, 0)]})
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": "Body",
+            "operations": ["mask_intersections"],
+            "clipping_targets": ["Shirt"],
+            "mask_group_name": "Hide",
+            "mask_grow_rings": 0,
+        },
+    )
+    assert seen_show_viewport == [False]
+    assert existing_mask.show_viewport is True
+    assert res["operations"][0]["deformed_positions_used"] is True
+    assert body.to_mesh_clear_calls == 1
+
+
+def test_repair_mesh_mask_intersections_uses_shape_keys_without_modifiers(monkeypatch):
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body_mesh.shape_keys = types.SimpleNamespace(key_blocks=[object()])
+    shirt_mesh = _FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh, deformed_verts=[(0, 0, 0.5), (1, 0, 0.5), (1, 1, 0.5)])
+    shirt = _FakeObject("Shirt", data=shirt_mesh)
+    _install_fake_blender(monkeypatch, [body, shirt], overlap_map={("Body", "Shirt"): [(0, 0)]})
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Shirt"]},
+    )
+    assert res["operations"][0]["deformed_positions_used"] is True
+
+
+def test_repair_mesh_mask_intersections_skips_topology_modifier_position_sync(monkeypatch):
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    shirt_mesh = _FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh, deformed_verts=[(0, 0, 0.5), (1, 0, 0.5), (1, 1, 0.5)])
+    subsurf = _FakeModifier("Subsurf", "SUBSURF")
+    subsurf.show_viewport = True
+    body.modifiers.append(subsurf)
+    shirt = _FakeObject("Shirt", data=shirt_mesh)
+    _install_fake_blender(monkeypatch, [body, shirt], overlap_map={("Body", "Shirt"): [(0, 0)]})
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "Body", "operations": ["mask_intersections"], "clipping_targets": ["Shirt"]},
+    )
+    assert res["operations"][0]["deformed_positions_used"] is False
+
+
+def test_repair_mesh_copy_object_updates_view_layer_and_uses_eval_matrices(monkeypatch):
+    events = []
+    body_mesh = _FakeMeshData("Body", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    shirt_mesh = _FakeMeshData("Shirt", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    body = _FakeObject("Body", data=body_mesh, matrix_world=_Mat(offset=(0, 0, 0)))
+    shirt_eval_mat = _Mat(offset=(0.5, 0.0, 0.0))
+    shirt = _FakeObject("Shirt", data=shirt_mesh, mode="EDIT", matrix_world=_Mat(offset=(20, 0, 0)))
+    shirt.update_from_editmode = lambda: events.append("shirt.update_from_editmode")
+    shirt.evaluated_get = lambda _dg: types.SimpleNamespace(bound_box=list(shirt.bound_box), matrix_world=shirt_eval_mat)
+
+    _install_fake_blender(monkeypatch, [body, shirt], overlap_map={("Body_repaired", "Shirt"): [(0, 0)]})
+    sys.modules["bpy"].context.view_layer.update = lambda: events.append("view_layer.update")
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {
+            "object_name": "Body",
+            "operations": ["mask_intersections"],
+            "clipping_targets": ["Shirt"],
+            "copy_object": True,
+        },
+    )
+    assert res["object"] == "Body_repaired"
+    assert events.count("view_layer.update") >= 2
+    assert events.index("shirt.update_from_editmode") < events.index("view_layer.update", 1)
+    assert ("Shirt", shirt_eval_mat) in _FakeBMesh.transforms
+
+
+def test_repair_mesh_non_object_mode_sculpt_restored_and_unknown_op_fails_closed(monkeypatch):
+    mesh = _FakeMeshData("Clay", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    clay = _FakeObject("Clay", data=mesh, mode="SCULPT")
+    env = _install_fake_blender(monkeypatch, [clay])
+
+    err = _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "Clay", "operations": ["nope"]})
+    assert "Unknown operations" in err["error"]
+    assert env.mode_changes == []
+
+    res = _exec_script(
+        blender_scripts.REPAIR_MESH, {"object_name": "Clay", "operations": ["recalculate_normals"]}
+    )
+    assert res["object"] == "Clay"
+    assert clay.mode == "SCULPT"
+    assert env.mode_changes == [("Clay", "OBJECT"), ("Clay", "SCULPT")]
+
+
+def test_repair_mesh_refuses_shared_and_library_datablocks_and_bounds_long_group_names(monkeypatch):
+    shared_mesh = _FakeMeshData("Shared", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    shared_mesh.users = 2
+    obj = _FakeObject("DupA", data=shared_mesh)
+    _install_fake_blender(monkeypatch, [obj])
+
+    err = _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "DupA", "operations": ["delete_loose"]})
+    assert "shared by 2 objects" in err["error"]
+
+    shared_mesh.users = 1
+    shared_mesh.library = object()
+    err_lib = _exec_script(blender_scripts.REPAIR_MESH, {"object_name": "DupA", "operations": ["delete_loose"]})
+    assert "library-linked" in err_lib["error"]
+
+    shared_mesh.library = None
+    long_target_name = "T" * 70
+    long_target = _FakeObject(
+        long_target_name,
+        data=_FakeMeshData(long_target_name, verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}]),
+    )
+    _install_fake_blender(monkeypatch, [obj, long_target], overlap_map={("DupA", long_target_name): [(0, 0)]})
+    res1 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "DupA", "operations": ["mask_intersections"], "clipping_targets": [long_target_name]},
+    )
+    res2 = _exec_script(
+        blender_scripts.REPAIR_MESH,
+        {"object_name": "DupA", "operations": ["mask_intersections"], "clipping_targets": [long_target_name]},
+    )
+    vg_name = res1["operations"][0]["vertex_group"]
+    mod_name = res1["operations"][0]["modifier_name"]
+    assert len(vg_name.encode("utf-8")) <= 54
+    assert len(mod_name.encode("utf-8")) <= 63
+    assert res2["operations"][0]["vertex_group"] == vg_name
+    assert len(obj.vertex_groups) == 1
+    assert len(obj.modifiers) == 1
+
+
+def test_repair_mesh_cleans_up_copied_object_on_error(monkeypatch):
+    mesh = _FakeMeshData("Src", verts=[(0, 0, 0), (1, 0, 0), (1, 1, 0)], faces=[{"verts": [0, 1, 2]}])
+    src = _FakeObject("Src", data=mesh)
+    _install_fake_blender(monkeypatch, [src])
+    removed = []
+    bpy_mod = sys.modules["bpy"]
+    bpy_mod.data.objects = types.SimpleNamespace(
+        get=lambda name: src if name == "Src" else None,
+        remove=lambda o, do_unlink=True: removed.append(("obj", o.name, do_unlink)),
+    )
+    bpy_mod.data.meshes = types.SimpleNamespace(
+        remove=lambda m: removed.append(("mesh", m.name)),
+    )
+
+    def _boom(_bm, *, faces):
+        raise RuntimeError("recalc boom")
+
+    sys.modules["bmesh"].ops.recalc_face_normals = _boom
+    with pytest.raises(RuntimeError, match="recalc boom"):
+        _exec_script(
+            blender_scripts.REPAIR_MESH,
+            {"object_name": "Src", "operations": ["recalculate_normals"], "copy_object": True},
+        )
+    assert ("obj", "Src_repaired", True) in removed
+    assert ("mesh", "Src_copy") in removed
+
+
+def test_server_rejects_non_finite_floats_and_blank_names(monkeypatch):
+    monkeypatch.setattr(
+        server, "_run_script", lambda *a: (_ for _ in ()).throw(AssertionError("should not run"))
+    )
+    monkeypatch.setattr(
+        server, "_run_edit_script", lambda *a: (_ for _ in ()).throw(AssertionError("should not run"))
+    )
+    assert asyncio.run(server.diagnose_geometry(None, epsilon=float("nan"))).startswith("Error:")
+    assert asyncio.run(server.diagnose_geometry(None, epsilon=float("inf"))).startswith("Error:")
+    assert asyncio.run(server.diagnose_geometry(None, objects=["  "])).startswith("Error:")
+
+    assert asyncio.run(
+        server.repair_mesh(None, object_name="Cube", operations=["delete_loose"], merge_distance=float("nan"))
+    ).startswith("Error:")
+    assert asyncio.run(
+        server.repair_mesh(None, object_name="Cube", operations=["delete_loose"], merge_distance=float("inf"))
+    ).startswith("Error:")
+    assert asyncio.run(
+        server.repair_mesh(
+            None,
+            object_name="Cube",
+            operations=["mask_intersections"],
+            clipping_targets=["Body"],
+            mask_epsilon=float("inf"),
+        )
+    ).startswith("Error:")
+    assert asyncio.run(
+        server.repair_mesh(
+            None,
+            object_name="Cube",
+            operations=["mask_intersections"],
+            clipping_targets=["  "],
+        )
+    ).startswith("Error:")
+    assert asyncio.run(
+        server.repair_mesh(
+            None,
+            object_name="Cube",
+            operations=["mask_intersections"],
+            clipping_targets=["Body"],
+            mask_group_name="   ",
+        )
+    ).startswith("Error:")
+
