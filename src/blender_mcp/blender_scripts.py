@@ -807,8 +807,7 @@ REPAIR_OPERATIONS = (
 )
 
 
-# Read-only bmesh + world-space BVHTree geometry diagnostics. Returns structured
-# JSON telemetry without modifying scene meshes or writing back to obj.data.
+# Inspects meshes with bmesh and world-space BVHTree without modifying obj.data.
 DIAGNOSE_GEOMETRY = r'''
 import bpy, bmesh, math
 from mathutils import Vector
@@ -851,8 +850,7 @@ if requested_names is not None:
 else:
     targets = [o for o in scene.objects if o.type == "MESH" and o.visible_get()]
 
-# Flush all Edit Mode targets before fetching the evaluated depsgraph snapshot
-# so evaluated_get/from_object never see stale pre-flush geometry.
+# Flush Edit Mode before grabbing the depsgraph so evaluated reads aren't stale.
 edit_flushed = False
 for obj in targets:
     if obj.mode == "EDIT":
@@ -943,8 +941,7 @@ if "intersections" in checks:
 need_local_checks = bool(checks & {"topology", "normals", "self_intersections"})
 per_object = {}
 intersections = []
-# Cache compact per-face vertex index tuples alongside each BVHTree so every
-# BMesh is freed immediately instead of lingering for the entire scene scan.
+# Keep only face vertex tuples alongside each BVHTree so each BMesh can be freed right away.
 bvh_cache = {}
 
 for i, obj in enumerate(targets):
@@ -1034,7 +1031,7 @@ for i, obj in enumerate(targets):
                             continue
                         if fv_sets[f1] & fv_sets[f2]:
                             continue
-                        # Skip UV/normal-seam adjacent faces sharing split vertices, but keep coincident duplicate faces.
+                        # Skip faces adjacent across a UV or normal split seam, while keeping coincident duplicate faces.
                         p1 = {tuple(v.co) for v in bm.faces[f1].verts}
                         p2 = {tuple(v.co) for v in bm.faces[f2].verts}
                         if (p1 & p2) and not (p1 <= p2 or p2 <= p1):
@@ -1112,8 +1109,7 @@ return result
 '''
 
 
-# Deterministic mesh cleanup, normal recalculation, and clipping-mask setup.
-# Returns before/after JSON telemetry and preserves object mode state on exit.
+# Runs mesh cleanup, normal recalculation, and clipping masks, then restores the object's mode.
 REPAIR_MESH = r'''
 import bpy, bmesh, hashlib, math
 from mathutils import Vector
@@ -1126,7 +1122,7 @@ VALID_OPS = (
     "recalculate_normals",
     "mask_intersections",
 )
-# Only deform-only modifiers preserve base-mesh vertex indexing for 1:1 position sync.
+# Only deform modifiers keep base-mesh vertex indices aligned 1:1 with the evaluated mesh.
 DEFORM_MODIFIERS = {
     "ARMATURE", "CAST", "CLOTH", "CORRECTIVE_SMOOTH", "CURVE", "DISPLACE",
     "HOOK", "LAPLACIANDEFORM", "LAPLACIANSMOOTH", "LATTICE", "MESH_CACHE",
@@ -1172,8 +1168,7 @@ if src_obj is None:
 if src_obj.type != "MESH":
     return {"error": f"Object {object_name!r} is not a mesh ({src_obj.type})"}
 
-# Enforce shared-datablock and library guards for all operations including
-# mask_intersections, since MDeformVert vertex group weights live on obj.data.
+# Vertex group weights live on obj.data, so shared or library meshes need copy_object=True even for mask_intersections.
 if not copy_object:
     if getattr(src_obj, "library", None) is not None:
         return {"error": f"Object {object_name!r} is library-linked; pass copy_object=True"}
@@ -1399,8 +1394,7 @@ try:
             })
 
         elif op == "mask_intersections":
-            # Flush Edit Mode targets and temporarily mute active MASK modifiers
-            # so re-runs evaluate the full deformed vertex count before re-masking.
+            # Flush Edit Mode targets and mute active MASK modifiers so re-runs read the full vertex count.
             muted_masks = []
             bm_inner = bmesh.new()
             deformed_positions_used = False
@@ -1526,7 +1520,7 @@ try:
                 f"MCP_HideClipped_{targets[0].name}" if len(targets) == 1 else "MCP_HideClipped"
             )
             cleaned_group = mask_group_name.strip() if isinstance(mask_group_name, str) else ""
-            # Respect Blender's 63-byte UTF-8 name limit (leaving room for "MCP_Mask_" prefix).
+            # Blender caps names at 63 UTF-8 bytes; leave 9 bytes for the "MCP_Mask_" prefix.
             group_name = _bounded_name(cleaned_group or default_group, limit=54)
             vg = work_obj.vertex_groups.get(group_name)
             if vg is not None:

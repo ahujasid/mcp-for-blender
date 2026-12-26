@@ -1130,7 +1130,7 @@ def test_repair_mesh_copy_object_preserves_original_and_restores_edit_mode(monke
 
 
 # ---------------------------------------------------------------------------
-# 6. Regression tests from gstack /review pass 1
+# 6. Edit Mode, evaluated depsgraph, and deform-modifier edge cases
 # ---------------------------------------------------------------------------
 
 def test_diagnose_flushes_edit_mode_before_depsgraph_and_uses_evaluated_matrix(monkeypatch):
@@ -1416,7 +1416,7 @@ def test_server_rejects_non_finite_floats_and_blank_names(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 7. Regression tests from gstack /review pass 2
+# 7. Datablock guards, cleanup, and error recovery
 # ---------------------------------------------------------------------------
 
 def test_repair_mesh_mask_intersections_refuses_shared_and_library_mesh_data(monkeypatch):
@@ -1619,7 +1619,7 @@ def test_edit_mode_evaluated_uses_to_mesh_instead_of_empty_from_object(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# 7. Real-model regression & edge-case tests (ponytail suite)
+# 8. Split seams, negative scale, Unicode names, and boundary cases
 # ---------------------------------------------------------------------------
 
 def test_diagnose_self_intersections_skips_split_seam_and_keeps_coincident_duplicates(monkeypatch):

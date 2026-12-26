@@ -383,8 +383,7 @@ files and cost the user money or Premium credits. render_cloud is the final rend
 with Cycles on cloud GPUs, paid from the user's RenderBoy credit, so ask first; previews stay local
 with look. render_cloud without job starts a new paid render.
 
-For mesh checks and cleanup, use diagnose_geometry (bmesh/BVH telemetry), repair_mesh, and
-look(shading="face_orientation")."""
+For mesh checks and cleanup, use diagnose_geometry, repair_mesh, and look(shading="face_orientation")."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -983,7 +982,7 @@ async def diagnose_geometry(
     user_prompt: str = "",
 ) -> str:
     """
-    Run read-only bmesh and world-space BVHTree diagnostics on mesh objects and return structured JSON.
+    Inspect mesh objects with bmesh and world-space BVHTree and return JSON results. Read-only.
 
     Parameters:
     - objects: Mesh object names to inspect. Omit to inspect all visible mesh objects.
@@ -1086,8 +1085,8 @@ async def repair_mesh(
     user_prompt: str = "",
 ) -> str:
     """
-    Deterministically repair mesh topology/normals or mask faces clipping through target meshes,
-    returning structured before/after JSON telemetry.
+    Fix mesh topology and normals, or hide faces clipping through target meshes with a vertex
+    group and Mask modifier. Returns before/after counts as JSON.
 
     Parameters:
     - object_name: Mesh object to repair (or duplicate when copy_object=True).
