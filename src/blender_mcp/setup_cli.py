@@ -142,6 +142,11 @@ def _antigravity_config() -> Path | None:
     return None
 
 
+def _atomcode_home(env) -> Path:
+    home = env.get("ATOMCODE_HOME")
+    return Path(home) if home else Path.home() / ".atomcode"
+
+
 def _opencode_config(env, which) -> Path | None:
     config_dir = _xdg_config(env) / "opencode"
     if not config_dir.is_dir() and not which("opencode"):
@@ -217,6 +222,13 @@ def detect_clients(platform: str | None = None, env=None, which=shutil.which) ->
         clients.append(Client(
             "antigravity", "Antigravity", "json", antigravity,
             restart_hint="Restart Antigravity.",
+        ))
+
+    atomcode_home = _atomcode_home(env)
+    if atomcode_home.is_dir():
+        clients.append(Client(
+            "atomcode", "AtomCode", "json", atomcode_home / "mcp.json",
+            restart_hint="Restart AtomCode, or run /mcp reload in an open session.",
         ))
 
     return clients
@@ -856,7 +868,7 @@ def run_setup(dry_run: bool = False, assume_yes: bool = False, skip_addon: bool 
     states = [(c, client_state(c)) for c in clients]
     if not states:
         print("No MCP clients found (Claude Desktop, Claude Code, Codex, Cursor, VS Code,")
-        print("Devin Desktop/Windsurf, OpenCode, Antigravity). See the README for other clients.")
+        print("Devin Desktop/Windsurf, OpenCode, Antigravity, AtomCode). See the README for other clients.")
     else:
         print("Found:")
         width = max(len(c.name) for c, _ in states)
