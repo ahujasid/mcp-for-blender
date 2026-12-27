@@ -190,6 +190,20 @@ def test_claude_code_uses_user_scope():
     assert add == ["/bin/claude", "mcp", "add", "--scope", "user", "blender", "--", UVX, "mcp-for-blender"]
 
 
+def test_claude_code_setup_does_not_inherit_stdin(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    client = Client("claude-code", "Claude Code", "claude-code", cli_path="/bin/claude")
+
+    def fake_run(args, **kwargs):
+        if kwargs.get("stdin") != setup_cli.subprocess.DEVNULL:
+            return setup_cli.subprocess.CompletedProcess(args, 1, "", "EINVAL: invalid argument, kqueue")
+        return setup_cli.subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(setup_cli.subprocess, "run", fake_run)
+    result = setup_cli.configure_cli_client(client, UVX, ClientState(NEW))
+    assert result.ok, result.message
+
+
 def test_cli_clients_pick_a_free_name_beside_an_unrelated_blender(tmp_path):
     claude = Client("claude-code", "Claude Code", "claude-code", cli_path="/bin/claude")
     codex = Client("codex", "Codex", "codex", cli_path="/bin/codex")

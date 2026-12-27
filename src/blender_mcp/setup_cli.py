@@ -523,7 +523,11 @@ def codex_state(env=None) -> ClientState:
 
 def _run_cli(args: list[str]) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=60)
+        # These commands are non-interactive. Claude Code on macOS can crash
+        # when it inherits the /dev/tty input used by the installer.
+        proc = subprocess.run(
+            args, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60,
+        )
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
     output = (proc.stdout + proc.stderr).strip()
