@@ -589,6 +589,19 @@ env = { BLENDER_HOST = "localhost", BLENDER_PORT = "9876" }
 
 ---
 
+### Optional Linux desktop registration
+
+For a portable Blender archive on Linux, register its launcher and bundled
+`blender.svg` with the desktop using the executable's absolute path:
+
+```bash
+uvx mcp-for-blender register-desktop --blender /path/to/blender
+```
+
+This creates `applications/blender.desktop` under `XDG_DATA_HOME` (or
+`~/.local/share`). An existing, different entry is left untouched. Restart
+Blender if the desktop still associates its running window with the old entry.
+
 ## Installing the Blender Addon
 
 > `uvx mcp-for-blender setup` (see [Quickstart](#quickstart)) does all of this, including enabling the addon. The steps below are for doing it by hand.

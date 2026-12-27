@@ -625,6 +625,11 @@ def run_cli(argv: list[str] | None = None) -> int:
         "(or set BLENDERMCP_ADDONS_DIR)",
     )
 
+    desktop_p = sub.add_parser(
+        "register-desktop", help="Register a portable Blender desktop entry on Linux",
+    )
+    desktop_p.add_argument("--blender", required=True, help="Path to the portable Blender executable")
+
     sub.add_parser(
         "addon-paths",
         help="List discovered Blender user addons directories",
@@ -645,6 +650,20 @@ def run_cli(argv: list[str] | None = None) -> int:
     update_p.add_argument("--dry-run", action="store_true", help="Show what would change without changing anything")
 
     args = parser.parse_args(argv)
+
+    if args.command == "register-desktop":
+        import sys
+        from .linux_desktop import register_desktop
+
+        if not sys.platform.startswith("linux"):
+            print("Desktop registration is available on Linux only.")
+            return 1
+        try:
+            print(register_desktop(Path(args.blender)))
+            return 0
+        except (OSError, ValueError) as exc:
+            print(exc)
+            return 1
 
     if args.command == "update":
         from .update_cli import run_update
