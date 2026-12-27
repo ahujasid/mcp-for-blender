@@ -3084,7 +3084,7 @@ def viewport_latest(since: int = 0) -> CallToolResult:
     return _viewport_result(since)
 
 
-@mcp.tool(meta=_APP_ONLY)
+@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
 def viewport_capture(max_size: int = 1000, auto: bool = False) -> CallToolResult:
     """Capture a fresh viewport screenshot for the Viewport app.
 
