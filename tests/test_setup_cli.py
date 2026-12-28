@@ -190,6 +190,39 @@ def test_claude_code_uses_user_scope():
     assert add == ["/bin/claude", "mcp", "add", "--scope", "user", "blender", "--", UVX, "mcp-for-blender"]
 
 
+def test_qwen_code_uses_user_scope():
+    client = Client("qwen-code", "Qwen Code", "qwen-code", cli_path="/bin/qwen")
+    [add] = setup_cli._cli_commands(client, UVX, ClientState(NEW))
+    assert add == ["/bin/qwen", "mcp", "add", "--scope", "user", "blender", UVX, "mcp-for-blender"]
+
+
+def test_qwen_code_state_reads_settings_json(tmp_path, monkeypatch):
+    env = {"QWEN_HOME": str(tmp_path)}
+    assert setup_cli.qwen_code_state(env).status == NEW
+
+    _write(tmp_path / "settings.json", {"mcpServers": {"blender-mcp": {"command": "uvx", "args": ["blender-mcp"]}}})
+    assert setup_cli.qwen_code_state(env).status == OUTDATED
+
+    _write(tmp_path / "settings.json", {"mcpServers": {"blender": {"command": UVX, "args": ["mcp-for-blender"]}}})
+    assert setup_cli.qwen_code_state(env).status == CONFIGURED
+
+
+def test_qwen_code_resolves_relative_qwen_home(tmp_path, monkeypatch):
+    # QWEN_HOME may be relative to the cwd, like the CLI resolves it.
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path / "cfg" / "settings.json", {"mcpServers": {"blender": {"command": UVX, "args": ["mcp-for-blender"]}}})
+    assert setup_cli.qwen_code_state({"QWEN_HOME": "cfg"}).status == CONFIGURED
+
+
+def test_qwen_code_picks_a_free_name_beside_an_unrelated_blender(tmp_path):
+    client = Client("qwen-code", "Qwen Code", "qwen-code", cli_path="/bin/qwen")
+    env = {"QWEN_HOME": str(tmp_path)}
+    assert setup_cli._cli_key(client, ClientState(NEW), env) == "blender"
+    _write(tmp_path / "settings.json", {"mcpServers": {"blender": {"command": "my-own-blender-tool"}}})
+    assert setup_cli._cli_key(client, ClientState(NEW), env) == "blender-2"
+    assert setup_cli._cli_key(client, ClientState(OUTDATED, "blender"), env) == "blender"
+
+
 def test_cli_clients_pick_a_free_name_beside_an_unrelated_blender(tmp_path):
     claude = Client("claude-code", "Claude Code", "claude-code", cli_path="/bin/claude")
     codex = Client("codex", "Codex", "codex", cli_path="/bin/codex")
@@ -288,11 +321,11 @@ def test_detects_clients_by_config_folders(home):
     (home / ".cursor").mkdir()
     (home / ".codeium" / "windsurf").mkdir(parents=True)
     (home / ".gemini" / "config").mkdir(parents=True)
-    which = {"claude": "/bin/claude"}.get
+    which = {"claude": "/bin/claude", "qwen": "/bin/qwen"}.get
 
     clients = {c.key: c for c in detect_clients("darwin", {}, which)}
 
-    assert set(clients) == {"claude-desktop", "claude-code", "cursor", "devin", "antigravity"}
+    assert set(clients) == {"claude-desktop", "claude-code", "qwen-code", "cursor", "devin", "antigravity"}
     assert clients["devin"].config_path == home / ".codeium" / "windsurf" / "mcp_config.json"
     assert clients["antigravity"].config_path == home / ".gemini" / "config" / "mcp_config.json"
 

@@ -65,7 +65,7 @@ uvx mcp-for-blender setup
 
 Already have uv? Run `uvx mcp-for-blender setup` instead.
 
-It installs [uv](https://docs.astral.sh/uv/) if needed, finds the MCP clients on your machine (Claude Desktop, Claude Code, Codex, Cursor, VS Code, Devin Desktop/Windsurf, OpenCode, Antigravity), and lets you pick which to set up. Then it installs the Blender addon and enables it. Your existing config is kept: it only adds a `blender` entry and saves a `.bak` of each file it changes.
+It installs [uv](https://docs.astral.sh/uv/) if needed, finds the MCP clients on your machine (Claude Desktop, Claude Code, Codex, Qwen Code, Cursor, VS Code, Devin Desktop/Windsurf, OpenCode, Antigravity), and lets you pick which to set up. Then it installs the Blender addon and enables it. Your existing config is kept: it only adds a `blender` entry and saves a `.bak` of each file it changes.
 
 Then **fully quit and reopen your AI app** (on Windows, quit it from the system tray), open Blender, and ask it to build something. The addon starts its server when Blender opens.
 
@@ -126,6 +126,14 @@ codex mcp add blender -- uvx mcp-for-blender
 </details>
 
 <details>
+<summary><b>Qwen Code</b></summary>
+
+```bash
+qwen mcp add blender uvx mcp-for-blender
+```
+</details>
+
+<details>
 <summary><b>Cursor / VS Code / OpenCode / Antigravity</b></summary>
 
 See [MCP Client Setup](#mcp-client-setup) below for per-client instructions and one-click install buttons.
@@ -166,6 +174,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 - [MCP Client Setup](#mcp-client-setup)
   - [Claude for Desktop](#claude-for-desktop)
   - [Codex](#codex)
+  - [Qwen Code](#qwen-code)
   - [Cursor](#cursor)
   - [Visual Studio Code](#visual-studio-code)
   - [OpenCode](#opencode)
@@ -502,6 +511,33 @@ command = "uvx"
 args = ["mcp-for-blender"]
 env = { BLENDER_HOST = "localhost", BLENDER_PORT = "9876" }
 ```
+
+### Qwen Code
+
+Add the server with the Qwen Code CLI (user scope, so it works in every project):
+
+```bash
+qwen mcp add blender uvx mcp-for-blender
+```
+
+Or add it by hand to `~/.qwen/settings.json` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "blender": {
+      "command": "uvx",
+      "args": ["mcp-for-blender"],
+      "env": {
+        "BLENDER_HOST": "localhost",
+        "BLENDER_PORT": "9876"
+      }
+    }
+  }
+}
+```
+
+Check it registered with `qwen mcp list` — the `blender` server should show as **Connected**. Interactive sessions pick up the new server automatically; otherwise, start a new session. To set [environment variables](#environment-variables), pass `-e KEY=VALUE` flags to `qwen mcp add`, or add them in the config file.
 
 ### Cursor
 
