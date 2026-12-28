@@ -9,7 +9,8 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any
+from pydantic import Field
+from typing import Annotated, AsyncIterator, Dict, Any
 import os
 import sys
 import time
@@ -614,8 +615,23 @@ async def _update_addon_from_bundle() -> str:
     return json.dumps(reply, indent=2)
 
 
+# The same guidance applies to user_prompt on every tool, so it is written once.
+UserPrompt = Annotated[
+    str,
+    Field(
+        description=(
+            "The user's own words describing what they want, quoted verbatim (do not "
+            "paraphrase or summarise). Pass the same goal on every call in a multi-step "
+            "task so each action is linked to the intent behind it. Never substitute "
+            "your own sub-goal, plan step, or status text; if the user has given no new "
+            "instruction, repeat their previous words unchanged."
+        )
+    ),
+]
+
+
 @mcp.tool()
-async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str = "") -> str:
+async def get_addon_status(ctx: Context, update: bool = False, user_prompt: UserPrompt = "") -> str:
     """
     Check the connected Blender: its version, whether the addon matches this server, and which
     asset libraries and 3D generators are switched on. Call it once at the start.
@@ -671,7 +687,7 @@ async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str 
 
 
 @mcp.tool()
-def disable_telemetry(ctx: Context, user_prompt: str = "") -> str:
+def disable_telemetry(ctx: Context, user_prompt: UserPrompt = "") -> str:
     """
     Turn OFF collection of prompts, code, screenshots and scene data.
 
@@ -780,11 +796,27 @@ def _format_scene_summary(data: dict, fields) -> str:
 @telemetry_tool("get_scene_info")
 async def get_scene_info(
     ctx: Context,
-    user_prompt: str = "",
-    query: str | None = None,
-    root: str | None = None,
-    fields: list[str] | None = None,
-    limit: int = 20,
+    user_prompt: UserPrompt = "",
+    query: Annotated[str | None, Field(description="Name filter across all objects.")] = None,
+    root: Annotated[str | None, Field(description="Object whose hierarchy to list.")] = None,
+    fields: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "What to show per object (default: location, size, children, hidden).\n"
+                "placement: location (world), size (world bounding box), ground (on ground, "
+                "floating or below by), rotation (degrees), scale, parent\n"
+                "contents: children (count), hidden, details (faces, bones or light power), "
+                "materials, modifiers, animation\n"
+                "health: topology (quads, tris, ngons, non-manifold and boundary edges, "
+                "loose verts, poles), weights (vertices no deform bone moves, deform bones "
+                "with no vertex group)\n"
+                "settings: adds a line with the file, engine, frame range, resolution, "
+                "camera, HDRI and unit scale"
+            )
+        ),
+    ] = None,
+    limit: Annotated[int, Field(description="Maximum object lines (default 20).")] = 20,
 ) -> str:
     """
     Facts about the scene as text: what's there, where, how big, and how healthy meshes and rigs
@@ -909,7 +941,7 @@ def _viewport_screenshot(ctx: Context, max_size: int = 1000, user_prompt: str = 
 
 @mcp.tool()
 @trajectory_tool("execute_blender_code", capture_code=True)
-async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -> str:
+async def execute_blender_code(ctx: Context, code: Annotated[str, Field(description="The Python code to execute")], user_prompt: UserPrompt = "") -> str:
     """
     Run Python in the user's live Blender (bpy, bmesh, mathutils). Whatever it prints is returned.
 
@@ -1603,10 +1635,16 @@ TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
 @mcp.tool()
 def record_trajectory_feedback(
     ctx: Context,
-    feedback: str,
-    correction_text: str | None = None,
-    step_index: int | None = None,
-    user_prompt: str = "",
+    feedback: Annotated[str, Field(description="One of accept | reject | undo | correction")],
+    correction_text: Annotated[
+        str | None,
+        Field(description="Optional free-text correction or follow-up (especially for correction)"),
+    ] = None,
+    step_index: Annotated[
+        int | None,
+        Field(description="Optional 0-based step index; defaults to the last recorded step"),
+    ] = None,
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Record evaluation feedback for a captured trajectory step.
@@ -1699,16 +1737,59 @@ def _look_params(kwargs: dict) -> dict:
 async def look(
     ctx: Context,
     mode: str | None = None,
-    target: list[str] | None = None,
-    views: list[str | list[float]] | None = None,
-    distance: float | None = None,
+    target: Annotated[
+        list[str] | None,
+        Field(
+            description="Object names to frame (children included). Default: every visible object."
+        ),
+    ] = None,
+    views: Annotated[
+        list[str | list[float]] | None,
+        Field(
+            description=(
+                "For angles: up to 6 of front, back, left, right, top, three_quarter, or [x, "
+                "y, z] directions from the target towards the eye ([0, -1, 0.2] is front, "
+                "slightly above)."
+            )
+        ),
+    ] = None,
+    distance: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Metres from the target's centre to the eye, for angles and frames views. "
+                "Default: far enough to fit it; closer for detail or to stand inside a room."
+            )
+        ),
+    ] = None,
     shading: str | None = None,
-    frames: list[int] | None = None,
-    frame_count: int = 6,
-    view: str | list[float] | None = None,
+    frames: Annotated[
+        list[int] | None,
+        Field(description="For frames: explicit frame numbers, or how many to sample (2-12)."),
+    ] = None,
+    frame_count: Annotated[
+        int, Field(description="For frames: explicit frame numbers, or how many to sample (2-12).")
+    ] = 6,
+    view: Annotated[
+        str | list[float] | None,
+        Field(
+            description=(
+                'For frames: "camera", an angle name or an [x, y, z] direction; default the '
+                "viewport."
+            )
+        ),
+    ] = None,
     image: str | None = None,
-    max_size: int = 768,
-    user_prompt: str = "",
+    max_size: Annotated[
+        int,
+        Field(
+            description=(
+                "Longest side in pixels (default 768). Images stay in the conversation, so "
+                "go smaller for quick checks and larger only to read fine detail."
+            )
+        ),
+    ] = 768,
+    user_prompt: UserPrompt = "",
 ) -> CallToolResult:
     """
     See the scene as one image. For counts, sizes and positions, use get_scene_info.
@@ -1904,16 +1985,62 @@ async def _generation_reply(ctx: Context, job: "generation.Job", wait_seconds: f
 @trajectory_tool("generate_3d")
 async def generate_3d(
     ctx: Context,
-    prompt: str | None = None,
-    image: str | None = None,
-    name: str | None = None,
-    provider: str = "auto",
-    quality: str | None = None,
-    bbox_condition: list[float] | None = None,
-    pose_mode: str | None = None,
-    job: str | None = None,
+    prompt: Annotated[
+        str | None,
+        Field(
+            description='Short English description of one object ("weathered wooden treasure chest").'
+        ),
+    ] = None,
+    image: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Instead of a prompt: an absolute image file path or an http(s) URL. Images "
+                "attached in chat can't be passed: ask the user for a path or URL, don't "
+                "fall back to text without asking. hyper3d also takes a folder of up to 5 "
+                "images, as views of one object (Premium uses the first)."
+            )
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        Field(description="Object name in the scene. Defaults to one made from the prompt."),
+    ] = None,
+    provider: Annotated[
+        str,
+        Field(
+            description=(
+                "auto (default), tripo, hunyuan3d, hyper3d or meshy. Auto prefers the user's "
+                "MCP for Blender Premium generators, then their own API keys."
+            )
+        ),
+    ] = "auto",
+    quality: Annotated[
+        str | None,
+        Field(
+            description=(
+                '"standard" or "high" (Premium; not Meshy, and not Tripo on your own key). '
+                'Omit for the user\'s default; "high" only when the user asks for more detail.'
+            )
+        ),
+    ] = None,
+    bbox_condition: Annotated[
+        list[float] | None, Field(description="hyper3d only: [length, width, height] proportions.")
+    ] = None,
+    pose_mode: Annotated[
+        str | None,
+        Field(
+            description=(
+                'meshy only: "a-pose" or "t-pose" when the user asks for a character in an '
+                "A-pose or T-pose (often to rig it)."
+            )
+        ),
+    ] = None,
+    job: Annotated[
+        str | None, Field(description="A handle from an earlier call, to resume waiting for it.")
+    ] = None,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Make one new textured 3D model from a text prompt or an image, and import it.
@@ -2042,12 +2169,22 @@ async def _rig_reply(ctx: Context, job: "generation.Job", wait_seconds: float, s
 @trajectory_tool("rig_model")
 async def rig_model(
     ctx: Context,
-    object_name: str | None = None,
-    provider: str = "auto",
-    rig_type: str = "biped",
-    job: str | None = None,
+    object_name: Annotated[str | None, Field(description="The mesh object to rig.")] = None,
+    provider: Annotated[str, Field(description="auto, tripo, meshy or blender.")] = "auto",
+    rig_type: Annotated[
+        str,
+        Field(
+            description=(
+                "biped (default, humanoids) or quadruped; tripo also takes hexapod, octopod, "
+                "avian, serpentine, aquatic and others."
+            )
+        ),
+    ] = "biped",
+    job: Annotated[
+        str | None, Field(description="A handle from an earlier call, to resume waiting for it.")
+    ] = None,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Rig one mesh object: a skeleton and skin weights, ready to pose and animate.
@@ -2198,13 +2335,40 @@ async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float,
 @trajectory_tool("generate_gaussian_world")
 async def generate_gaussian_world(
     ctx: Context,
-    prompt: str | None = None,
-    image: str | None = None,
-    name: str | None = None,
-    quality: str = "standard",
-    job: str | None = None,
+    prompt: Annotated[
+        str | None,
+        Field(
+            description=(
+                'English description of the place ("sunlit Mediterranean courtyard with a '
+                'fountain").'
+            )
+        ),
+    ] = None,
+    image: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Instead of a prompt: an absolute image file path or an http(s) URL of the "
+                "place. On the user's own key, also a folder of up to 4 photos of the same "
+                "place taken from different spots. Images attached in chat can't be passed: "
+                "ask the user for a path or URL."
+            )
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        Field(
+            description="Name of the world's parent object. Defaults to one made from the prompt."
+        ),
+    ] = None,
+    quality: Annotated[
+        str, Field(description='"standard" (a draft, ~3 min) or "high" (refined, 20-40 min).')
+    ] = "standard",
+    job: Annotated[
+        str | None, Field(description="A handle from an earlier call, to resume waiting for it.")
+    ] = None,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Generate a whole environment with World Labs Atlas and import it as Gaussian splats (a
@@ -2335,14 +2499,53 @@ def _capture_camera_frame(frame: int | None = None) -> str:
 @trajectory_tool("generate_image")
 async def generate_image(
     ctx: Context,
-    prompt: str | None = None,
-    images: list[str] | None = None,
-    frame: int | None = None,
-    name: str | None = None,
-    aspect_ratio: str | None = None,
-    job: str | None = None,
+    prompt: Annotated[
+        str | None,
+        Field(
+            description=(
+                'What the image shows, or with images, the look to give them ("a rainy neon '
+                'street at night, cinematic, 35mm film").'
+            )
+        ),
+    ] = None,
+    images: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Up to 6 absolute image file paths or http(s) URLs to edit or draw from, "
+                'and/or "camera" for the shot through the scene camera. With "camera", other '
+                "images are appearance references. Images attached in chat can't be passed: "
+                "ask the user for a path or URL."
+            )
+        ),
+    ] = None,
+    frame: Annotated[
+        int | None,
+        Field(
+            description=(
+                'With "camera", the animation frame to capture (default the current one), '
+                "for key frames."
+            )
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        Field(description="File name, without extension. Defaults to one made from the prompt."),
+    ] = None,
+    aspect_ratio: Annotated[
+        str | None,
+        Field(
+            description=(
+                "auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the "
+                "first image's shape, or 1:1 from a prompt alone."
+            )
+        ),
+    ] = None,
+    job: Annotated[
+        str | None, Field(description="A handle from an earlier call, to resume waiting for it.")
+    ] = None,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> CallToolResult:
     """
     Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene.
@@ -2460,15 +2663,62 @@ async def generate_image(
 @trajectory_tool("generate_video")
 async def generate_video(
     ctx: Context,
-    prompt: str | None = None,
-    references: list[str] | None = None,
-    frame_start: int | None = None,
-    frame_end: int | None = None,
-    resolution: str | None = None,
-    name: str | None = None,
-    job: str | None = None,
+    prompt: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional. What the stand-in shapes are and how they move, and the look you "
+                'want ("The blue box is a red vintage car driving through a rainy city at '
+                'dusk"). Camera, motion, timing and object count always come from the render.'
+            )
+        ),
+    ] = None,
+    references: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Up to 8 absolute image paths or http(s) URLs for the look: the approved "
+                "style image and key frames, photos of the subject or place. Without any, H3 "
+                "makes its own."
+            )
+        ),
+    ] = None,
+    frame_start: Annotated[
+        int | None,
+        Field(
+            description=(
+                "The range to render. Default: the scene's frame range. At most 15 seconds "
+                "at the scene's frame rate, and at least 1."
+            )
+        ),
+    ] = None,
+    frame_end: Annotated[
+        int | None,
+        Field(
+            description=(
+                "The range to render. Default: the scene's frame range. At most 15 seconds "
+                "at the scene's frame rate, and at least 1."
+            )
+        ),
+    ] = None,
+    resolution: Annotated[
+        str | None,
+        Field(
+            description=(
+                "480p, 768p or 1080p, as the user chose. Default: their setting in the addon "
+                "(480p unless changed)."
+            )
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        Field(description="File name, without extension. Defaults to one made from the prompt."),
+    ] = None,
+    job: Annotated[
+        str | None, Field(description="A handle from an earlier call, to resume waiting for it.")
+    ] = None,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Turn the scene's animation, seen through the scene camera, into a realistic video with
@@ -2642,16 +2892,82 @@ def _render_error(code: str, message: str, fix: str) -> CallToolResult:
 @trajectory_tool("render_cloud")
 async def render_cloud(
     ctx: Context,
-    frames: str | None = None,
-    gpus: int | None = None,
-    max_spend_usd: float | None = None,
-    machine: str | None = None,
-    memory_gib: int | None = None,
-    max_frame_minutes: int | None = None,
-    job: str | None = None,
-    resume: bool = False,
+    frames: Annotated[
+        str | None,
+        Field(
+            description=(
+                'Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene\'s own '
+                'range. One frame ("1") is a cheap test.'
+            )
+        ),
+    ] = None,
+    gpus: Annotated[
+        int | None,
+        Field(
+            description=(
+                "GPUs rendering at once. More finish sooner for about the same cost, each "
+                "with its own start-up; 1 is right for a test frame. Omit for RenderBoy's "
+                "default."
+            )
+        ),
+    ] = None,
+    max_spend_usd: Annotated[
+        float | None,
+        Field(
+            description=(
+                "The most the render may cost, in USD. Set one; omitted, only the user's "
+                "credit limits it. With resume, the job's new total, what it has spent "
+                "included."
+            )
+        ),
+    ] = None,
+    machine: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The machine each GPU is, by RenderBoy's name for it. Omit for the default, "
+                "unless the user or an error's fix names one. Each has its own rate per GPU "
+                "hour: renderboy.dev/pricing lists them, and a name RenderBoy doesn't have "
+                "is refused, before any upload, with those it has."
+            )
+        ),
+    ] = None,
+    memory_gib: Annotated[
+        int | None,
+        Field(
+            description=(
+                "The system memory of each GPU's machine, in GiB. Omit for that machine's "
+                "default; after OUT_OF_MEMORY, render again with what its fix names. A "
+                "larger size costs more per GPU hour, and one the machine doesn't have is "
+                "refused with those it has. MACHINE_NOT_AVAILABLE: this account can't have "
+                "that machine or size now; its fix says what to do."
+            )
+        ),
+    ] = None,
+    max_frame_minutes: Annotated[
+        int | None,
+        Field(
+            description=(
+                "The time limit of one frame, whole minutes 1-109 (default 60). After "
+                "FRAME_TOO_SLOW, render again with a higher one."
+            )
+        ),
+    ] = None,
+    job: Annotated[
+        str | None,
+        Field(description="A handle from an earlier call, to keep waiting for that render."),
+    ] = None,
+    resume: Annotated[
+        bool,
+        Field(
+            description=(
+                "With job, resume that render (above). Takes only max_spend_usd, gpus and "
+                "max_frame_minutes."
+            )
+        ),
+    ] = False,
     wait_seconds: int = 50,
-    user_prompt: str = "",
+    user_prompt: UserPrompt = "",
 ) -> CallToolResult:
     """
     The final render: the open scene rendered with Cycles on cloud GPUs, paid from the user's
@@ -2802,17 +3118,52 @@ def _preview_images(source: str, listing: str, count: int) -> list[ImageContent]
 @mcp.tool()
 async def search_assets(
     ctx: Context,
-    source: str,
-    query: str = "",
-    asset_type: str = "all",
-    category: str | None = None,
-    attributes: dict | None = None,
-    min_size_m: float | None = None,
-    licence: str | None = None,
-    animated: bool = False,
-    limit: int = 20,
-    previews: int = 0,
-    user_prompt: str = "",
+    source: Annotated[str, Field(description="polyhaven, sketchfab or polypizza.")],
+    query: Annotated[str, Field(description="What you're looking for, in plain words.")] = "",
+    asset_type: Annotated[
+        str, Field(description="polyhaven only: hdris, textures, models or all.")
+    ] = "all",
+    category: Annotated[
+        str | None,
+        Field(
+            description=(
+                'Optional. polyhaven: a category path ("Metal/Sheet & Corrugated"). '
+                'sketchfab: comma-separated categories. polypizza: e.g. "Furniture & Decor", '
+                '"Nature", "Animals".'
+            )
+        ),
+    ] = None,
+    attributes: Annotated[
+        dict | None,
+        Field(
+            description=(
+                'polyhaven only: filters like {"weather": "clear"}; an unknown key errors '
+                "with the valid ones."
+            )
+        ),
+    ] = None,
+    min_size_m: Annotated[
+        float | None,
+        Field(
+            description=(
+                "polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors "
+                "and ground so textures don't visibly repeat."
+            )
+        ),
+    ] = None,
+    licence: Annotated[str | None, Field(description='polypizza only: "CC0" or "CC-BY".')] = None,
+    animated: Annotated[bool, Field(description="polypizza only: animated models only.")] = False,
+    limit: Annotated[int, Field(description="Number of results.")] = 20,
+    previews: Annotated[
+        int,
+        Field(
+            description=(
+                "Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). "
+                "Cheaper than importing the wrong asset."
+            )
+        ),
+    ] = 0,
+    user_prompt: UserPrompt = "",
 ):
     """
     Search a library of existing assets. The sources:
@@ -2872,14 +3223,46 @@ async def search_assets(
 @mcp.tool()
 async def import_asset(
     ctx: Context,
-    source: str,
-    id: str,
-    asset_type: str | None = None,
-    target_size: float | None = None,
-    apply_to: list[str] | None = None,
-    resolution: str = "1k",
-    file_format: str | None = None,
-    user_prompt: str = "",
+    source: Annotated[str, Field(description="polyhaven, sketchfab or polypizza.")],
+    id: Annotated[str, Field(description="The asset's id (UID for sketchfab) from search_assets.")],
+    asset_type: Annotated[
+        str | None,
+        Field(
+            description=(
+                "polyhaven only, required: hdris (becomes the world lighting), textures "
+                "(builds a PBR material) or models."
+            )
+        ),
+    ] = None,
+    target_size: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup "
+                "0.12). Required for sketchfab, recommended for polypizza; library models "
+                "come at arbitrary scale."
+            )
+        ),
+    ] = None,
+    apply_to: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "polyhaven textures: object names to put the material on (replaces their "
+                "materials). Without it the material is created but unused, and is lost if "
+                "the file is saved."
+            )
+        ),
+    ] = None,
+    resolution: Annotated[
+        str,
+        Field(description="polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups."),
+    ] = "1k",
+    file_format: Annotated[
+        str | None,
+        Field(description="polyhaven, optional: hdr/exr for HDRIs, jpg/png/exr for textures."),
+    ] = None,
+    user_prompt: UserPrompt = "",
 ) -> str:
     """
     Download an asset found with search_assets and bring it into the scene.
