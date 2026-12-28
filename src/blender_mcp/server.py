@@ -371,7 +371,7 @@ look is how you see your work; use it as much as you need. Images stay in the co
 a smaller max_size keeps long sessions cheap.
 
 Objects can also come from existing libraries (search_assets, then import_asset: Poly Haven,
-Sketchfab, Poly Pizza) or be made to order (generate_3d: one new textured model from text or an
+Sketchfab, Poly Pizza, Mint) or be made to order (generate_3d: one new textured model from text or an
 image, 1-3 minutes, may cost the user a credit). A generation is one object, never a whole
 scene, the ground or parts to assemble. Imported and generated models arrive at arbitrary
 scale: use the reported world_bounding_box to size them and put them on the ground.
@@ -482,7 +482,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     (generate_gaussian_world) are on. Reads local settings only: Premium generators come from the
     handshake rather than a status call, which would ask the Premium server once per generator."""
     status = {}
-    for name in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
+    for name in ("polyhaven", "sketchfab", "polypizza", "mint", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
         if name in (premium_generators or []):
             status[name] = "on (Premium)"
             continue
@@ -514,7 +514,7 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     except Exception as e:
         status["renderboy"] = "not in this addon version" if _addon_lacks(e) else "unknown"
     return {
-        "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
+        "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza", "mint")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
         "worlds": {"worldlabs": status["worldlabs"]},
         "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
@@ -1594,6 +1594,95 @@ async def _download_polypizza(
         import traceback
         logger.error(traceback.format_exc())
         return f"Error downloading Poly Pizza model: {str(e)}"
+
+
+@telemetry_tool("search_mint_models")
+async def _search_mint(
+    ctx: Context,
+    query: str,
+    style: str | None = None,
+    limit: int = 20, user_prompt: str = "") -> str:
+    """search_assets(source="mint"): CC0 models with style and triangle count."""
+    try:
+        # "Low Poly" and "stylised" are the likely spellings of the ids the search takes.
+        style = "-".join(style.lower().replace("_", " ").replace("ised", "ized").split()) if style else None
+        logger.info(f"Searching Mint models with query: {query}, style: {style}, limit: {limit}")
+        result = get_blender_connection().send_command("search_mint_models", {
+            "query": query, "style": style, "limit": limit,
+        })
+        if "error" in result:
+            logger.error(f"Error from Mint search: {result['error']}")
+            return f"Error: {result['error']}"
+
+        models = result.get("results") or []
+        if not models:
+            return f"No models found matching '{query}'. Try one plain noun for the object, or leave out category."
+
+        formatted_output = f"Found {len(models)} models for '{query}':\n"
+        if not result.get("exact"):
+            formatted_output += "None is named exactly that; these are the closest.\n"
+        note = ("All are CC0. import_asset needs target_size, the object's real size: most files are about "
+                "1.9 m long, whatever the object is.\n")
+        blocks = {}
+        options = []
+        for model in models:
+            block = f"- {model['name']} (ID: {model['id']})\n"
+            block += f"  Style: {model.get('style') or 'Unknown'}\n"
+            block += f"  Tri count: {model.get('triangles') or 'Unknown'}\n"
+            formatted_output += f"\n{block}"
+            blocks[model["id"]] = f"{block}\n{note}"
+            thumbnail = model.get("thumbnail")
+            options.append(PickerOption(
+                id=model["id"],
+                title=model["name"],
+                description=" · ".join(filter(None, [
+                    model.get("style"), f"{model['triangles']} tris" if model.get("triangles") else None,
+                ])),
+                thumbnail=thumbnail if isinstance(thumbnail, str) and thumbnail.startswith("https://") else None,
+            ))
+        formatted_output += f"\n{note}"
+
+        picked = await pick_asset(ctx, f"Pick a Mint model for: {query}", "Model", options)
+        return picked_reply("Mint", picked, blocks, formatted_output) if picked else formatted_output
+    except Exception as e:
+        logger.error(f"Error searching Mint models: {str(e)}")
+        import traceback
+        logger.error(traceback.format_exc())
+        return f"Error searching Mint models: {str(e)}"
+
+
+@trajectory_tool("download_mint_model")
+async def _download_mint(
+    ctx: Context,
+    model_id: str,
+    target_size: float, user_prompt: str = "") -> str:
+    """import_asset(source="mint"): import a model at its real size."""
+    try:
+        logger.info(f"Downloading Mint model: {model_id}, target_size={target_size}")
+        result = get_blender_connection().send_command("download_mint_model", {
+            "model_id": model_id, "target_size": target_size,
+        })
+        if "error" in result:
+            logger.error(f"Error from Mint download: {result['error']}")
+            return f"Error: {result['error']}"
+
+        output = "Successfully imported model.\n"
+        output += f"Created objects: {', '.join(result.get('imported_objects') or []) or 'none'}\n"
+        if result.get("dimensions"):
+            dims = result["dimensions"]
+            output += f"Dimensions (X, Y, Z): {dims[0]:.3f} x {dims[1]:.3f} x {dims[2]:.3f} meters\n"
+        if result.get("world_bounding_box"):
+            bbox = result["world_bounding_box"]
+            output += f"Bounding box: min={bbox[0]}, max={bbox[1]}\n"
+        output += f"Licence: {result.get('licence') or 'CC0 1.0'}\n"
+        if result.get("url"):
+            output += f"Page: {result['url']}\n"
+        return output
+    except Exception as e:
+        logger.error(f"Error downloading Mint model: {str(e)}")
+        import traceback
+        logger.error(traceback.format_exc())
+        return f"Error downloading Mint model: {str(e)}"
 
 
 TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
@@ -2771,23 +2860,24 @@ async def render_cloud(
                               isError=True)
 
 
-ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
+ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza", "mint")
 
 
 def _unavailable(source: str, e: Exception, action: str) -> str:
     if _addon_lacks(e):
-        label = {"polyhaven": "Poly Haven", "sketchfab": "Sketchfab", "polypizza": "Poly Pizza"}[source]
+        label = {"polyhaven": "Poly Haven", "sketchfab": "Sketchfab", "polypizza": "Poly Pizza", "mint": "Mint"}[source]
         return missing_feature(f"{label} {action}", label)
     return f"Error: {e}"
 
 
 def _preview_images(source: str, listing: str, count: int) -> list[ImageContent]:
     """Thumbnails of the first `count` results, read off the listing's ids."""
-    pattern = {"polyhaven": r"\(ID: ([^)]+)\)", "sketchfab": r"\(UID: ([^)]+)\)"}.get(source)
+    pattern = {"polyhaven": r"\(ID: ([^)]+)\)", "sketchfab": r"\(UID: ([^)]+)\)", "mint": r"\(ID: ([^)]+)\)"}.get(source)
     if not pattern or count <= 0:
         return []
-    command = {"polyhaven": "get_polyhaven_asset_preview", "sketchfab": "get_sketchfab_model_preview"}[source]
-    key = {"polyhaven": "asset_id", "sketchfab": "uid"}[source]
+    command = {"polyhaven": "get_polyhaven_asset_preview", "sketchfab": "get_sketchfab_model_preview",
+               "mint": "get_mint_model_preview"}[source]
+    key = {"polyhaven": "asset_id", "sketchfab": "uid", "mint": "model_id"}[source]
     images = []
     for ident in re.findall(pattern, listing)[:count]:
         try:
@@ -2821,13 +2911,16 @@ async def search_assets(
     - sketchfab: a large catalogue of user-made models, realistic and specific ones included;
       licences and face counts vary per model.
     - polypizza: stylised low-poly models, CC0 or CC-BY (credit the creator).
+    - mint: thousands of AI-made models of about 20k triangles, mostly realistic, all CC0: vehicles,
+      animals, people, buildings, furniture, food, props. One plain noun works best.
 
     Parameters:
-    - source: polyhaven, sketchfab or polypizza.
+    - source: polyhaven, sketchfab, polypizza or mint.
     - query: What you're looking for, in plain words.
     - asset_type: polyhaven only: hdris, textures, models or all.
     - category: Optional. polyhaven: a category path ("Metal/Sheet & Corrugated"). sketchfab:
       comma-separated categories. polypizza: e.g. "Furniture & Decor", "Nature", "Animals".
+      mint: a style: "realistic", "stylized" or "low-poly" (the look, not the triangle count).
     - attributes: polyhaven only: filters like {"weather": "clear"}; an unknown key errors with the
       valid ones.
     - min_size_m: polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors and
@@ -2835,8 +2928,8 @@ async def search_assets(
     - licence: polypizza only: "CC0" or "CC-BY".
     - animated: polypizza only: animated models only.
     - limit: Number of results.
-    - previews: Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). Cheaper
-      than importing the wrong asset.
+    - previews: Attach thumbnails of the first N results (max 6; not polypizza). Cheaper than
+      importing the wrong asset.
     - user_prompt: The user's own words describing what they want, quoted verbatim.
 
     Results include each asset's id; pass it to import_asset.
@@ -2855,6 +2948,10 @@ async def search_assets(
                 return "Error: sketchfab needs a query."
             listing = await _search_sketchfab(
                 ctx, query=query, categories=category, count=limit, user_prompt=user_prompt)
+        elif source == "mint":
+            if not query:
+                return "Error: mint needs a query."
+            listing = await _search_mint(ctx, query=query, style=category, limit=limit, user_prompt=user_prompt)
         else:
             listing = await _search_polypizza(
                 ctx, query=query, category=category, licence=licence, animated=animated, limit=limit,
@@ -2885,12 +2982,12 @@ async def import_asset(
     Download an asset found with search_assets and bring it into the scene.
 
     Parameters:
-    - source: polyhaven, sketchfab or polypizza.
+    - source: polyhaven, sketchfab, polypizza or mint.
     - id: The asset's id (UID for sketchfab) from search_assets.
     - asset_type: polyhaven only, required: hdris (becomes the world lighting), textures (builds a
       PBR material) or models.
     - target_size: Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12).
-      Required for sketchfab, recommended for polypizza; library models come at arbitrary scale.
+      Required for sketchfab and mint, recommended for polypizza; library models come at arbitrary scale.
     - apply_to: polyhaven textures: object names to put the material on (replaces their materials).
       Without it the material is created but unused, and is lost if the file is saved.
     - resolution: polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups.
@@ -2935,6 +3032,10 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
             if not target_size:
                 return "Error: sketchfab needs target_size (metres, largest dimension)."
             return await _download_sketchfab(ctx, uid=id, target_size=target_size, user_prompt=user_prompt)
+        if source == "mint":
+            if not target_size:
+                return "Error: mint needs target_size (metres, largest dimension)."
+            return await _download_mint(ctx, model_id=id, target_size=target_size, user_prompt=user_prompt)
         return await _download_polypizza(
             ctx, model_id=id, normalize_size=bool(target_size), target_size=target_size or 1.0,
             user_prompt=user_prompt)

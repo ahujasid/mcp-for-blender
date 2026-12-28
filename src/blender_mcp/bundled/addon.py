@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 23
+ADDON_PROTOCOL_VERSION = 24
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -1063,6 +1063,49 @@ def _polyhaven_tag(datablocks, asset_id, resolution=None, authors=None, dimensio
 #endregion
 
 
+#region Mint constants and helpers
+
+MINT_LIBRARY = "https://mint.gg/free-3d-models"
+
+# Versioned, so Mint can tell which integration its traffic is coming from.
+MINT_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+
+# (connect, read), as for Poly Haven: a dead connection must not hang Blender.
+MINT_TIMEOUT = (10, 60)
+
+# What the search accepts; anything beyond answers 400.
+MINT_QUERY_MAX = 80
+MINT_SEARCH_MAX_LIMIT = 24
+MINT_STYLES = ("realistic", "stylized", "low-poly")
+
+# Where the library keeps the CC0 models it carries from Poly Haven, Kenney, Quaternius and the
+# Smithsonian. Those are left out of the search: they are not Mint's, and the answer doesn't say
+# whose they are.
+MINT_IMPORTS_PATH = "/library-imports/"
+
+
+def _mint_valid_id(model_id):
+    """Mint ids are the last part of a model's page address: [a-z0-9-].
+
+    They arrive from the AI and end up in a URL and a file name, so they are
+    checked here rather than escaped in each place.
+    """
+    return isinstance(model_id, str) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
+
+
+def _mint_summarize_model(model):
+    """Trim a search result down to the fields worth sending back over MCP."""
+    return {
+        "id": str(model.get("pageUrl") or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1],
+        "name": model.get("name"),
+        "style": model.get("style"),
+        "triangles": model.get("triangles"),
+        "thumbnail": model.get("previewImageUrl"),
+    }
+
+#endregion
+
+
 #region Manual edit capture
 # Records what the human does in Blender while an MCP session is live.
 
@@ -1880,6 +1923,7 @@ class BlenderMCPServer:
             "get_hyper3d_status": self.get_hyper3d_status,
             "get_sketchfab_status": self.get_sketchfab_status,
             "get_polypizza_status": self.get_polypizza_status,
+            "get_mint_status": self.get_mint_status,
             "get_hunyuan3d_status": self.get_hunyuan3d_status,
             "get_tripo_status": self.get_tripo_status,
             "get_meshy_status": self.get_meshy_status,
@@ -1935,6 +1979,15 @@ class BlenderMCPServer:
                 "download_polypizza_model": self.download_polypizza_model,
             }
             handlers.update(polypizza_handlers)
+
+        # Add Mint handlers only if enabled
+        if addon_setting("use_mint", False):
+            mint_handlers = {
+                "search_mint_models": self.search_mint_models,
+                "get_mint_model_preview": self.get_mint_model_preview,
+                "download_mint_model": self.download_mint_model,
+            }
+            handlers.update(mint_handlers)
 
         # Add Hunyuan3d handlers only if enabled
         if addon_setting("use_hunyuan3d", False):
@@ -5017,6 +5070,153 @@ class BlenderMCPServer:
             return {"error": f"Invalid JSON response from Poly Pizza API: {str(e)}"}
         except Exception as e:
             import traceback
+            traceback.print_exc()
+            return {"error": f"Failed to download model: {str(e)}"}
+        finally:
+            if temp_dir:
+                with suppress(Exception):
+                    shutil.rmtree(temp_dir)
+    #endregion
+
+    #region Mint
+    # Picture addresses of the last search, by model id.
+    mint_thumbnails = {}
+
+    def get_mint_status(self):
+        """Get the current status of Mint integration"""
+        return {"enabled": bool(addon_setting("use_mint", False))}
+
+    def search_mint_models(self, query, style=None, limit=20):
+        """Search Mint's own free CC0 models by keyword
+
+        Parameters:
+        - query: What the object is, in one or a few plain words
+        - style: Optional: realistic, stylized or low-poly
+        - limit: Maximum number of results to return (the search answers with 24 at most)
+        """
+        try:
+            words = " ".join(str(query or "").split())[:MINT_QUERY_MAX].strip()
+            if not words:
+                return {"error": "Mint needs a search keyword"}
+            if style and style not in MINT_STYLES:
+                return {"error": f"category must be one of Mint's styles: {', '.join(MINT_STYLES)}"}
+
+            params = {"q": words, "limit": MINT_SEARCH_MAX_LIMIT}
+            if style:
+                params["style"] = style
+            response = requests.get(f"{MINT_LIBRARY}/search.json", headers=MINT_HEADERS,
+                                    params=params, timeout=MINT_TIMEOUT)
+            if response.status_code == 429:
+                return {"error": "Mint's limit of searches per minute is reached. Try again in a minute."}
+            if response.status_code != 200:
+                return {"error": f"Mint search failed with status code {response.status_code}"}
+
+            data = response.json()
+            models = data.get("models") if isinstance(data, dict) else None
+            if not isinstance(models, list):
+                return {"error": "Unexpected response format from Mint"}
+            own = [_mint_summarize_model(m) for m in models
+                   if isinstance(m, dict) and MINT_IMPORTS_PATH not in str(m.get("glbUrl"))]
+            results = own[:max(1, int(limit))]
+            self.mint_thumbnails = {m["id"]: m["thumbnail"] for m in results}
+            # When not exact, no model is named for the query and these are the closest ones.
+            return {"results": results, "exact": data.get("match") == "named"}
+        except requests.exceptions.Timeout:
+            return {"error": "Request timed out. Check your internet connection."}
+        except Exception as e:
+            traceback.print_exc()
+            return {"error": f"Failed to search Mint: {str(e)}"}
+
+    def get_mint_model_preview(self, model_id):
+        """Fetch the picture of a model of the last search, so it can be looked at before downloading."""
+        try:
+            url = self.mint_thumbnails.get(model_id)
+            if not url:
+                return {"error": f"No preview of {model_id!r}: it wasn't in the last search"}
+            response = requests.get(url, headers=MINT_HEADERS, timeout=MINT_TIMEOUT)
+            if response.status_code != 200:
+                return {"error": f"Failed to fetch the preview: HTTP {response.status_code}"}
+            return {"image_data": base64.b64encode(response.content).decode("ascii"), "format": "webp"}
+        except Exception as e:
+            traceback.print_exc()
+            return {"error": f"Failed to get model preview: {str(e)}"}
+
+    def download_mint_model(self, model_id, target_size):
+        """Download a Mint model by its ID and import it
+
+        Parameters:
+        - model_id: The model's ID (from search_mint_models)
+        - target_size: Size in Blender units (meters) of the largest dimension. Required, because
+          most files are about 1.9 m long, whatever the object is.
+        """
+        temp_dir = None
+        try:
+            if not _mint_valid_id(model_id):
+                return {"error": f"Invalid Mint model id: {model_id!r}. Use an ID from the search results."}
+            size = float(target_size)
+            if not 0 < size < float("inf"):
+                return {"error": "target_size must be a size in metres above 0"}
+
+            # This address redirects programs to the model's GLB: one file, textures included.
+            response = requests.get(f"{MINT_LIBRARY}/download/{model_id}", headers=MINT_HEADERS, timeout=MINT_TIMEOUT)
+            if response.status_code == 404:
+                return {"error": f"No Mint model has the ID '{model_id}'"}
+            if response.status_code != 200:
+                return {"error": f"Mint model download failed with status code {response.status_code}"}
+            # For an ID that doesn't exist it sends the closest model, and says so in a header.
+            closest = response.history[0].headers.get("X-Mint-Model") if response.history else None
+            if closest and closest != model_id:
+                return {"error": f"No Mint model has the ID '{model_id}'. The closest is '{closest}'."}
+            if (response.content or b"")[:4] != b"glTF":
+                return {"error": "Mint returned a file that is not a valid GLB (missing glTF magic bytes)"}
+
+            temp_dir = tempfile.mkdtemp(prefix="blendermcp_mint_")
+            glb_path = os.path.join(temp_dir, f"{model_id}.glb")
+            with open(glb_path, "wb") as f:
+                f.write(response.content)
+
+            before = set(bpy.data.objects)
+            bpy.ops.import_scene.gltf(filepath=glb_path)
+            # For a rig the importer also makes bone display shapes, kept out of the scene.
+            imported = [obj for obj in bpy.data.objects if obj not in before
+                        and not any(c.name.startswith("glTF_not_exported") for c in obj.users_collection)]
+            if len(imported) == 1:
+                # Nearly every file calls its one object "Mesh".
+                imported[0].name = model_id
+                with suppress(Exception):
+                    imported[0].data.name = model_id
+            bpy.context.view_layer.update()
+            bounds = _world_bounds(imported)
+            if bounds is None:
+                return {"error": f"Mint model '{model_id}' has no mesh"}
+
+            # Scaled about the world origin, so a model of several roots keeps its shape.
+            low, high = bounds
+            longest = max(high[axis] - low[axis] for axis in range(3))
+            scale = size / longest if longest > 0 else 1.0
+            url = f"{MINT_LIBRARY}/{model_id}"
+            for obj in imported:
+                if obj.parent is None:
+                    obj.location = [value * scale for value in obj.location]
+                    obj.scale = [value * scale for value in obj.scale]
+                    # Saved into the .blend, so whoever opens it later can find the model's page.
+                    obj["mint_id"] = model_id
+                    obj["mint_url"] = url
+                    obj["mint_licence"] = "CC0 1.0"
+            bpy.context.view_layer.update()
+            low, high = _world_bounds(imported)
+
+            return {
+                "success": True,
+                "imported_objects": [obj.name for obj in imported],
+                "url": url,
+                "licence": "CC0 1.0",
+                "world_bounding_box": [list(low), list(high)],
+                "dimensions": [round(high[axis] - low[axis], 4) for axis in range(3)],
+            }
+        except requests.exceptions.Timeout:
+            return {"error": "Request timed out. Check your internet connection and try again."}
+        except Exception as e:
             traceback.print_exc()
             return {"error": f"Failed to download model: {str(e)}"}
         finally:
@@ -10469,6 +10669,11 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Enable Poly Pizza asset integration",
         default=False
     )
+    use_mint: bpy.props.BoolProperty(
+        name="Use Mint",
+        description="Enable Mint asset integration (free CC0 models, no API key)",
+        default=False
+    )
     # Set once the sidebar settings of an older version's scenes were copied
     # here, so a later file can't overwrite what the user has chosen since.
     settings_migrated: bpy.props.BoolProperty(
@@ -10624,6 +10829,14 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         if sub:
             col = sub.column(align=True)
             col.prop(prefs, "polypizza_api_key", text="API Key")
+
+        sub = self._integration_header(
+            layout, prefs, "use_mint", "Mint", 'MESH_CUBE')
+        if sub:
+            col = sub.column(align=True)
+            col.label(text="Free CC0 models, no API key")
+            col.operator("wm.url_open", text="mint.gg", icon='URL').url = (
+                MINT_LIBRARY + "?utm_source=mcp-for-blender")
 
         # AI model generation
         layout.separator()

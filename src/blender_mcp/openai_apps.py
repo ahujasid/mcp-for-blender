@@ -241,6 +241,7 @@ SCENE_CHANGING_COMMANDS = frozenset({
     "download_polyhaven_asset",
     "download_sketchfab_model",
     "download_polypizza_model",
+    "download_mint_model",
     "import_generated_asset",
     "import_generated_asset_hunyuan",
     "import_generated_asset_tripo",
