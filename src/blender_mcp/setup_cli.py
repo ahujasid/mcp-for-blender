@@ -29,6 +29,7 @@ except ModuleNotFoundError:  # Python 3.10
 
 from .addon_manager import (
     blender_config_base,
+    blender_store_config_bases,
     find_existing_addon_installs,
     install_addon,
 )
@@ -762,6 +763,9 @@ def setup_addon(dry_run: bool) -> AddonOutcome:
     executables = find_blender_executables()
     newest = newest_blender(executables) if executables else None
     base = blender_config_base()
+    if newest and "windowsapps" in newest[0].lower():
+        # A Store Blender is started through its alias in WindowsApps, and reads its own folder.
+        base = next(iter(blender_store_config_bases()), base)
 
     addons_dir = None
     if newest and base and not os.environ.get("BLENDERMCP_ADDONS_DIR"):

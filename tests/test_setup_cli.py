@@ -342,6 +342,19 @@ def test_safe_to_save_prefs_protects_settings_migration(tmp_path):
     assert safe_to_save_prefs(tmp_path, (4, 3))
 
 
+def test_setup_installs_into_the_folder_a_store_blender_reads(tmp_path, monkeypatch):
+    store = tmp_path / "Packages" / "BlenderFoundation.Blender_x" / "LocalCache" / "Roaming" / "Blender"
+    alias = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\blender.exe"
+    monkeypatch.delenv("BLENDERMCP_ADDONS_DIR", raising=False)
+    monkeypatch.setattr(setup_cli, "find_blender_executables", lambda: [alias])
+    monkeypatch.setattr(setup_cli, "newest_blender", lambda executables: (alias, (5, 3)))
+    monkeypatch.setattr(setup_cli, "blender_config_base", lambda: tmp_path / "Roaming" / "Blender")
+    monkeypatch.setattr(setup_cli, "blender_store_config_bases", lambda: [store])
+
+    outcome = setup_cli.setup_addon(dry_run=True)
+    assert str(store / "5.3" / "scripts" / "addons") in outcome.lines[0]
+
+
 def test_parse_selection():
     assert _parse_selection("", 3) == [0, 1, 2]
     assert _parse_selection("n", 3) == []
