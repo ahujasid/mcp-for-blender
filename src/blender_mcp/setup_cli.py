@@ -6,8 +6,8 @@ absolute path (GUI apps don't inherit the terminal's PATH, hence `spawn uvx
 ENOENT`), installs the addon, and enables it by running Blender headless.
 
 Config files are merged, never replaced: other servers are kept and a .bak of
-the previous file is written beside it. Claude Code and Codex are configured
-through their own CLIs, which own those files.
+the previous file is written beside it. Coding agents whose CLI manages its own
+config are configured through that CLI.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ UNREADABLE = "unreadable"  # config exists but isn't valid JSON: don't touch
 class Client:
     key: str
     name: str
-    # json: we edit `config_path` ourselves; claude-code / codex: their CLI does
+    # json: we edit `config_path` ourselves; coding agents: their CLI does
     kind: str
     config_path: Path | None = None
     # mcpServers | vscode | opencode
@@ -182,6 +182,14 @@ def detect_clients(platform: str | None = None, env=None, which=shutil.which) ->
         clients.append(Client(
             "codex", "Codex", "codex", cli_path=codex_cli,
             restart_hint="Restart Codex (CLI, desktop app and IDE extension share this setting).",
+        ))
+
+    qwen_cli = which("qwen")
+    if qwen_cli:
+        clients.append(Client(
+            "qwen-code", "Qwen Code", "qwen-code", cli_path=qwen_cli,
+            restart_hint="Interactive sessions pick up the new server automatically; "
+                         "start a new session for anything else.",
         ))
 
     if (Path.home() / ".cursor").is_dir():
@@ -419,13 +427,37 @@ def configure_json_client(client: Client, uvx: str, state: ClientState) -> Clien
 
 
 # ---------------------------------------------------------------------------
-# Claude Code and Codex (configured through their CLIs)
+# Coding agents (configured through their own CLIs)
 # ---------------------------------------------------------------------------
 
 
 def _claude_json_path(env) -> Path:
     config_dir = env.get("CLAUDE_CONFIG_DIR")
     return Path(config_dir) / ".claude.json" if config_dir else Path.home() / ".claude.json"
+
+
+def _qwen_settings_path(env) -> Path:
+    # QWEN_HOME relocates the global config dir (~/.qwen by default); see
+    # https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/settings.md
+    config_dir = env.get("QWEN_HOME")
+    if config_dir:
+        path = Path(config_dir).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        return path / "settings.json"
+    return Path.home() / ".qwen" / "settings.json"
+
+
+def qwen_code_state(env=None) -> ClientState:
+    """User-scope servers live in mcpServers of ~/.qwen/settings.json."""
+    env = os.environ if env is None else env
+    try:
+        config, _ = read_json_config(_qwen_settings_path(env))
+    except (ConfigError, OSError):
+        # A missing settings.json just means nothing is configured yet.
+        return ClientState(NEW)
+    servers = config.get("mcpServers")
+    return servers_state(servers if isinstance(servers, dict) else {})
 
 
 def claude_code_state(env=None) -> ClientState:
@@ -531,11 +563,15 @@ def _run_cli(args: list[str]) -> tuple[bool, str]:
 
 
 def _cli_server_names(client: Client, env=None) -> dict:
-    """The servers Claude Code or Codex already has at user scope, by name."""
+    """The servers a coding agent already has at user scope, by name."""
     env = os.environ if env is None else env
     try:
         if client.kind == "claude-code":
             config, _ = read_json_config(_claude_json_path(env))
+            servers = config.get("mcpServers")
+            return servers if isinstance(servers, dict) else {}
+        if client.kind == "qwen-code":
+            config, _ = read_json_config(_qwen_settings_path(env))
             servers = config.get("mcpServers")
             return servers if isinstance(servers, dict) else {}
         return _codex_mcp_sections((_codex_home(env) / "config.toml").read_text(encoding="utf-8"))
@@ -559,6 +595,10 @@ def _cli_commands(client: Client, uvx: str, state: ClientState, key: str | None 
         if state.status == OUTDATED:
             commands.append([client.cli_path, "mcp", "remove", "--scope", "user", key])
         commands.append([client.cli_path, "mcp", "add", "--scope", "user", key, "--", uvx, PACKAGE])
+    elif client.kind == "qwen-code":
+        if state.status == OUTDATED:
+            commands.append([client.cli_path, "mcp", "remove", key])
+        commands.append([client.cli_path, "mcp", "add", "--scope", "user", key, uvx, PACKAGE])
     else:
         if state.status == OUTDATED:
             commands.append([client.cli_path, "mcp", "remove", key])
@@ -575,13 +615,20 @@ def configure_cli_client(client: Client, uvx: str, state: ClientState) -> Client
             shown = " ".join(Path(command[0]).name if i == 0 else a for i, a in enumerate(command))
             return ClientResult(client, False, f"`{shown}` failed: {output or 'no output'}")
     verb = "Updated" if state.status == OUTDATED else "Added"
-    where = "user scope, all projects" if client.kind == "claude-code" else "~/.codex/config.toml"
+    if client.kind == "claude-code":
+        where = "user scope, all projects"
+    elif client.kind == "qwen-code":
+        where = f"{_qwen_settings_path(os.environ)}"
+    else:
+        where = "~/.codex/config.toml"
     return ClientResult(client, True, f'{verb} "{key}" ({where})', key=key)
 
 
 def client_state(client: Client) -> ClientState:
     if client.kind == "claude-code":
         return claude_code_state()
+    if client.kind == "qwen-code":
+        return qwen_code_state()
     if client.kind == "codex":
         return codex_state()
     return json_client_state(client)
@@ -855,8 +902,8 @@ def run_setup(dry_run: bool = False, assume_yes: bool = False, skip_addon: bool 
     clients = detect_clients()
     states = [(c, client_state(c)) for c in clients]
     if not states:
-        print("No MCP clients found (Claude Desktop, Claude Code, Codex, Cursor, VS Code,")
-        print("Devin Desktop/Windsurf, OpenCode, Antigravity). See the README for other clients.")
+        print("No MCP clients found (Claude Desktop, Claude Code, Codex, Qwen Code, Cursor,")
+        print("VS Code, Devin Desktop/Windsurf, OpenCode, Antigravity). See the README for other clients.")
     else:
         print("Found:")
         width = max(len(c.name) for c, _ in states)
