@@ -87,6 +87,8 @@ MESHY_MODEL_NUMBERS = {"meshy-7.5": 0, "meshy-6": 1, "meshy-7.1": 2, "meshy-t3-p
 MESHY_TEXTURE_MODEL = "meshy-7"
 MESHY_KEY_URL = ("https://www.meshy.ai/developers/keys"
                  "?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon")
+# Meshy Pricing as issued by Impact. Keep key management and API calls direct.
+MESHY_PLANS_URL = "https://meshy.sjv.io/c/8461251/4091475/54581"
 MESHY_PROMPT_MAX = 800
 MESHY_POSES = ("a-pose", "t-pose")
 MESHY_IMAGE_MAX_BYTES = 20 * 1024 * 1024
@@ -10190,6 +10192,20 @@ FAL_VIDEO_RESOLUTION_ITEMS = [(res, res, f"{res}; through Premium, {credits} cre
                               for res, credits in PREMIUM_VIDEO_CREDITS.items()]
 
 
+def draw_meshy_key(layout, prefs, label):
+    if prefs.meshy_api_key or os.getenv("BLENDERMCP_MESHY_API_KEY"):
+        layout.prop(prefs, "meshy_api_key", text=label)
+        layout.operator("wm.url_open", text="Manage Meshy API keys", icon='KEYINGSET').url = MESHY_KEY_URL
+        return
+
+    col = layout.column(align=True)
+    col.label(text="Already have an API key?")
+    col.prop(prefs, "meshy_api_key", text=label)
+    col = layout.column(align=True)
+    col.label(text="New to Meshy? Choose a paid plan.")
+    col.operator("wm.url_open", text="Get Meshy API key", icon='URL').url = MESHY_PLANS_URL
+
+
 # Blender Addon Preferences
 class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
@@ -10542,8 +10558,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             endpoints = tripo_endpoints(context, self)
             col.operator("wm.url_open", text="Get Tripo API Key", icon='URL').url = endpoints["keys"]
             col.separator()
-            col.prop(self, "meshy_api_key", text="Meshy API Key")
-            col.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
+            draw_meshy_key(col, self, "Meshy API Key")
             col.separator()
             col.prop(self, "worldlabs_api_key", text="World Labs Atlas API Key")
             col.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
@@ -10687,8 +10702,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         elif sub:
             col = sub.column(align=True)
             col.prop(prefs, "meshy_model", text="Model")
-            col.prop(prefs, "meshy_api_key", text="API Key")
-            sub.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
+            draw_meshy_key(sub, prefs, "API Key")
 
         # Gaussian worlds
         layout.separator()

@@ -3,6 +3,7 @@ import base64
 import importlib.util
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -117,6 +118,51 @@ def _capture_posts(addon, reply=None, status_code=200):
 
     addon.requests.post = post
     return posts
+
+
+@pytest.mark.parametrize("surface", ["sidebar", "preferences"])
+@pytest.mark.parametrize("mode", ["new", "saved", "environment", "premium"])
+def test_meshy_setup_links(monkeypatch, surface, mode):
+    addon, bpy, prefs = _load_addon(
+        monkeypatch, use_meshy=True, meshy_api_key=KEY if mode == "saved" else "",
+        generation_source="PREMIUM" if mode == "premium" else "BYOK",
+        premium_instance_id="", allow_remote_connections=False, telemetry_consent=False,
+    )
+    if mode == "environment":
+        monkeypatch.setenv("BLENDERMCP_MESHY_API_KEY", KEY)
+
+    layout = Mock()
+    layout.box.return_value = layout.row.return_value = layout.column.return_value = layout
+    buttons = []
+
+    def operator(name, **kwargs):
+        button = types.SimpleNamespace(url=None, text=kwargs.get("text"))
+        buttons.append(button)
+        return button
+
+    layout.operator.side_effect = operator
+    if surface == "sidebar":
+        bpy.context.region = None
+        bpy.context.preferences.system = types.SimpleNamespace(ui_scale=1)
+        bpy.context.scene.blendermcp_server_running = False
+        panel = addon.BLENDERMCP_PT_Panel()
+        panel.layout = layout
+        panel.draw(bpy.context)
+    else:
+        prefs.layout = layout
+        addon.BLENDERMCP_AddonPreferences.draw(prefs, bpy.context)
+
+    links = [(b.text, b.url) for b in buttons if b.url and "meshy" in b.url]
+    fields = [c for c in layout.prop.call_args_list if c.args[1] == "meshy_api_key"]
+    assert len(fields) == (0 if mode == "premium" else 1)
+    labels = [c.kwargs["text"] for c in layout.label.call_args_list]
+    assert ("Already have an API key?" in labels) == (mode == "new")
+    if mode == "new":
+        assert links == [("Get Meshy API key", "https://meshy.sjv.io/c/8461251/4091475/54581")]
+    elif mode == "premium":
+        assert links == []
+    else:
+        assert links == [("Manage Meshy API keys", addon.MESHY_KEY_URL)]
 
 
 # ------------------------------------------------------------------ status

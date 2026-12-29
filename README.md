@@ -707,9 +707,13 @@ For a [tripo3d.com](https://www.tripo3d.com/) (China) account, set **Tripo Domai
 sized to real-world height with the origin at the bottom, so models arrive standing on the ground at a plausible size.
 It runs through [Premium](#premium) with no key, or on your own Meshy API key.
 Through Premium, Meshy uses its latest model and each model counts as one standard generation.
-Your own API key needs a paid Meshy plan:
-[get a Meshy API key](https://www.meshy.ai/developers/keys?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon).
-Tick **Meshy** under **AI Model Generation** in the sidebar, choose a **Model**, and paste the key.
+
+On the free MCP for Blender plan, tick **Meshy** under **AI Model Generation** in the sidebar and choose a **Model**.
+If you already have a Meshy API key, paste it into **API Key**.
+If you need a subscription, **Get Meshy API key** opens Meshy's paid plans.
+Once subscribed, [create your API key](https://www.meshy.ai/developers/keys?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon)
+and paste it into the sidebar.
+
 The models are Meshy 7.5 (the default, with the finest detail), Meshy 7.1, Meshy 6, and Meshy T3 Preview,
 which makes a clean low-poly mesh of mostly quads. The add-on imports T3 Preview models as FBX files, which keep the quads;
 GLB files split each quad into two triangles. If Blender's FBX importer add-on is turned off, it imports the GLB.
