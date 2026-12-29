@@ -497,7 +497,9 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
             reply = blender.send_command("get_media_status")
             reply = reply if isinstance(reply, dict) else {}
             for name in generation.MEDIA_PROVIDERS:
-                media.setdefault(name, "on" if (reply.get(name) or {}).get("enabled") else "off")
+                entry = reply.get(name) or {}
+                on = "on (Kling AI)" if entry.get("provider") == "kling" else "on"
+                media.setdefault(name, on if entry.get("enabled") else "off")
         except Exception as e:
             for name in generation.MEDIA_PROVIDERS:
                 media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
@@ -2345,7 +2347,8 @@ async def generate_image(
     user_prompt: str = "",
 ) -> CallToolResult:
     """
-    Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene.
+    Generate one image (Nano Banana via fal/Premium, or Kling AI when configured) and save it as a
+    PNG file. Nothing is added to the scene.
 
     Only when the user asks for an image: concept art, a reference to model from, a picture for a
     texture or backdrop, or a finished-looking still of their shot. images=["camera"] takes the
@@ -2488,6 +2491,12 @@ async def generate_video(
     4. Ask which resolution: 480p, 768p or 1080p (there's no 720p), with the costs below.
     Then call it with the approved style image and key frames in references.
 
+    When get_addon_status shows video "on (Kling AI)", it works differently: Kling animates from a
+    start still to an end still, in a 5 s clip (10 s for ranges over 7.5 s), billed to the user's
+    Kling account. It doesn't follow the camera move or the layout, so tell the user that. Pass
+    references=[<approved start key frame>, <approved end key frame>], no style image: only the
+    first two are used. Without references it uses the camera's view at frame_start and frame_end.
+
     A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about
     $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium credits (480p 135,
     768p 180, 1080p 290). It takes several minutes: waits up to
@@ -2511,6 +2520,7 @@ async def generate_video(
     - user_prompt: The user's own words describing what they want, quoted verbatim.
     """
     render = {}
+    captured_frames: list[str] = []
 
     def describe(saved: dict) -> str:
         model = saved.get("model") or "H3 Max"
@@ -2546,42 +2556,62 @@ async def generate_video(
         if not status.get("enabled"):
             return "Error: " + " ".join(str(status.get("message") or "Video generation is off.").split())
         note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
-
-        render = _run_script(blender_scripts.CONTROL_VIDEO, {
-            "frame_start": frame_start, "frame_end": frame_end,
-            "max_seconds": generation.VIDEO_MAX_SECONDS, "long_side": 854,
-            "directory": os.path.join(tempfile.gettempdir(), f"mcp_control_{os.getpid()}"),
-        })
-        if render.get("error"):
-            return f"Error: {render['error']}"
         job_name = name or (generation.default_name(prompt) if prompt else "Video")
-        key = generation.request_key("video", prompt, json.dumps([_file_digest(render["path"]), references]),
-                                     resolution, None)
+        if status.get("provider") == "kling":
+            # Kling animates from a start frame to an end frame, so it gets
+            # those two stills, not the layout render.
+            clip = _run_script(blender_scripts.KEYFRAME_RANGE, {"frame_start": frame_start, "frame_end": frame_end})
+            if clip.get("error"):
+                return f"Error: {clip['error']}"
+            frames = references[:2]
+            if not frames:
+                for frame in dict.fromkeys((clip["frame_start"], clip["frame_end"])):
+                    captured_frames.append(_capture_camera_frame(frame))
+                frames = list(captured_frames)
+            duration = "10" if clip["seconds"] > 7.5 else "5"
+            digests = [_file_digest(f) if os.path.isfile(f) else f for f in frames]
+            key = generation.request_key("video", prompt, json.dumps(["kling", digests, duration]), resolution, None)
+            params = {"prompt": prompt or None, "images": frames, "resolution": resolution, "duration": duration}
+        else:
+            render = _run_script(blender_scripts.CONTROL_VIDEO, {
+                "frame_start": frame_start, "frame_end": frame_end,
+                "max_seconds": generation.VIDEO_MAX_SECONDS, "long_side": 854,
+                "directory": os.path.join(tempfile.gettempdir(), f"mcp_control_{os.getpid()}"),
+            })
+            if render.get("error"):
+                return f"Error: {render['error']}"
+            key = generation.request_key("video", prompt, json.dumps([_file_digest(render["path"]), references]),
+                                         resolution, None)
+            params = {"prompt": prompt or None, "video": render["path"], "images": references,
+                      "resolution": resolution}
         pending = _pending_generations()
         started = pending.find(key)
         if started:
             note = (" This request was already generating from an earlier call, so it resumed that "
                     "generation instead of starting a new one." + note)
         else:
-            started = generation.submit_media(_generation_send, "video", job_name, {
-                "prompt": prompt or None,
-                "video": render["path"],
-                "images": references,
-                "resolution": resolution,
-            })
+            started = generation.submit_media(_generation_send, "video", job_name, params)
             pending.add(key, started)
         job_name = started.name
         remaining = wait_seconds - (time.monotonic() - call_start)
         reply = await _media_reply(ctx, started, remaining, describe, note)
-        if reply.startswith("Still generating"):
+        if reply.startswith("Still generating") and render:
             reply = (f"Rendered frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) through "
                      f"'{render['camera']}' and sent them to the video generator. " + reply)
+        elif reply.startswith("Still generating") and captured_frames:
+            reply = (f"Sent the view through '{clip['camera']}' at frames "
+                     f"{' and '.join(str(f) for f in dict.fromkeys((clip['frame_start'], clip['frame_end'])))} "
+                     "to Kling AI. " + reply)
         return reply
     except generation.GenerationError as e:
         return f"Error: {e}"
     except Exception as e:
         logger.error(f"Error generating video: {e}")
         return f"Error generating video: {e}"
+    finally:
+        for path in captured_frames:
+            with contextlib.suppress(OSError):
+                os.remove(path)
 
 
 def _renderboy_send(command: str, params: dict):

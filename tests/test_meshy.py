@@ -127,6 +127,8 @@ def test_meshy_setup_links(monkeypatch, surface, mode):
         monkeypatch, use_meshy=True, meshy_api_key=KEY if mode == "saved" else "",
         generation_source="PREMIUM" if mode == "premium" else "BYOK",
         premium_instance_id="", allow_remote_connections=False, telemetry_consent=False,
+        media_tab="image", use_fal_image=False, use_fal_video=False,
+        kling_domain="ai", kling_oauth_access_token="", kling_api_key="", show_kling_api_key=False,
     )
     if mode == "environment":
         monkeypatch.setenv("BLENDERMCP_MESHY_API_KEY", KEY)
