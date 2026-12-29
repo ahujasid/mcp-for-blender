@@ -1,5 +1,6 @@
 # blender_mcp_server.py
 from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp.exceptions import ToolError
 import argparse
 import asyncio
 import socket
@@ -924,7 +925,7 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
             validate_code(code)
         except SandboxViolation as exc:
             logger.warning(f"Safe mode rejected script: {exc}")
-            return (
+            raise ToolError(
                 f"Rejected by safe mode - {exc}\n\n"
                 f"{SAFE_MODE_ENV} is enabled: scripts may only import bpy, bmesh, "
                 "mathutils, and pure-python stdlib modules. No eval/exec/open, no "
@@ -933,7 +934,7 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
                 "datablocks. Blender operators for rendering, saving, and "
                 "import/export ARE allowed. Rewrite the script within these limits; "
                 "only the user can disable safe mode."
-            )
+            ) from exc
     try:
         # Get the global connection
         blender = get_blender_connection()
