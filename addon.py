@@ -3889,7 +3889,7 @@ class BlenderMCPServer:
                 "message": """PolyHaven integration is currently disabled. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             2. Check the 'Use assets from Poly Haven' checkbox
-                            3. Restart the connection to Claude"""
+                            3. Click Disconnect, then Connect to MCP server"""
         }
 
     #region Hyper3D
@@ -3907,7 +3907,7 @@ class BlenderMCPServer:
                                 1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                                 2. Keep the 'Use Hyper3D Rodin 3D model generation' checkbox checked
                                 3. Choose the right plaform and fill in the API Key
-                                4. Restart the connection to Claude"""
+                                4. Click Disconnect, then Connect to MCP server"""
                 }
             mode = addon_setting("hyper3d_mode", "MAIN_SITE")
             message = f"Hyper3D Rodin integration is enabled and ready to use. Mode: {mode}. " + \
@@ -3922,7 +3922,7 @@ class BlenderMCPServer:
                 "message": """Hyper3D Rodin integration is currently disabled. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             2. Check the 'Use Hyper3D Rodin 3D model generation' checkbox
-                            3. Restart the connection to Claude"""
+                            3. Click Disconnect, then Connect to MCP server"""
             }
 
     def create_rodin_job(self, *args, **kwargs):
@@ -4320,7 +4320,7 @@ class BlenderMCPServer:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             2. Keep the 'Use Sketchfab' checkbox checked
                             3. Enter your Sketchfab API Key
-                            4. Restart the connection to Claude"""
+                            4. Click Disconnect, then Connect to MCP server"""
             }
         else:
             return {
@@ -4329,7 +4329,7 @@ class BlenderMCPServer:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             2. Check the 'Use assets from Sketchfab' checkbox
                             3. Enter your Sketchfab API Key
-                            4. Restart the connection to Claude"""
+                            4. Click Disconnect, then Connect to MCP server"""
             }
 
     def search_sketchfab_models(self, query, categories=None, count=20, downloadable=True):
@@ -4723,7 +4723,7 @@ class BlenderMCPServer:
                             2. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             3. Keep the 'Use Poly Pizza' checkbox checked
                             4. Enter your Poly Pizza API Key
-                            5. Restart the connection to Claude"""
+                            5. Click Disconnect, then Connect to MCP server"""
             }
         else:
             return {
@@ -4733,7 +4733,7 @@ class BlenderMCPServer:
                             2. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                             3. Check the 'Use assets from Poly Pizza' checkbox
                             4. Enter your Poly Pizza API Key
-                            5. Restart the connection to Claude"""
+                            5. Click Disconnect, then Connect to MCP server"""
             }
 
     def search_polypizza_models(self, query=None, category=None, licence=None,
@@ -5048,7 +5048,7 @@ class BlenderMCPServer:
                                 1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                                 2. Keep the 'Use Tencent Hunyuan 3D model generation' checkbox checked
                                 3. Choose the right platform and fill in the SecretId and SecretKey
-                                4. Restart the connection to Claude"""
+                                4. Click Disconnect, then Connect to MCP server"""
                         }
                 case "LOCAL_API":
                     if not api_url:
@@ -5059,7 +5059,7 @@ class BlenderMCPServer:
                                 1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                                 2. Keep the 'Use Tencent Hunyuan 3D model generation' checkbox checked
                                 3. Choose the right platform and fill in the API URL
-                                4. Restart the connection to Claude"""
+                                4. Click Disconnect, then Connect to MCP server"""
                         }
                 case _:
                     return {
@@ -5076,7 +5076,7 @@ class BlenderMCPServer:
             "message": """Hunyuan3D integration is currently disabled. To enable it:
                         1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
                         2. Check the 'Use Tencent Hunyuan 3D model generation' checkbox
-                        3. Restart the connection to Claude"""
+                        3. Click Disconnect, then Connect to MCP server"""
         }
     
     @staticmethod
