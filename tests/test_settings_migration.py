@@ -38,7 +38,7 @@ def _fresh_prefs(prefs):
     prefs.hunyuan3d_num_inference_steps = 20
     prefs.hunyuan3d_octree_resolution = 256
     prefs.hunyuan3d_texture = False
-    prefs.tripo_model = "v3.1-20260211"
+    prefs.tripo_model = "v3.5-20261108"
     prefs.meshy_model = "meshy-7.5"
     prefs.fal_image_model = "nano-banana-pro"
     prefs.fal_video_resolution = "480p"
@@ -139,10 +139,12 @@ def test_a_file_without_old_settings_leaves_the_migration_for_a_later_one(blende
 def test_enum_settings_stored_as_numbers_map_to_identifiers(blender):
     # Without the property registered, Blender hands back an enum's number.
     _migrate(blender, _Scene({
+        "blendermcp_tripo_model": 1,          # TRIPO_MODEL_NUMBERS: P2-20260801
         "blendermcp_meshy_model": 1,          # MESHY_MODEL_NUMBERS: meshy-6
         "blendermcp_hyper3d_mode": 1,         # second item: FAL_AI
         "blendermcp_fal_video_resolution": 2,
     }))
+    assert blender.prefs.tripo_model == "P2-20260801"
     assert blender.prefs.meshy_model == "meshy-6"
     assert blender.prefs.hyper3d_mode == "FAL_AI"
     assert blender.prefs.fal_video_resolution == "1080p"

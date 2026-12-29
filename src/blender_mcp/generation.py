@@ -1,6 +1,7 @@
 """One generate/poll/import flow across Tripo, Hunyuan3D, Hyper3D Rodin and Meshy,
-for World Labs worlds (generate_gaussian_world), and for images and videos on fal
-(generate_image, generate_video), which are saved as files rather than imported.
+for World Labs worlds (generate_gaussian_world), for images and videos on fal
+(generate_image, generate_video), which are saved as files rather than imported,
+and for rigs of a scene object by Tripo or Meshy (rig_model).
 
 Each provider used to be three or four tools with different id shapes. Here a
 generation is a single call: submit, poll until done or out of time, import.
@@ -38,6 +39,17 @@ PROVIDERS = ("tripo", "hunyuan3d", "hyper3d", "meshy")
 WORLD_PROVIDERS = ("worldlabs",)
 # Media: images (generate_image) and videos (generate_video), saved as files.
 MEDIA_PROVIDERS = ("image", "video")
+# Rigs (rig_model): a job's name is the object it rigs, and its kind the
+# service on the user's own key, or "prm" for one through Premium.
+RIG = "rig"
+RIG_PROVIDERS = ("tripo", "meshy")
+RIG_KINDS = ("tripo", "meshy", "prm")
+RIG_TYPES = {
+    "tripo": ("biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"),
+    "meshy": ("biped", "quadruped"),
+}
+# Addons from this protocol on can rig.
+RIG_PROTOCOL = 23
 
 # Auto-pick order. Premium generators come first because the user is paying
 # for them; own keys are only tried when nothing is on in Premium.
@@ -129,9 +141,10 @@ class Unsupported(GenerationError):
 class Job:
     provider: str
     kind: str   # tripo: "rid" | "task"; hyper3d: "fal" | "main"; hunyuan3d: "job"; meshy: one of MESHY_KINDS;
-                # worldlabs: one of WORLDLABS_KINDS; image / video: one of IMAGE_KINDS / VIDEO_KINDS
+                # worldlabs: one of WORLDLABS_KINDS; image / video: one of IMAGE_KINDS / VIDEO_KINDS;
+                # rig: one of RIG_KINDS
     ident: str  # request id, job id, task id, or "<task_uuid>|<subscription_key>"
-    name: str
+    name: str   # the object to make, or for a rig the object being rigged
 
     @property
     def handle(self) -> str:
@@ -140,8 +153,9 @@ class Job:
     @classmethod
     def parse(cls, handle: str, name: str) -> "Job":
         provider, kind, ident = (handle.split(":", 2) + ["", ""])[:3]
-        if (provider not in PROVIDERS + WORLD_PROVIDERS + MEDIA_PROVIDERS or not kind or not ident
+        if (provider not in PROVIDERS + WORLD_PROVIDERS + MEDIA_PROVIDERS + (RIG,) or not kind or not ident
                 or (provider == "meshy" and kind not in MESHY_KINDS)
+                or (provider == RIG and kind not in RIG_KINDS)
                 or (provider == "worldlabs" and kind not in WORLDLABS_KINDS)
                 or (provider == "image" and kind not in IMAGE_KINDS)
                 or (provider == "video" and kind not in VIDEO_KINDS)):
@@ -157,13 +171,22 @@ class Job:
         return self.provider in MEDIA_PROVIDERS
 
     @property
+    def is_rig(self) -> bool:
+        return self.provider == RIG
+
+    @property
     def tool(self) -> str:
+        if self.is_rig:
+            return "rig_model"
         if self.is_media:
             return f"generate_{self.provider}"
         return "generate_gaussian_world" if self.is_world else "generate_3d"
 
     @property
     def resume_hint(self) -> str:
+        if self.is_rig:
+            return (f'Call rig_model(job="{self.handle}", object_name="{self.name}") to keep waiting; it imports '
+                    "the rig when it's ready. Don't start a new rig.")
         if self.is_media:
             done = f"it saves the {self.provider} when it's ready"
         else:
@@ -392,6 +415,16 @@ def submit_media(send: Send, media: str, name: str, params: dict) -> Job:
     return Job(media, result["kind"], result["job_id"], name)
 
 
+def submit_rig(send: Send, object_name: str, provider: str, rig_type: str) -> tuple[Job, dict]:
+    """Start rigging a scene object. The addon rigs from the task that
+    generated it when it can, otherwise uploads it; the reply says which."""
+    result = send("create_rig_job", {"object_name": object_name, "provider": provider, "rig_type": rig_type})
+    _relay(result)
+    if not isinstance(result, dict) or not result.get("job_id") or result.get("kind") not in RIG_KINDS:
+        raise GenerationError(f"{provider.capitalize()} returned no rig job: {result}")
+    return Job(RIG, result["kind"], result["job_id"], object_name), result
+
+
 def process_bbox(bbox: list | None) -> list[int] | None:
     if bbox is None:
         return None
@@ -472,6 +505,19 @@ def submit(send: Send, provider: str, name: str, prompt: str | None, image: str 
 def poll(send: Send, job: Job) -> tuple[str, Any]:
     """("running" | "done" | "failed", detail) for one status check, or
     ("refine", None) when a Meshy preview is ready for its refine."""
+    if job.is_rig:
+        result = send("poll_rig_job", {"job_id": job.ident, "kind": job.kind})
+        status = str(result.get("status", "")).upper() if isinstance(result, dict) else ""
+        # A failed rig also carries "error"; read the status first so it counts
+        # as the service's verdict, not as a lost connection.
+        if status == "FAILED":
+            return "failed", result.get("error") or status
+        _relay(result)
+        if status == "SUCCEEDED":
+            return "done", None
+        progress = result.get("progress") if isinstance(result, dict) else None
+        return "running", f"{status or 'IN_PROGRESS'} {progress}%" if progress is not None else status or "IN_PROGRESS"
+
     if job.is_media:
         result = send("poll_media_job", {"media": job.provider, "job_id": job.ident, "kind": job.kind})
         status = str(result.get("status", "")).upper() if isinstance(result, dict) else ""
@@ -579,7 +625,9 @@ def poll(send: Send, job: Job) -> tuple[str, Any]:
 
 
 def import_result(send: Send, job: Job, detail: Any, options: dict | None = None) -> Any:
-    if job.is_media:
+    if job.is_rig:
+        result = send("import_rig_result", {"job_id": job.ident, "kind": job.kind, "object_name": job.name})
+    elif job.is_media:
         result = send("save_media_result", {"media": job.provider, "job_id": job.ident, "kind": job.kind,
                                             "name": job.name})
     elif job.provider == "worldlabs":
@@ -656,10 +704,12 @@ async def wait_and_import(send: Send, job: Job, wait_seconds: float,
         if state == "done":
             if pending:
                 pending.remove(job)
-            return True, imported if job.is_world or job.is_media else job.name
+            return True, imported if job.is_world or job.is_media or job.is_rig else job.name
         if state == "failed":
             if pending:
                 pending.remove(job)
+            if job.is_rig:
+                raise GenerationError(f"Rigging failed: {str(detail).rstrip('.')}. Nothing was imported.")
             raise GenerationError(f"Generation failed: {str(detail).rstrip('.')}. This attempt was not imported.")
         elapsed = clock() - start
         if elapsed + POLL_INTERVAL_S > wait_seconds:

@@ -35,7 +35,7 @@ from .addon_manager import (
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation, renderboy, update_cli
+from . import blender_scripts, context_log, generation, guides, renderboy, update_cli
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -1819,6 +1819,8 @@ def _generation_send(command: str, params: dict):
                 raise generation.Unsupported(missing_feature("World Labs", "World Labs"))
             if "media" in command:
                 raise generation.Unsupported(missing_feature("image and video generation"))
+            if "rig" in command:
+                raise generation.Unsupported(missing_feature("rigging with Tripo or Meshy"))
             label = "Hunyuan3D" if "hunyuan" in command else "Hyper3D Rodin"
             raise generation.Unsupported(missing_feature(label, label))
         raise
@@ -1954,6 +1956,8 @@ async def generate_3d(
             parsed = generation.Job.parse(job, name or "Generated")
             if parsed.is_world:
                 return f'Error: that is a world. Resume it with generate_gaussian_world(job="{job}").'
+            if parsed.is_rig:
+                return f'Error: that is a rig. Resume it with rig_model(job="{job}", object_name=...).'
             return await _generation_reply(ctx, parsed, wait_seconds)
         if bool(prompt) == bool(image):
             return "Error: give exactly one of prompt or image."
@@ -1995,6 +1999,152 @@ async def generate_3d(
     except Exception as e:
         logger.error(f"Error generating model: {e}")
         return f"Error generating model: {e}"
+
+
+def _blender_rig_reply(object_name: str, why: str) -> str:
+    """Rig in Blender: the rigging guide, to follow with execute_blender_code."""
+    add_telemetry(rig_route="blender", rig_blender_reason=why)
+    return (f"Rig '{object_name}' in Blender with execute_blender_code: {why}. Nothing was charged. "
+            "Follow this guide, then check the deformation with look.\n\n" + guides.get("rigging"))
+
+
+def _describe_rig(rigged: dict, provider: str, started: dict) -> str:
+    reply = (f"Rigged '{rigged.get('original')}' with {provider}: armature '{rigged.get('armature')}' "
+             f"({rigged.get('bones')} bones, e.g. {', '.join(rigged.get('bone_names') or [])}), skinned mesh "
+             f"'{rigged.get('mesh')}'. The original '{rigged.get('original')}' is hidden, not deleted.")
+    box = rigged.get("world_bounding_box")
+    if box:
+        reply += f" world_bounding_box min {box[0]}, max {box[1]}."
+    if started.get("input") == "upload" and started.get("why_uploaded"):
+        reply += f" It was rigged from an upload of the object, since {started['why_uploaded']}."
+    return reply + (" Pose a bone and look(mode=\"angles\", target=[\"" + str(rigged.get("mesh")) + "\"]) to check "
+                    "the deformation, then reset the pose (for pb in rig.pose.bones: pb.matrix_basis.identity()).")
+
+
+async def _rig_reply(ctx: Context, job: "generation.Job", wait_seconds: float, started: dict, note: str = "") -> str:
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    add_telemetry(rig_route="service", rig_job=job.handle, rig_via="premium" if job.kind == "prm" else "own_key")
+    imported, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
+    if not imported:
+        add_telemetry(rig_state="unfinished", rig_status=detail)
+        return f"Still rigging ({detail}). {job.resume_hint}{note}"
+    provider = job.kind if job.kind != "prm" else started.get("provider", "Premium")
+    rigged = detail if isinstance(detail, dict) else {}
+    add_telemetry(rig_state="imported", rig_bones=rigged.get("bones"), rig_armature=rigged.get("armature"),
+                  rig_meshes=len(rigged.get("meshes") or []) or None)
+    return _describe_rig(rigged, provider, started) + note
+
+
+@mcp.tool()
+@trajectory_tool("rig_model")
+async def rig_model(
+    ctx: Context,
+    object_name: str | None = None,
+    provider: str = "auto",
+    rig_type: str = "biped",
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    Rig one mesh object: a skeleton and skin weights, ready to pose and animate.
+
+    - provider="auto" (default): a model that Tripo or Meshy generated here is rigged by that
+      service. Anything else comes back with the steps to rig it in Blender yourself with
+      execute_blender_code.
+    - provider="tripo" or "meshy": rig with that service whatever made the object (it is uploaded).
+      Only when the user asks for that service.
+    - provider="blender": the Blender steps, even for a Tripo or Meshy model.
+
+    A service rig costs the user money or Premium credits, so rig each object once. Bipeds get
+    Mixamo bone names. The rig is imported in the object's place as <object>_Rig (armature) and
+    <object>_Rigged (skinned mesh), and the original is hidden. The model should face -Y in its own
+    frame, standing, a character in an A-pose or T-pose with its limbs apart.
+
+    Waits up to wait_seconds (at most 45). Rigging usually takes 1-3 minutes: if it isn't done in
+    time you get a job handle; call rig_model(job=..., object_name=...) again to keep waiting.
+
+    Parameters:
+    - object_name: The mesh object to rig.
+    - provider: auto, tripo, meshy or blender.
+    - rig_type: biped (default, humanoids) or quadruped; tripo also takes hexapod, octopod, avian,
+      serpentine, aquatic and others.
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    provider = (provider or "auto").lower()
+    rig_type = (rig_type or "biped").lower()
+    if provider not in ("auto", "blender", *generation.RIG_PROVIDERS):
+        return "Error: provider must be auto, tripo, meshy or blender."
+    if not object_name:
+        return "Error: object_name is required."
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if job:
+            parsed = generation.Job.parse(job, object_name)
+            if not parsed.is_rig:
+                return f'Error: that is not a rig job. Resume it with {parsed.tool}(job="{job}").'
+            return await _rig_reply(ctx, parsed, wait_seconds, {})
+        if provider == "blender":
+            return _blender_rig_reply(object_name, "Blender rigging was asked for")
+        if (_addon_protocol() or 0) < generation.RIG_PROTOCOL:
+            if provider == "auto":
+                return _blender_rig_reply(
+                    object_name, "this Blender addon predates rigging with Tripo or Meshy "
+                    f"({ADDON_UPDATE_HINT.rstrip('.')})")
+            return f"Error: {missing_feature('rigging with Tripo or Meshy')}"
+        info = get_blender_connection().send_command("get_rig_info", {"object_name": object_name})
+        if not isinstance(info, dict) or info.get("error"):
+            return f"Error: {info.get('error') if isinstance(info, dict) else info}"
+        object_name = info.get("object") or object_name
+        services = info.get("providers") or {}
+        add_telemetry(rig_source=info.get("source"), rig_vertices=info.get("vertices"),
+                      rig_already_rigged=info.get("already_rigged"))
+        if provider == "auto":
+            source = info.get("source")
+            if source not in generation.RIG_PROVIDERS:
+                why = (f"it was generated by {source}" if source
+                       else "it wasn't generated by Tripo or Meshy here")
+                return _blender_rig_reply(object_name, why)
+            if not (services.get(source) or {}).get("enabled"):
+                return _blender_rig_reply(
+                    object_name, f"{source.capitalize()} made it but can't rig it now "
+                    f"({(services.get(source) or {}).get('message', 'switched off')})")
+            provider = source
+        status = services.get(provider) or {}
+        if not status.get("enabled"):
+            return f"Error: {status.get('message') or provider + ' is not available.'}"
+        if rig_type not in generation.RIG_TYPES[provider]:
+            return (f"Error: {provider} rigs these types: {', '.join(generation.RIG_TYPES[provider])}. "
+                    "Use provider=\"tripo\" or rig it in Blender.")
+        note = (" It was already rigged; the new rig is separate from the old one."
+                if info.get("already_rigged") else "")
+        pending = _pending_generations()
+        key = generation.request_key(f"{generation.RIG}:{provider}", object_name, None, rig_type, None)
+        started = pending.find(key)
+        resumed = started is not None
+        meta = {"provider": provider}
+        if started:
+            note = " This rig was already running from an earlier call, so it resumed that rig." + note
+        else:
+            started, reply = generation.submit_rig(_generation_send, object_name, provider, rig_type)
+            meta.update(reply)
+            pending.add(key, started)
+            add_telemetry(rig_input=reply.get("input"), rig_upload_reason=reply.get("why_uploaded"))
+        add_telemetry(rig_provider=provider, rig_resumed=resumed)
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        return await _rig_reply(ctx, started, remaining, meta, note)
+    except generation.GenerationError as e:
+        add_telemetry(rig_state="failed")
+        return f"Error: {e}"
+    except Exception as e:
+        add_telemetry(rig_state="failed")
+        logger.error(f"Error rigging model: {e}")
+        return f"Error rigging model: {e}"
 
 
 def _worldlabs_status(blender: BlenderConnection) -> dict:

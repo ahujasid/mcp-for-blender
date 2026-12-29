@@ -95,6 +95,7 @@ def _extract_tool_params(kwargs: dict, capture_code: bool) -> dict:
         'images', 'aspect_ratio', 'references', 'frame_start', 'frame_end',  # generate_image / generate_video
         'mode', 'target', 'views', 'shading',  # look
         'frames', 'gpus', 'max_spend_usd', 'machine', 'memory_gib', 'max_frame_minutes', 'resume',  # render_cloud
+        'rig_type',  # rig_model (object_name, provider and job are above)
     ]
     
     if capture_code:
