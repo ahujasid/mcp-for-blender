@@ -3,6 +3,10 @@ through execute_code."""
 
 import ast
 import asyncio
+import contextlib
+import io
+import sys
+from types import SimpleNamespace
 
 from blender_mcp import blender_scripts, guides, server
 from blender_mcp.openai_apps import is_app_only
@@ -44,11 +48,30 @@ def test_scripts_compile_and_never_raise_systemexit():
 def test_script_arguments_round_trip_json_only_values():
     code = blender_scripts.build("return ARGS", {"a": True, "b": None, "c": ["x'y\"z"]})
     namespace = {}
-    import contextlib, io
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         exec(code, namespace)
     assert blender_scripts.parse_result("noise\n" + out.getvalue()) == {"a": True, "b": None, "c": ["x'y\"z"]}
+
+
+def test_scene_summary_marks_objects_hidden_by_any_switch(monkeypatch):
+    def obj(name, visible=True, hidden_by_eye=False, hide_render=False):
+        return SimpleNamespace(name=name, type="MESH", parent=None, hide_render=hide_render,
+                               hide_get=lambda: hidden_by_eye, visible_get=lambda: visible)
+
+    # The monitor icon, and a collection that is hidden or unticked, leave hide_get() False.
+    objects = [obj("Seen"), obj("Eye", visible=False, hidden_by_eye=True),
+               obj("MonitorOrCollection", visible=False), obj("NotRendered", hide_render=True)]
+    context = SimpleNamespace(scene=SimpleNamespace(name="Scene", objects=objects), selected_objects=[], mode="OBJECT",
+                              view_layer=SimpleNamespace(objects=SimpleNamespace(active=None)))
+    monkeypatch.setitem(sys.modules, "bpy", SimpleNamespace(context=context))
+    monkeypatch.setitem(sys.modules, "mathutils", SimpleNamespace(Vector=tuple))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(blender_scripts.build(blender_scripts.SCENE_SUMMARY, {"fields": ["hidden"]}), {})
+
+    assert blender_scripts.parse_result(out.getvalue())["lines"] == [
+        "Seen | mesh", "Eye | mesh | hidden", "MonitorOrCollection | mesh | hidden", "NotRendered | mesh | hidden"]
 
 
 def test_retired_look_modes_point_to_their_replacements(monkeypatch):
