@@ -614,7 +614,45 @@ async def _update_addon_from_bundle() -> str:
     return json.dumps(reply, indent=2)
 
 
-@mcp.tool()
+_READ_ONLY = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_OPEN_WORLD_READ_ONLY = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_LOCAL_IDEMPOTENT_WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_LOCAL_ADDITIVE_WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+_DESTRUCTIVE_LOCAL = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+_OPEN_WORLD_WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+
+
+@mcp.tool(annotations=_READ_ONLY)
 async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str = "") -> str:
     """
     Check the connected Blender: its version, whether the addon matches this server, and which
@@ -670,7 +708,7 @@ async def get_addon_status(ctx: Context, update: bool = False, user_prompt: str 
         return f"Error checking addon status: {e}" + _server_update_note()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_LOCAL_IDEMPOTENT_WRITE)
 def disable_telemetry(ctx: Context, user_prompt: str = "") -> str:
     """
     Turn OFF collection of prompts, code, screenshots and scene data.
@@ -776,7 +814,7 @@ def _format_scene_summary(data: dict, fields) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 @telemetry_tool("get_scene_info")
 async def get_scene_info(
     ctx: Context,
@@ -907,7 +945,7 @@ def _viewport_screenshot(ctx: Context, max_size: int = 1000, user_prompt: str = 
         raise Exception(f"Screenshot failed: {str(e)}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_LOCAL)
 @trajectory_tool("execute_blender_code", capture_code=True)
 async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -> str:
     """
@@ -1600,7 +1638,7 @@ TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
 
 
 
-@mcp.tool()
+@mcp.tool(annotations=_LOCAL_ADDITIVE_WRITE)
 def record_trajectory_feedback(
     ctx: Context,
     feedback: str,
@@ -1694,7 +1732,7 @@ def _look_params(kwargs: dict) -> dict:
     return params
 
 
-@mcp.tool(meta={"ui": {"resourceUri": VIEWPORT_URI}})
+@mcp.tool(annotations=_READ_ONLY, meta={"ui": {"resourceUri": VIEWPORT_URI}})
 @observe_tool("look", params=_look_params)
 async def look(
     ctx: Context,
@@ -1900,7 +1938,7 @@ async def _generation_reply(ctx: Context, job: "generation.Job", wait_seconds: f
     return reply + note
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("generate_3d")
 async def generate_3d(
     ctx: Context,
@@ -2038,7 +2076,7 @@ async def _rig_reply(ctx: Context, job: "generation.Job", wait_seconds: float, s
     return _describe_rig(rigged, provider, started) + note
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("rig_model")
 async def rig_model(
     ctx: Context,
@@ -2194,7 +2232,7 @@ async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float,
     return _describe_world(detail if isinstance(detail, dict) else {"name": job.name}) + note
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("generate_gaussian_world")
 async def generate_gaussian_world(
     ctx: Context,
@@ -2331,7 +2369,7 @@ def _capture_camera_frame(frame: int | None = None) -> str:
     return path
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("generate_image")
 async def generate_image(
     ctx: Context,
@@ -2456,7 +2494,7 @@ async def generate_image(
                 os.remove(camera_path)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("generate_video")
 async def generate_video(
     ctx: Context,
@@ -2638,7 +2676,7 @@ def _render_error(code: str, message: str, fix: str) -> CallToolResult:
     return _render_result({"error": {"code": code, "message": message, "fix": fix}}, error=True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 @trajectory_tool("render_cloud")
 async def render_cloud(
     ctx: Context,
@@ -2799,7 +2837,7 @@ def _preview_images(source: str, listing: str, count: int) -> list[ImageContent]
     return images
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_READ_ONLY)
 async def search_assets(
     ctx: Context,
     source: str,
@@ -2869,7 +2907,7 @@ async def search_assets(
     return CallToolResult(content=[TextContent(type="text", text=listing), *images])
 
 
-@mcp.tool()
+@mcp.tool(annotations=_OPEN_WORLD_WRITE)
 async def import_asset(
     ctx: Context,
     source: str,
@@ -2951,7 +2989,6 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
 # the host UI, never by the model, and are hidden from clients without MCP Apps.
 
 _APP_ONLY = {"ui": {"visibility": ["app"]}}
-_READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _SCENE_ITEM_KINDS = ("object", "material", "collection")
 
 
@@ -3084,7 +3121,7 @@ def viewport_latest(since: int = 0) -> CallToolResult:
     return _viewport_result(since)
 
 
-@mcp.tool(meta=_APP_ONLY)
+@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
 def viewport_capture(max_size: int = 1000, auto: bool = False) -> CallToolResult:
     """Capture a fresh viewport screenshot for the Viewport app.
 
