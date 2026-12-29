@@ -345,6 +345,12 @@ def test_script_output_and_ordinary_errors_still_come_back():
     assert "line 2" in detail["traceback"]
 
 
+def test_script_runs_its_main_block():
+    server = BlenderMCPServer(port=_free_port())
+    code = "def main():\n    print('ran')\n\nif __name__ == '__main__':\n    main()"
+    assert server.execute_code(code) == {"executed": True, "result": "ran\n"}
+
+
 def test_factory_reset_is_refused_before_running():
     """#437: read_factory_settings disables the add-on and closes the socket for good."""
     server = BlenderMCPServer(port=_free_port())
