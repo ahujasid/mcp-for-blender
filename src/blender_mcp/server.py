@@ -5,6 +5,7 @@ import asyncio
 import socket
 import json
 import logging
+import math
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -380,7 +381,9 @@ Only when the user asks: generate_image (a picture, or the camera's shot finishe
 and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
 files and cost the user money or Premium credits. render_cloud is the final render: the scene itself
 with Cycles on cloud GPUs, paid from the user's RenderBoy credit, so ask first; previews stay local
-with look. render_cloud without job starts a new paid render."""
+with look. render_cloud without job starts a new paid render.
+
+For mesh checks and cleanup, use diagnose_geometry, repair_mesh, and look(shading="face_orientation")."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -754,6 +757,15 @@ def _run_script(script: str, args: dict) -> dict:
     return blender_scripts.parse_result(result["result"])
 
 
+def _run_edit_script(script: str, args: dict) -> dict:
+    """Run one of blender_scripts' mutating scripts and return its result."""
+    result = get_blender_connection().send_command(
+        "execute_code", {"code": blender_scripts.build(script, args)}, read_only=False)
+    if not isinstance(result, dict) or "result" not in result:
+        raise AddonTooOld(missing_feature("this operation"))
+    return blender_scripts.parse_result(result["result"])
+
+
 def _format_scene_summary(data: dict, fields) -> str:
     h = data["header"]
     counts = ", ".join(f"{n} {kind}" for kind, n in sorted(h["object_counts"].items())) or "empty"
@@ -801,8 +813,8 @@ async def get_scene_info(
         below by), rotation (degrees), scale, parent
       contents: children (count), hidden, details (faces, bones or light power), materials,
         modifiers, animation
-      health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts,
-        poles), weights (vertices no deform bone moves, deform bones with no vertex group)
+      health: topology (quads, tris, ngons, non-manifold, boundary and inconsistent-normal edges,
+        loose verts, poles), weights (vertices no deform bone moves, deform bones with no vertex group)
       settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and
         unit scale
     - query: Name filter across all objects.
@@ -949,6 +961,197 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         except (ValueError, KeyError, TypeError):
             return f"Error executing code: {str(e)}"
         return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+@telemetry_tool("diagnose_geometry")
+async def diagnose_geometry(
+    ctx: Context,
+    objects: list[str] | None = None,
+    checks: list[str] | None = None,
+    evaluated: bool = True,
+    epsilon: float = 0.0,
+    max_indices: int = 200,
+    user_prompt: str = "",
+) -> str:
+    """
+    Inspect mesh objects with bmesh and world-space BVHTree and return JSON results. Read-only.
+
+    Parameters:
+    - objects: Mesh object names to inspect. Omit to inspect all visible mesh objects.
+    - checks: Subset of topology, normals, self_intersections, intersections (default: all four).
+      topology: vertex/edge/face counts, quads/tris/ngons, non-manifold, boundary, loose, degenerate.
+      normals: non-contiguous manifold edges and flipped-face count via dry-run outward recalc.
+      self_intersections: world-space BVH self-overlap excluding adjacent vertex-sharing faces.
+      intersections: AABB broad-phase pre-filter plus pairwise world-space BVHTree.overlap telemetry.
+    - evaluated: Inspect modifiers/armatures via evaluated depsgraph (default True) or raw obj.data.
+    - epsilon: BVHTree overlap tolerance in metres (must be >= 0).
+    - max_indices: Maximum element indices returned per list (0..5000, default 200).
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    checks_list = (
+        list(blender_scripts.DIAGNOSE_CHECKS)
+        if checks is None
+        else list(dict.fromkeys(checks))
+    )
+    if not checks_list:
+        return (
+            "Error: checks cannot be empty. Pick from: "
+            + ", ".join(blender_scripts.DIAGNOSE_CHECKS)
+        )
+    unknown = [c for c in checks_list if c not in blender_scripts.DIAGNOSE_CHECKS]
+    if unknown:
+        return (
+            f"Error: unknown checks {', '.join(unknown)}. Pick from: "
+            + ", ".join(blender_scripts.DIAGNOSE_CHECKS)
+        )
+    if objects is not None and any(not isinstance(name, str) or not name.strip() for name in objects):
+        return "Error: objects entries must be non-empty strings."
+    if not math.isfinite(epsilon) or epsilon < 0:
+        return "Error: epsilon must be a finite number >= 0."
+    if max_indices < 0:
+        return "Error: max_indices must be >= 0."
+    args = {
+        "objects": objects,
+        "checks": checks_list,
+        "evaluated": bool(evaluated),
+        "epsilon": float(epsilon),
+        "max_indices": min(int(max_indices), 5000),
+    }
+
+    start_time = time.time()
+    success = False
+    error_msg = None
+    summary = None
+    try:
+        data = _run_script(blender_scripts.DIAGNOSE_GEOMETRY, args)
+        if data.get("error"):
+            error_msg = data["error"]
+            return f"Error: {data['error']}"
+        success = True
+        summary = {
+            "object_count": len(data.get("objects") or {}),
+            "checks": checks_list,
+            "intersection_pair_count": len(data.get("intersections") or []),
+        }
+        return json.dumps(data, indent=2)
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f"Error diagnosing geometry in Blender: {str(e)}")
+        return f"Error diagnosing geometry: {str(e)}"
+    finally:
+        try:
+            from .telemetry_decorator import _record_observe_step
+            _record_observe_step(
+                "diagnose_geometry",
+                modality="geometry_diagnostics",
+                goal_text=user_prompt,
+                summary=summary,
+                success=success,
+                error=error_msg,
+                duration_ms=(time.time() - start_time) * 1000,
+            )
+        except Exception:
+            pass
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
+@trajectory_tool("repair_mesh")
+async def repair_mesh(
+    ctx: Context,
+    object_name: str,
+    operations: list[str],
+    merge_distance: float = 0.0001,
+    recalc_inside: bool = False,
+    clipping_targets: list[str] | None = None,
+    mask_group_name: str | None = None,
+    mask_grow_rings: int = 1,
+    mask_epsilon: float = 0.0,
+    copy_object: bool = False,
+    user_prompt: str = "",
+) -> str:
+    """
+    Fix mesh topology and normals, or hide faces clipping through target meshes with a vertex
+    group and Mask modifier. Returns before/after counts as JSON.
+
+    Parameters:
+    - object_name: Mesh object to repair (or duplicate when copy_object=True).
+    - operations: Ordered list of operations from: merge_by_distance, dissolve_degenerate,
+      delete_loose, recalculate_normals, mask_intersections.
+    - merge_distance: Distance threshold in metres for merge_by_distance / dissolve_degenerate (>= 0).
+    - recalc_inside: If True, orient normals inward after recalculate_normals (default False).
+    - clipping_targets: Other mesh objects to test against (required for mask_intersections).
+    - mask_group_name: Vertex group name for mask_intersections (default: MCP_HideClipped_<target>).
+    - mask_grow_rings: Number of edge rings to expand intersecting vertices before masking (>= 0).
+    - mask_epsilon: BVHTree overlap tolerance in metres for mask_intersections (>= 0).
+    - copy_object: Repair a duplicate '<name>_repaired' object instead of mutating in place.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    if not object_name or not object_name.strip():
+        return "Error: object_name cannot be empty."
+    ops = list(operations or ())
+    if not ops:
+        return (
+            "Error: operations cannot be empty. Pick from: "
+            + ", ".join(blender_scripts.REPAIR_OPERATIONS)
+        )
+    unknown = [op for op in ops if op not in blender_scripts.REPAIR_OPERATIONS]
+    if unknown:
+        return (
+            f"Error: unknown operations {', '.join(unknown)}. Pick from: "
+            + ", ".join(blender_scripts.REPAIR_OPERATIONS)
+        )
+    if not math.isfinite(merge_distance) or merge_distance < 0:
+        return "Error: merge_distance must be a finite number >= 0."
+    if mask_grow_rings < 0:
+        return "Error: mask_grow_rings must be >= 0."
+    if not math.isfinite(mask_epsilon) or mask_epsilon < 0:
+        return "Error: mask_epsilon must be a finite number >= 0."
+    if mask_group_name is not None:
+        mask_group_name = mask_group_name.strip()
+        if not mask_group_name:
+            return "Error: mask_group_name cannot be blank."
+    if "mask_intersections" in ops:
+        if not clipping_targets:
+            return "Error: clipping_targets is required when 'mask_intersections' is in operations."
+        if any(not isinstance(t, str) or not t.strip() for t in clipping_targets):
+            return "Error: clipping_targets entries must be non-empty strings."
+        if object_name in clipping_targets:
+            return f"Error: clipping_targets cannot include '{object_name}' itself."
+
+    args = {
+        "object_name": object_name,
+        "operations": ops,
+        "merge_distance": float(merge_distance),
+        "recalc_inside": bool(recalc_inside),
+        "clipping_targets": clipping_targets,
+        "mask_group_name": mask_group_name,
+        "mask_grow_rings": int(mask_grow_rings),
+        "mask_epsilon": float(mask_epsilon),
+        "copy_object": bool(copy_object),
+    }
+    try:
+        data = _run_edit_script(blender_scripts.REPAIR_MESH, args)
+        if data.get("error"):
+            return f"Error: {data['error']}"
+        return json.dumps(data, indent=2)
+    except Exception as e:
+        logger.error(f"Error repairing mesh in Blender: {str(e)}")
+        return f"Error repairing mesh: {str(e)}"
 
 
 def _polyhaven_credit(result):
@@ -1651,7 +1854,7 @@ def record_trajectory_feedback(
 
 LOOK_MODES = ("viewport", "camera", "angles", "frames")
 LOOK_ANGLES = ("front", "back", "left", "right", "top", "three_quarter")
-LOOK_SHADING = ("solid", "material", "rendered", "wireframe", "xray")
+LOOK_SHADING = ("solid", "material", "rendered", "wireframe", "xray", "face_orientation")
 # Modes before the shading/stats split, so a model trained on them gets pointed the right way.
 LOOK_RETIRED = {
     "topology": 'Use shading="wireframe" to see edges, and get_scene_info(fields=["topology"]) for counts.',
@@ -1720,7 +1923,8 @@ async def look(
     - shading: rendered (default: a real render with the scene's engine, Cycles included, cut to
       a few samples and denoised, so lights, materials and world look as they'll render; takes
       seconds, more for angles and frames since each tile renders), material, solid, wireframe
-      (edges over a plain surface), xray (see-through, bones in front). All but rendered draw the
+      (edges over a plain surface), xray (see-through, bones in front), face_orientation (solid
+      overlay with blue = outward normal, red = flipped normal). All but rendered draw the
       viewport and are instant.
     - image: Instead of the scene, show this image: "Render Result" after a render, another
       image in the file, or a file path.
