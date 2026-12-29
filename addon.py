@@ -2677,8 +2677,9 @@ class BlenderMCPServer:
         if _FACTORY_RESET_RE.search(code):
             raise Exception(FACTORY_RESET_MESSAGE)
         try:
-            # Create a local namespace for execution
-            namespace = {"bpy": bpy}
+            # Create a local namespace for execution. __main__ as in Blender's
+            # Text Editor, or an `if __name__ == "__main__":` block is skipped.
+            namespace = {"__name__": "__main__", "bpy": bpy}
 
             # Capture stdout during execution, and return it as result
             capture_buffer = io.StringIO()
