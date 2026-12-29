@@ -222,10 +222,27 @@ def blender_config_base() -> Path | None:
     return home / ".config" / "blender"
 
 
+def blender_store_config_bases() -> list[Path]:
+    """The per-user folder of a Microsoft Store (MSIX) Blender.
+
+    Windows redirects a Store app's %APPDATA% into its package folder, and only
+    for the app itself, so from outside the addon isn't under %APPDATA%.
+    """
+    if sys.platform != "win32":
+        return []
+    local = os.environ.get("LOCALAPPDATA")
+    packages = Path(local) / "Packages" if local else Path.home() / "AppData" / "Local" / "Packages"
+    return [
+        package / "LocalCache" / "Roaming" / "Blender Foundation" / "Blender"
+        for package in sorted(packages.glob("BlenderFoundation.Blender_*"))
+    ]
+
+
 def blender_config_bases() -> list[Path]:
-    """Every per-user Blender folder: the native one, plus Flatpak's sandboxed one on Linux."""
+    """Every per-user Blender folder: the native one, plus the sandboxed ones (Store, Flatpak)."""
     base = blender_config_base()
     bases = [base] if base else []
+    bases += blender_store_config_bases()
     if sys.platform.startswith("linux"):
         # Flatpak Blender keeps its config inside the sandbox, not in ~/.config.
         bases.append(Path.home() / ".var" / "app" / "org.blender.Blender" / "config" / "blender")

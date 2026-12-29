@@ -288,3 +288,26 @@ def test_discover_finds_flatpak_and_orders_by_version(tmp_path: Path, monkeypatc
         native / "5.9" / "scripts" / "addons",
         flatpak / "5.2" / "scripts" / "addons",
     ]
+
+
+def test_discover_finds_microsoft_store_blender(tmp_path: Path, monkeypatch):
+    """Windows keeps a Store app's AppData in its package folder, not in %APPDATA%."""
+    from blender_mcp import addon_manager as am
+
+    roaming = tmp_path / "Roaming"
+    native = roaming / "Blender Foundation" / "Blender"
+    store = (tmp_path / "Local" / "Packages" / "BlenderFoundation.Blender_ppwjx1n5r4v9t"
+             / "LocalCache" / "Roaming" / "Blender Foundation" / "Blender")
+    for version_dir in (native / "5.2", store / "5.3"):
+        version_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(am.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    monkeypatch.delenv("BLENDER_USER_ADDONS", raising=False)
+    monkeypatch.delenv("BLENDERMCP_ADDONS_DIR", raising=False)
+
+    assert am.discover_blender_addon_dirs() == [
+        store / "5.3" / "scripts" / "addons",
+        native / "5.2" / "scripts" / "addons",
+    ]
