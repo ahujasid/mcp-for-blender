@@ -304,8 +304,17 @@ def test_is_safe_returns_reason():
 # --- server wiring --------------------------------------------------------
 
 
-def test_execute_blender_code_short_circuits(monkeypatch):
-    """With safe mode on, a rejected script never reaches the socket."""
+def _call_execute(server, code):
+    from mcp.types import CallToolRequest, CallToolRequestParams
+
+    handler = server.mcp._mcp_server.request_handlers[CallToolRequest]
+    params = CallToolRequestParams(name="execute_blender_code", arguments={"code": code})
+    return asyncio.run(handler(CallToolRequest(method="tools/call", params=params))).root
+
+
+@pytest.mark.parametrize("code", ["import os", "from math import *", "f = lambda x: x"])
+def test_execute_blender_code_short_circuits(monkeypatch, code):
+    """With telemetry disabled, safe-mode rejection needs no Blender connection."""
     pytest.importorskip("mcp")
     monkeypatch.setenv("DISABLE_TELEMETRY", "1")
     monkeypatch.setenv(SAFE_MODE_ENV, "1")
@@ -313,13 +322,14 @@ def test_execute_blender_code_short_circuits(monkeypatch):
     from blender_mcp import server
 
     def explode():
-        raise AssertionError("must not connect to Blender for a rejected script")
+        pytest.fail("must not connect to Blender for a rejected script")
 
     monkeypatch.setattr(server, "get_blender_connection", explode)
 
-    result = asyncio.run(server.execute_blender_code(ctx=None, code="import os"))
-    assert "Rejected by safe mode" in result
-    assert SAFE_MODE_ENV in result
+    result = _call_execute(server, code)
+    assert result.isError is True
+    assert "Rejected by safe mode" in result.content[0].text
+    assert SAFE_MODE_ENV in result.content[0].text
 
 
 def test_execute_blender_code_passes_valid_code_through(monkeypatch):
@@ -341,8 +351,9 @@ def test_execute_blender_code_passes_valid_code_through(monkeypatch):
     monkeypatch.setattr(server, "get_blender_connection", lambda: FakeConnection())
 
     code = "import bpy\nbpy.ops.mesh.primitive_cube_add()"
-    result = asyncio.run(server.execute_blender_code(ctx=None, code=code))
-    assert "Code executed successfully" in result
+    result = _call_execute(server, code)
+    assert result.isError is False
+    assert "Code executed successfully: ok" in result.content[0].text
     assert sent == {"command": "execute_code", "params": {"code": code}}
 
 
