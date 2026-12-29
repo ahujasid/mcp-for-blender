@@ -199,7 +199,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
 | **Material control** | Apply and modify materials and colors |
 | **Visual verification** | Multi-angle, camera, wireframe, X-ray and animation-strip views, plus renders, so the AI checks its own work |
 | **Code execution** | The AI writes Blender Python directly |
-| **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs Atlas |
+| **Asset & model generation** | Poly Haven assets, Sketchfab models, Poly Pizza low-poly models, Mint CC0 models, AI-generated 3D models via Meshy, Tripo, Hyper3D Rodin and Hunyuan3D, and whole Gaussian-splat worlds via World Labs Atlas |
 | **Images & video** | Images with Nano Banana, and the camera's animation turned into a realistic video with MiniMax H3, saved as files |
 
 ## Premium
@@ -463,7 +463,7 @@ The Codex CLI, desktop app, and IDE extension all share the same config file (`~
 
 #### Codex plugin (recommended)
 
-The plugin adds a live viewport inline in the chat (click an object to attach it to your next message), thumbnail pickers for Poly Haven, Sketchfab and Poly Pizza, and `@`-mentions for scene objects, materials and collections. It isn't in the Codex plugin directory yet, so add it from this repo:
+The plugin adds a live viewport inline in the chat (click an object to attach it to your next message), thumbnail pickers for Poly Haven, Sketchfab, Poly Pizza and Mint, and `@`-mentions for scene objects, materials and collections. It isn't in the Codex plugin directory yet, so add it from this repo:
 
 ```bash
 git clone https://github.com/ahujasid/blender-mcp.git
@@ -674,7 +674,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
 | `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev/?ref=mcp-for-blender), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
-| `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
+| `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models, [Mint](https://mint.gg/free-3d-models) models |
 | `get_addon_status` | Blender version, addon version, and which libraries, generators and renderers are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
 
@@ -849,6 +849,31 @@ is written onto each imported root object as the custom property `polypizza_attr
 (alongside `polypizza_id` and `polypizza_licence`), so it is saved into your `.blend` and
 survives the session. Filter with `licence="CC0"` if you would rather use models that need
 no credit.
+
+#### Mint
+
+[Mint](https://mint.gg/free-3d-models) publishes around 8,900 free models of its own, nearly all
+AI-made and all CC0: vehicles, animals, people, buildings, furniture, food and props, most of
+them realistic. There is no API key and no account. Each is a single `.glb` with its textures
+inside, typically 20,000 triangles and 1.6 MB, without a rig or animation.
+
+In the 3D View sidebar, tick **Mint**. That is the whole setup.
+
+Worked example:
+
+> *"Park a pickup truck next to the barn"*
+
+Claude calls `search_assets(source="mint", query="pickup truck", previews=3)`, which returns each
+match with its style and triangle count and shows the top three, then
+`import_asset(source="mint", id="...", target_size=5.5)`. The size is required, because most
+files are about 1.9 m long, whatever the object is. `category` picks a style: `"realistic"`,
+`"stylized"` or `"low-poly"` (the look, not the triangle count).
+
+Mint's site also carries CC0 models from Poly Haven, Kenney, Quaternius and the Smithsonian.
+Those are left out of the search here, since they are other people's work.
+
+On import, `mint_id`, `mint_url` and `mint_licence` are written onto the model as custom
+properties, so whoever opens the `.blend` later can still find where it came from.
 
 ### Example Commands
 

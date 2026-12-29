@@ -230,6 +230,7 @@ def test_addon_status_always_answers(addon):
     ("polyhaven", "search_polyhaven_assets"),
     ("sketchfab", "search_sketchfab_models"),
     ("polypizza", "search_polypizza_models"),
+    ("mint", "search_mint_models"),
 ])
 def test_asset_search_works_or_asks_for_an_update(addon, source, command):
     reply = _text(_run(server.search_assets(None, source=source, query="chair")))
@@ -242,9 +243,10 @@ def test_asset_search_works_or_asks_for_an_update(addon, source, command):
     assert "unexpected keyword" not in reply and "Traceback" not in reply
 
 
-def test_asset_import_works_or_asks_for_an_update(addon):
-    reply = _run(server.import_asset(None, source="polypizza", id="abc", target_size=1.0))
-    if "download_polypizza_model" in addon.commands:
+@pytest.mark.parametrize("source", ["polypizza", "mint"])
+def test_asset_import_works_or_asks_for_an_update(addon, source):
+    reply = _run(server.import_asset(None, source=source, id="abc", target_size=1.0))
+    if f"download_{source}_model" in addon.commands:
         assert not reply.startswith("Error"), reply
     else:
         assert "install-addon" in reply, reply
@@ -315,7 +317,7 @@ def _server_commands(ref: str | None = None) -> set[str]:
                 if name in ("send_command", "send", "_generation_send"):
                     found.add(node.args[0].value)
     # get_{name}_status, built from a list.
-    found.update(f"get_{n}_status" for n in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d"))
+    found.update(f"get_{n}_status" for n in ("polyhaven", "sketchfab", "polypizza", "mint", "hunyuan3d", "hyper3d"))
     return found
 
 
