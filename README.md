@@ -1,3 +1,5 @@
+> **Local Blender fork · develop** — [Setup, background jobs and shared Claude Code / Codex workflows](LOCAL_BLENDER.md). The upstream installer below installs the original build. Use the local checkout for the new tools.
+
 <div align="center">
 
 <img src="assets/logo-banner.svg" alt="MCP for Blender — Connect Blender to any LLM" width="480" />
