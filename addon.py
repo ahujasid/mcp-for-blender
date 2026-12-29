@@ -227,13 +227,16 @@ _fal_results = {}
 # integration for generate_image and generate_video.
 MEDIA_PROVIDERS = [
     ("fal", "fal.ai", "Use fal.ai (Nano Banana / H3 Max)"),
-    ("kling", "Kling AI", "Use Kling AI via OAuth (/mcp/plugin) or API key (https://kling.ai/mcp/plugin)"),
+    ("kling", "Kling AI", "Sign in with your Kling AI account or use an API key for V models"),
 ]
 KLING_DOMAINS = [
-    ("ai", ".ai (Global)", "Use Global Kling AI (https://kling.ai/mcp/plugin)"),
-    ("com", ".com (China)", "Use Mainland China Kling AI (https://klingai.com/mcp/plugin)"),
+    ("ai", "Global", "Use your kling.ai account"),
+    ("com", "Mainland China", "Use your klingai.com account"),
 ]
 KLING_MCP_URL = "https://kling.ai/mcp/plugin"
+# First-touch attribution Kling issued for MCP for Blender: on the sign-in page
+# and every link that sends the user to Kling, never on API calls.
+KLING_SOURCE = "blender-mcp-gd4y"
 KLING_OAUTH_SCOPES = "generation.create generation.read account.credit.read"
 KLING_OAUTH_CLIENT_NAME = "Blender MCP"
 KLING_MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -268,6 +271,9 @@ KLING_MCP_SUCCESS_STATUSES = frozenset({"succeed", "succeeded", "success", "comp
 KLING_ASPECT_RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"}
 KLING_ASPECT_ALIASES = {"5:4": "4:3", "4:5": "3:4"}
 KLING_RESOLUTION_MODES = {"480p": "std", "768p": "pro", "1080p": "pro"}
+# Kling's clip lengths, in seconds; the server picks one from the frame range.
+KLING_DURATIONS = ("5", "10")
+KLING_DEFAULT_DURATION = "5"
 KLING_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 KLING_TIMEOUT = (10, 60)
 # Finished Kling outputs by (media, task id), plus task_id -> media fallback lookup.
@@ -1440,6 +1446,11 @@ def tripo_endpoints(context=None, preferences=None):
     }
 
 
+def kling_tracked(url):
+    """A link to Kling with MCP for Blender's src attribution."""
+    return f"{url}{'&' if '?' in url else '?'}{urlencode({'src': KLING_SOURCE})}"
+
+
 def kling_endpoints(context=None, preferences=None):
     """Resolve Kling AI OAuth, MCP (/mcp/plugin), and OpenAPI endpoints for .ai or .com."""
     prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
@@ -1449,7 +1460,8 @@ def kling_endpoints(context=None, preferences=None):
         return {
             "domain": "com",
             "api": "https://api-beijing.klingai.com/v1",
-            "keys": "https://klingai.com/dev/api-key",
+            "keys": kling_tracked("https://klingai.com/dev/api-key"),
+            "docs": kling_tracked("https://klingai.com/mcp/plugin"),
             "mcp": "https://klingai.com/mcp/plugin",
             "authorize": "https://klingai.com/auth/authorize",
             "token": "https://klingai.com/auth/token",
@@ -1459,7 +1471,8 @@ def kling_endpoints(context=None, preferences=None):
     return {
         "domain": "ai",
         "api": "https://api-singapore.klingai.com/v1",
-        "keys": "https://kling.ai/dev/api-key",
+        "keys": kling_tracked("https://kling.ai/dev/api-key"),
+        "docs": kling_tracked(KLING_MCP_URL),
         "mcp": KLING_MCP_URL,
         "authorize": "https://kling.ai/auth/authorize",
         "token": "https://kling.ai/auth/token",
@@ -6473,8 +6486,9 @@ class BlenderMCPServer:
         if provider == "kling":
             ep = kling_endpoints()
             steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
-                     f"2. Under 3D Blockout to Video, check {label} and set Provider to Kling AI "
-                     f"3. Click Sign in with Kling AI (OAuth /mcp/plugin) or paste a Kling AI API Key (from {ep['keys']}; see {ep['mcp']})")
+                     f"2. Under 3D Blockout to Video, open {what}, enable {media} generation and select Kling AI "
+                     "3. Click Sign in with Kling AI and finish in your browser. "
+                     f"For V models, you can also expand Use an API key instead (keys: {ep['keys']}, docs: {ep['docs']})")
             if not addon_setting(prop, False):
                 return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
                     f"{what} generation (Kling AI) is turned off. To turn it on: {steps}. Or use MCP for "
@@ -6484,6 +6498,9 @@ class BlenderMCPServer:
                 return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": (
                     f"{what} generation (Kling AI) is on, but Kling AI is not signed in and no API key is given. "
                     f"To fix it: {steps}.")}
+            problem = kling_model_problem(media, auth_mode)
+            if problem:
+                return {"enabled": False, "mode": "BYOK", "provider": "kling", "message": problem}
             via = "your Kling AI OAuth MCP session" if auth_mode == "oauth" else "your own Kling AI key"
             mode_label = "OAuth MCP" if auth_mode == "oauth" else "BYOK"
             if media == "image":
@@ -6495,10 +6512,11 @@ class BlenderMCPServer:
             return {"enabled": True, "mode": mode_label, "provider": "kling", "model": KLING_VIDEO_MODELS[model],
                     "resolution": resolution, "message": (
                         f"Video generation is on: {KLING_VIDEO_MODELS[model]} on {via}, "
-                        f"{resolution} unless asked otherwise.")}
+                        f"{resolution} unless asked otherwise. Kling animates from a start frame to an end "
+                        "frame, in a 5 or 10 second clip: it doesn't follow the camera move or the layout.")}
 
         steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
-                 f"2. Under 3D Blockout to Video, check {label} "
+                 f"2. Under 3D Blockout to Video, open {what} and enable {media} generation for {label} "
                  "3. Fill in the fal.ai API Key (from fal.ai/dashboard/keys)")
         if not addon_setting(prop, False):
             return {"enabled": False, "mode": "BYOK", "message": (
@@ -6715,7 +6733,8 @@ class BlenderMCPServer:
             return None, "Kling AI file upload returned no URL"
         return url, None
 
-    def _kling_mcp_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None):
+    def _kling_mcp_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None,
+                                    duration=None):
         call_tool, err = self._kling_mcp_session()
         if err:
             return err
@@ -6746,7 +6765,7 @@ class BlenderMCPServer:
         else:
             res = resolution or media_video_resolution()
             raw_params["mode"] = KLING_RESOLUTION_MODES.get(res, "std")
-            raw_params["duration"] = "5"
+            raw_params["duration"] = kling_duration(duration)
         envelope = {
             "model": model_name,
             "arguments": _kling_match_mcp_args(spec, raw_params),
@@ -6789,12 +6808,18 @@ class BlenderMCPServer:
         detail = (state.get("message") or state.get("error") or status) if isinstance(state, dict) else status
         return {"status": "FAILED", "error": str(detail)[:400]}
 
-    def _kling_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None):
+    def _kling_create_media_job(self, media, prompt=None, images=None, aspect_ratio=None, resolution=None,
+                                duration=None):
         """Submit an image or video generation task via Kling MCP (OAuth) or OpenAPI REST (API key)."""
+        duration = kling_duration(duration)
         if self._kling_auth_mode() == "oauth":
             return self._kling_mcp_create_media_job(
-                media, prompt=prompt, images=images, aspect_ratio=aspect_ratio, resolution=resolution
+                media, prompt=prompt, images=images, aspect_ratio=aspect_ratio, resolution=resolution,
+                duration=duration,
             )
+        problem = kling_model_problem(media, "api_key")
+        if problem:
+            return {"error": problem}
         api_base = kling_endpoints()["api"]
         if media == "image":
             model = kling_image_model()
@@ -6828,7 +6853,7 @@ class BlenderMCPServer:
             "model_name": model,
             "image": encoded[0],
             "mode": KLING_RESOLUTION_MODES.get(resolution, "std"),
-            "duration": "5",
+            "duration": duration,
         }
         if len(encoded) >= 2:
             body["image_tail"] = encoded[1]
@@ -6917,14 +6942,15 @@ class BlenderMCPServer:
         return error or data
 
     def create_media_job(self, media=None, name=None, prompt=None, images=None, video=None,
-                         aspect_ratio=None, resolution=None, **_unused):
+                         aspect_ratio=None, resolution=None, duration=None, **_unused):
         """Start an image (Nano Banana, from text or images) or a video (H3 Max,
         from a layout video and optional reference images)."""
         if media not in ("image", "video"):
             return {"error": "media must be 'image' or 'video'"}
         label, prop = PREMIUM_INTEGRATIONS[media]
         if not addon_setting(prop, False):
-            return {"error": f"{label} is turned off. Tick it under 3D Blockout to Video in the MCP for Blender "
+            return {"error": f"{label} is turned off. Open the {media.title()} tab under 3D Blockout to Video and enable "
+                             f"{media} generation in the MCP for Blender "
                              "sidebar (press N in the 3D Viewport)."}
         if resolution is not None and resolution not in FAL_VIDEO_RESOLUTIONS:
             return {"error": f"resolution must be one of {', '.join(FAL_VIDEO_RESOLUTIONS)}"}
@@ -6937,7 +6963,7 @@ class BlenderMCPServer:
         if media_provider(media) == "kling":
             if not self._kling_auth_mode():
                 return {"error": self._own_key_media_status(media)["message"]}
-            return self._kling_create_media_job(media, prompt, images, aspect_ratio, resolution)
+            return self._kling_create_media_job(media, prompt, images, aspect_ratio, resolution, duration)
         if media == "video" and not video:
             return {"error": "A video needs the layout video to follow"}
         if not self._get_fal_api_key():
@@ -7130,6 +7156,22 @@ def kling_image_model():
 def kling_video_model():
     model = addon_setting("kling_video_model", KLING_VIDEO_DEFAULT_MODEL)
     return model if model in KLING_VIDEO_MODELS else KLING_VIDEO_DEFAULT_MODEL
+
+
+def kling_duration(duration):
+    duration = str(duration or "").strip()
+    return duration if duration in KLING_DURATIONS else KLING_DEFAULT_DURATION
+
+
+def kling_model_problem(media, auth_mode):
+    """Why the chosen Kling model can't run, or None. The newer models, marked
+    (MCP), run only through Sign in with Kling AI, not an API key."""
+    model = kling_image_model() if media == "image" else kling_video_model()
+    if auth_mode != "api_key" or model in KLING_LEGACY_OPENAPI_MODELS:
+        return None
+    label = (KLING_IMAGE_MODELS if media == "image" else KLING_VIDEO_MODELS)[model]
+    return (f"{label} runs only when signed in with Kling AI; a Kling API key runs the V models. In the MCP "
+            "for Blender sidebar, click Sign in with Kling AI, or pick a V model under Model.")
 
 
 def kling_aspect_ratio(aspect_ratio):
@@ -7334,12 +7376,10 @@ def _kling_match_mcp_inputs(spec, mcp_tool, urls):
     return out
 
 
-def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browser=None):
-    """Run OAuth 2.1 + S256 PKCE + RFC 7591 DCR against Kling AI using an ephemeral loopback callback."""
-    prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
-    if prefs is None:
-        raise RuntimeError("MCP for Blender preferences are unavailable.")
-    ep = kling_endpoints(context, prefs)
+def kling_oauth_authorize(ep, timeout=180, open_browser=None, cancel=None):
+    """Run OAuth 2.1 + S256 PKCE + RFC 7591 DCR against Kling AI using an ephemeral loopback callback.
+    Network only, never bpy, so the sidebar runs it off the main thread. Returns the
+    fields kling_oauth_store saves. Setting `cancel` (an Event) gives up the wait."""
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -7412,6 +7452,7 @@ def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browse
             "code_challenge": challenge,
             "code_challenge_method": "S256",
             "resource": ep["resource"],
+            "src": KLING_SOURCE,
         })
 
         server.timeout = 0.5
@@ -7425,11 +7466,16 @@ def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browse
         thread.start()
         opener = open_browser or webbrowser.open
         opener(auth_url)
-        if not result_box["done"].wait(timeout=timeout):
+        deadline = time.monotonic() + timeout
+        try:
+            while not result_box["done"].wait(timeout=0.25):
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("Kling AI sign-in was cancelled")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for Kling AI browser authorization")
+        finally:
             stop_flag.set()
-            raise TimeoutError("Timed out waiting for Kling AI browser authorization")
-        stop_flag.set()
-        thread.join(timeout=2.0)
+            thread.join(timeout=2.0)
 
         if result_box["error"]:
             raise RuntimeError(f"Kling AI authorization failed: {result_box['error']}")
@@ -7454,20 +7500,114 @@ def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browse
             detail = kling_error_detail(tok_body) or f"HTTP {getattr(tok_resp, 'status_code', '?')}"
             raise RuntimeError(f"Kling OAuth token exchange failed: {detail}")
 
-        prefs.kling_oauth_access_token = access_token
-        prefs.kling_oauth_refresh_token = str(tok_body.get("refresh_token") or "")
         try:
             ttl = max(60, int(tok_body.get("expires_in", 3600)))
         except (TypeError, ValueError):
             ttl = 3600
-        prefs.kling_oauth_expires_at = time.time() + ttl
-        prefs.kling_oauth_client_id = client_id
-        prefs.kling_oauth_client_domain = ep["domain"]
-        save_addon_preferences()
-        return {"domain": ep["domain"], "mcp": ep["mcp"]}
+        return {
+            "access_token": access_token,
+            "refresh_token": str(tok_body.get("refresh_token") or ""),
+            "expires_at": time.time() + ttl,
+            "client_id": client_id,
+            "domain": ep["domain"],
+        }
     finally:
         with suppress(Exception):
             server.server_close()
+
+
+def kling_oauth_store(prefs, tokens):
+    """Save what kling_oauth_authorize returned. Main thread only."""
+    prefs.kling_oauth_access_token = tokens["access_token"]
+    prefs.kling_oauth_refresh_token = tokens["refresh_token"]
+    prefs.kling_oauth_expires_at = tokens["expires_at"]
+    prefs.kling_oauth_client_id = tokens["client_id"]
+    prefs.kling_oauth_client_domain = tokens["domain"]
+    save_addon_preferences()
+
+
+def kling_oauth_sign_in(context=None, preferences=None, timeout=180, open_browser=None):
+    """Sign in and save, blocking until the browser answers. The sidebar uses
+    kling_start_sign_in instead, which keeps Blender responsive meanwhile."""
+    prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
+    if prefs is None:
+        raise RuntimeError("MCP for Blender preferences are unavailable.")
+    ep = kling_endpoints(context, prefs)
+    kling_oauth_store(prefs, kling_oauth_authorize(ep, timeout=timeout, open_browser=open_browser))
+    return {"domain": ep["domain"], "mcp": ep["mcp"]}
+
+
+# The sidebar's sign-in in flight: its worker thread fills it in, and
+# _kling_sign_in_timer, on the main thread, opens the browser and saves the
+# tokens. The last failure stays for the sidebar to show.
+_kling_sign_in = None
+_kling_sign_in_error = None
+
+
+def kling_start_sign_in(context=None):
+    """The sign-in button: wait for the browser off the main thread, so Blender
+    and the MCP connection keep working. Main thread only."""
+    global _kling_sign_in, _kling_sign_in_error
+    prefs = get_blendermcp_addon_preferences(context)
+    if prefs is None:
+        raise RuntimeError("MCP for Blender preferences are unavailable.")
+    kling_cancel_sign_in()
+    ep = kling_endpoints(context, prefs)
+    job = {"cancel": threading.Event(), "auth_url": None, "opened": False, "tokens": None, "error": None,
+           "done": False}
+
+    def work():
+        try:
+            job["tokens"] = kling_oauth_authorize(
+                ep, open_browser=lambda url: job.__setitem__("auth_url", url), cancel=job["cancel"])
+        except Exception as e:
+            job["error"] = str(e)
+        job["done"] = True
+
+    _kling_sign_in = job
+    _kling_sign_in_error = None
+    threading.Thread(target=work, daemon=True).start()
+    with suppress(Exception):
+        if not bpy.app.timers.is_registered(_kling_sign_in_timer):
+            bpy.app.timers.register(_kling_sign_in_timer, first_interval=0.1, persistent=True)
+    return job
+
+
+def kling_cancel_sign_in():
+    global _kling_sign_in
+    if _kling_sign_in is not None:
+        _kling_sign_in["cancel"].set()
+    _kling_sign_in = None
+
+
+def kling_sign_in_waiting():
+    return _kling_sign_in is not None
+
+
+def _kling_sign_in_timer():
+    global _kling_sign_in, _kling_sign_in_error
+    job = _kling_sign_in
+    if job is None:
+        return None
+    if job["auth_url"] and not job["opened"]:
+        job["opened"] = True
+        try:
+            bpy.ops.wm.url_open(url=job["auth_url"])
+        except Exception as e:
+            print(f"BlenderMCP: couldn't open the Kling AI sign-in page: {e}")
+    if not job["done"]:
+        return 0.25
+    _kling_sign_in = None
+    if job["tokens"]:
+        prefs = get_blendermcp_addon_preferences()
+        if prefs is not None:
+            kling_oauth_store(prefs, job["tokens"])
+    elif not job["cancel"].is_set():
+        _kling_sign_in_error = job["error"] or "Kling AI sign-in failed"
+    _premium_tag_redraw()
+    return None
+
+
 
 
 def kling_oauth_sign_out(context=None, preferences=None):
@@ -9051,7 +9191,7 @@ def premium_media_status():
         label, prop = PREMIUM_INTEGRATIONS[media]
         if not addon_setting(prop, False):
             replies[media] = {"enabled": False, "mode": "PREMIUM", "message": (
-                f"{label} is turned off. To use it through Premium, check '{label}' under 3D Blockout to Video in "
+                f"{label} is turned off. Open the {media.title()} tab under 3D Blockout to Video and enable {media} generation in "
                 "the MCP for Blender sidebar (press N in the 3D Viewport).")}
             continue
         if status is None:
@@ -11084,6 +11224,41 @@ def draw_meshy_key(layout, prefs, label):
     col.operator("wm.url_open", text="Get Meshy API key", icon='URL').url = MESHY_PLANS_URL
 
 
+def draw_kling_account(layout, prefs):
+    """One account serves both Kling image and video generation."""
+    if kling_sign_in_waiting():
+        layout.label(text="Finish sign-in in your browser", icon='TIME')
+        layout.operator("blendermcp.kling_cancel_sign_in", text="Cancel", icon='CANCEL')
+        return
+    if prefs.kling_oauth_access_token:
+        row = layout.row()
+        row.label(text="Kling AI connected", icon='CHECKMARK')
+        row.operator("blendermcp.kling_sign_out", text="Sign out")
+        return
+
+    layout.prop(prefs, "kling_domain", text="Region")
+    if os.getenv("BLENDERMCP_KLING_OAUTH_TOKEN"):
+        layout.label(text="Using Kling AI token from environment", icon='INFO')
+        return
+    layout.operator("blendermcp.kling_sign_in", text="Sign in with Kling AI", icon='URL')
+    if _kling_sign_in_error:
+        layout.label(text=_kling_sign_in_error[:120], icon='ERROR')
+
+    if prefs.kling_api_key:
+        layout.prop(prefs, "kling_api_key", text="API key")
+    elif os.getenv("BLENDERMCP_KLING_API_KEY"):
+        layout.label(text="Using API key from environment", icon='INFO')
+    else:
+        layout.prop(prefs, "show_kling_api_key", text="Use an API key instead", emboss=False,
+                    icon='TRIA_DOWN' if prefs.show_kling_api_key else 'TRIA_RIGHT')
+        if not prefs.show_kling_api_key:
+            return
+        layout.prop(prefs, "kling_api_key", text="API key")
+        keys = kling_endpoints(preferences=prefs)["keys"]
+        layout.operator("wm.url_open", text="Get Kling API key", icon='URL').url = keys
+    layout.label(text="API keys work with V models only.")
+
+
 # Blender Addon Preferences
 class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
@@ -11212,14 +11387,20 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     )
     kling_domain: bpy.props.EnumProperty(
         name="Kling AI Domain",
-        description="Kling AI API region; use an API key from the selected portal",
+        description="Choose the region for your Kling AI account",
         items=KLING_DOMAINS,
         default="ai",
+    )
+    show_kling_api_key: bpy.props.BoolProperty(
+        name="Use an API key instead",
+        description="Show the optional API key field for Kling V models",
+        default=False,
+        options={'SKIP_SAVE'},
     )
     kling_api_key: bpy.props.StringProperty(
         name="Kling AI API Key",
         subtype="PASSWORD",
-        description="Optional OpenAPI Key fallback (recommended: use Sign in with Kling AI OAuth)",
+        description="Paste a Kling API key for V models. Models marked (MCP) require sign-in",
         default=""
     )
     kling_oauth_access_token: bpy.props.StringProperty(
@@ -11373,14 +11554,22 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         description="Enable World Labs Atlas world generation (needs Blender 5.3 or newer)",
         default=False,
     )
+    media_tab: bpy.props.EnumProperty(
+        name="Media settings",
+        items=[
+            ("image", "Image", "Show image generation settings"),
+            ("video", "Video", "Show video generation settings"),
+        ],
+        default="image",
+    )
     use_fal_image: bpy.props.BoolProperty(
         name="Use image generation",
-        description="Let the AI generate images with Nano Banana (fal.ai), saved as files",
+        description="Let the AI generate images with the selected provider",
         default=False,
     )
     use_fal_video: bpy.props.BoolProperty(
         name="Use video generation",
-        description="Let the AI turn the camera's animation into a video with MiniMax H3 (fal.ai), saved as a file",
+        description="Let the AI generate videos with the selected provider",
         default=False,
     )
     media_image_provider: bpy.props.EnumProperty(
@@ -11505,17 +11694,9 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
             col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
             col.separator()
-            col.prop(self, "kling_domain", text="Kling AI Domain", translate=False)
-            kling_ep = kling_endpoints(context, self)
-            oauth_row = col.row(align=True)
-            if str(getattr(self, "kling_oauth_access_token", "") or "").strip():
-                oauth_row.operator("blendermcp.kling_sign_out", text="Kling OAuth Connected · Sign Out", icon='CHECKMARK')
-            else:
-                oauth_row.operator("blendermcp.kling_sign_in", text="Sign in with Kling AI (OAuth MCP)", icon='URL')
-            col.prop(self, "kling_api_key", text="Kling AI API Key (optional BYOK fallback)")
-            row = col.row(align=True)
-            row.operator("wm.url_open", text="Get Kling API Key", icon='URL').url = kling_ep["keys"]
-            row.operator("wm.url_open", text="Kling MCP Docs", icon='URL').url = kling_ep["mcp"]
+            col.label(text="Kling AI account", icon='USER')
+            draw_kling_account(col, self)
+            col.operator("wm.url_open", text="Kling MCP docs", icon='URL').url = kling_endpoints(context, self)["docs"]
 
         layout.separator()
         layout.label(text="Persistent API Credentials:", icon='LOCKED')
@@ -11544,21 +11725,44 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         row.label(text=title, icon=icon)
         return box if getattr(prefs, prop_name, False) else None
 
-    def _draw_fal_key(self, box, col, prefs):
-        col.prop(prefs, "fal_api_key", text="API Key")
-        box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
+    def _draw_media(self, layout, prefs, premium):
+        # Tabs switch the settings in view. Both tools can stay enabled.
+        tabs = layout.row(align=True)
+        tabs.prop_enum(prefs, "media_tab", "image", icon='IMAGE_DATA')
+        tabs.prop_enum(prefs, "media_tab", "video", icon='FILE_MOVIE')
+        media = prefs.media_tab
+        _, toggle = PREMIUM_INTEGRATIONS[media]
+        box = layout.box()
+        box.prop(prefs, toggle, text=f"Enable {media} generation")
+        if getattr(prefs, toggle):
+            col = box.column(align=True)
+            provider = media_provider(media)
+            if not premium:
+                col.prop(prefs, f"media_{media}_provider", text="Provider")
+                if provider == "kling":
+                    col.prop(prefs, f"kling_{media}_model", text="Model")
+                elif media == "image":
+                    col.prop(prefs, "fal_image_model", text="Model")
+            if media == "video":
+                row = col.row(align=True)
+                row.label(text="Resolution")
+                row.prop(prefs, "fal_video_resolution", text="")
+            if premium:
+                if media == "image":
+                    col.label(text=premium_cost_label("nano-banana-pro", "image"))
+                else:
+                    credits = premium_video_credits().get(media_video_resolution())
+                    col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
+            elif provider == "fal":
+                col.prop(prefs, "fal_api_key", text="API Key")
+                box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
-    def _draw_kling_key(self, box, col, prefs):
-        col.prop(prefs, "kling_domain", text="Domain")
-        if str(getattr(prefs, "kling_oauth_access_token", "") or "").strip():
-            box.operator("blendermcp.kling_sign_out", text="Kling OAuth Connected · Sign Out", icon='CHECKMARK')
-        else:
-            box.operator("blendermcp.kling_sign_in", text="Sign in with Kling AI (OAuth)", icon='URL')
-        col.prop(prefs, "kling_api_key", text="API Key (optional)")
-        ep = kling_endpoints(bpy.context, prefs)
-        row = box.row(align=True)
-        row.operator("wm.url_open", text="Kling API keys", icon='URL').url = ep["keys"]
-        row.operator("wm.url_open", text="kling.ai/mcp/plugin", icon='URL').url = ep["mcp"]
+        # Keep the shared sign-in visible when either tool uses Kling.
+        if not premium and ((prefs.use_fal_image and media_provider("image") == "kling")
+                            or (prefs.use_fal_video and media_provider("video") == "kling")):
+            account = layout.box()
+            account.label(text="Kling AI account", icon='USER')
+            draw_kling_account(account, prefs)
 
     def draw(self, context):
         layout = self.layout
@@ -11688,49 +11892,10 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
                 col.prop(prefs, "worldlabs_api_key", text="API Key")
                 sub.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
 
-        # Images and video, saved as files
-        layout.separator()
-        layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
-        use_image = getattr(prefs, "use_fal_image", False)
-        use_video = getattr(prefs, "use_fal_video", False)
-        img_provider = media_provider("image")
-        vid_provider = media_provider("video")
-        img_title = "Images (Kling AI)" if (not premium and img_provider == "kling") else "Images (Nano Banana)"
-        sub = self._integration_header(layout, prefs, "use_fal_image", img_title, 'IMAGE_DATA')
-        if sub and premium:
-            sub.label(text=premium_cost_label("nano-banana-pro", "image"))
-        elif sub:
-            col = sub.column(align=True)
-            col.prop(prefs, "media_image_provider", text="Provider")
-            if img_provider == "kling":
-                col.prop(prefs, "kling_image_model", text="Model")
-                self._draw_kling_key(sub, col, prefs)
-            else:
-                col.prop(prefs, "fal_image_model", text="Model")
-                self._draw_fal_key(sub, col, prefs)
-        vid_title = "Video (Kling AI)" if (not premium and vid_provider == "kling") else "Video (H3)"
-        sub = self._integration_header(layout, prefs, "use_fal_video", vid_title, 'FILE_MOVIE')
-        if sub:
-            col = sub.column(align=True)
-            if not premium:
-                col.prop(prefs, "media_video_provider", text="Provider")
-                if vid_provider == "kling":
-                    col.prop(prefs, "kling_video_model", text="Model")
-            # A label of its own, since "Resolution" doesn't fit beside the menu.
-            row = col.row(align=True)
-            row.label(text="Resolution")
-            row.prop(prefs, "fal_video_resolution", text="")
-            if premium:
-                credits = premium_video_credits().get(media_video_resolution())
-                col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
-            elif vid_provider == "kling":
-                if not (use_image and img_provider == "kling"):
-                    self._draw_kling_key(sub, col, prefs)
-            elif not (use_image and img_provider == "fal"):
-                # One key serves both fal services, so show it once.
-                self._draw_fal_key(sub, col, prefs)
-        if use_image or use_video:
-            layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
+        if prefs is not None:
+            layout.separator()
+            layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
+            self._draw_media(layout, prefs, premium)
 
         # Cloud rendering
         layout.separator()
@@ -11993,15 +12158,25 @@ class BLENDERMCP_OT_UpdateAddon(bpy.types.Operator):
 class BLENDERMCP_OT_KlingSignIn(bpy.types.Operator):
     bl_idname = "blendermcp.kling_sign_in"
     bl_label = "Sign in with Kling AI"
-    bl_description = "Connect your Kling AI account via OAuth 2.1 + PKCE (/mcp/plugin)"
+    bl_description = "Open your browser to connect your Kling AI account for images and video"
 
     def execute(self, context):
         try:
-            info = kling_oauth_sign_in(context)
+            kling_start_sign_in(context)
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Signed in to Kling AI ({info['domain']}) via OAuth MCP")
+        self.report({'INFO'}, "Finish signing in to Kling AI in your browser")
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_KlingCancelSignIn(bpy.types.Operator):
+    bl_idname = "blendermcp.kling_cancel_sign_in"
+    bl_label = "Cancel Kling AI sign-in"
+    bl_description = "Stop waiting for the Kling AI sign-in in your browser"
+
+    def execute(self, context):
+        kling_cancel_sign_in()
         return {'FINISHED'}
 
 
@@ -12245,6 +12420,7 @@ def register():
     bpy.utils.register_class(BLENDERMCP_OT_CheckAddonUpdate)
     bpy.utils.register_class(BLENDERMCP_OT_UpdateAddon)
     bpy.utils.register_class(BLENDERMCP_OT_KlingSignIn)
+    bpy.utils.register_class(BLENDERMCP_OT_KlingCancelSignIn)
     bpy.utils.register_class(BLENDERMCP_OT_KlingSignOut)
     for cls in PREMIUM_CLASSES:
         bpy.utils.register_class(cls)
@@ -12283,8 +12459,10 @@ def unregister():
     bpy.utils.unregister_class(BLENDERMCP_OT_CheckAddonUpdate)
     bpy.utils.unregister_class(BLENDERMCP_OT_UpdateAddon)
     bpy.utils.unregister_class(BLENDERMCP_OT_KlingSignIn)
+    bpy.utils.unregister_class(BLENDERMCP_OT_KlingCancelSignIn)
     bpy.utils.unregister_class(BLENDERMCP_OT_KlingSignOut)
-    for timer in (_addon_update_check_on_startup, _redraw_when_update_checked):
+    kling_cancel_sign_in()
+    for timer in (_addon_update_check_on_startup, _redraw_when_update_checked, _kling_sign_in_timer):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     renderboy_shutdown()

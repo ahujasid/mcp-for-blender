@@ -139,7 +139,7 @@ class BlenderConnection:
         """Connect to the Blender addon socket server"""
         if self.sock:
             return True
-
+            
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             # Bounded, so a Blender too busy to accept (its listen backlog full of
@@ -153,7 +153,7 @@ class BlenderConnection:
             logger.error(f"Failed to connect to Blender: {str(e)}")
             self.sock = None
             return False
-
+    
     def disconnect(self):
         """Disconnect from the Blender addon"""
         if self.sock:
@@ -169,7 +169,7 @@ class BlenderConnection:
         chunks = []
         # Use a consistent timeout value that matches the addon's timeout
         sock.settimeout(RESPONSE_TIMEOUT)
-
+        
         try:
             while True:
                 try:
@@ -179,9 +179,9 @@ class BlenderConnection:
                         if not chunks:  # If we haven't received anything yet, this is an error
                             raise Exception("Connection closed before receiving any data")
                         break
-
+                    
                     chunks.append(chunk)
-
+                    
                     # Check if we've received a complete JSON object
                     try:
                         data = b''.join(chunks)
@@ -204,7 +204,7 @@ class BlenderConnection:
         except Exception as e:
             logger.error(f"Error during receive: {str(e)}")
             raise
-
+            
         # If we get here, we either timed out or broke out of the loop
         # Try to use what we have
         if chunks:
@@ -249,25 +249,25 @@ class BlenderConnection:
         try:
             # Log the command being sent
             logger.info(f"Sending command: {command_type} with params: {params}")
-
+            
             # Send the command
             self.sock.sendall(json.dumps(command).encode('utf-8'))
             logger.info(f"Command sent, waiting for response...")
-
+            
             # Set a timeout for receiving - use the same timeout as in receive_full_response
             self.sock.settimeout(RESPONSE_TIMEOUT)
-
+            
             # Receive the response using the improved receive_full_response method
             response_data = self.receive_full_response(self.sock)
             logger.info(f"Received {len(response_data)} bytes of data")
-
+            
             response = json.loads(response_data.decode('utf-8'))
             logger.info(f"Response parsed, status: {response.get('status', 'unknown')}")
-
+            
             if response.get("status") == "error":
                 logger.error(f"Blender error: {response.get('message')}")
                 raise Exception(response.get("message", "Unknown error from Blender"))
-
+            
             return response.get("result", {})
         except socket.timeout:
             logger.error("Socket timeout while waiting for response from Blender")
@@ -497,7 +497,9 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
             reply = blender.send_command("get_media_status")
             reply = reply if isinstance(reply, dict) else {}
             for name in generation.MEDIA_PROVIDERS:
-                media.setdefault(name, "on" if (reply.get(name) or {}).get("enabled") else "off")
+                entry = reply.get(name) or {}
+                on = "on (Kling AI)" if entry.get("provider") == "kling" else "on"
+                media.setdefault(name, on if entry.get("enabled") else "off")
         except Exception as e:
             for name in generation.MEDIA_PROVIDERS:
                 media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
@@ -1115,10 +1117,10 @@ async def _download_polyhaven(
             "resolution": resolution,
             "file_format": file_format
         })
-
+        
         if "error" in result:
             return f"Error: {result['error']}"
-
+        
         if result.get("success"):
             message = result.get("message", "Asset downloaded and imported successfully")
 
@@ -1159,25 +1161,25 @@ async def _set_texture(
             "object_name": object_name,
             "texture_id": texture_id
         })
-
+        
         if "error" in result:
             return f"Error: {result['error']}"
-
+        
         if result.get("success"):
             material_name = result.get("material", "")
             maps = ", ".join(result.get("maps", []))
-
+            
             # Add detailed material info
             material_info = result.get("material_info", {})
             node_count = material_info.get("node_count", 0)
             has_nodes = material_info.get("has_nodes", False)
             texture_nodes = material_info.get("texture_nodes", [])
-
+            
             output = f"Successfully applied texture '{texture_id}' to {object_name}.\n"
             output += f"Using material '{material_name}' with maps: {maps}.\n\n"
             output += f"Material has nodes: {has_nodes}\n"
             output += f"Total node count: {node_count}\n\n"
-
+            
             if texture_nodes:
                 output += "Texture nodes:\n"
                 for node in texture_nodes:
@@ -1227,21 +1229,21 @@ async def _search_sketchfab(
             "count": count,
             "downloadable": downloadable
         })
-
+        
         if "error" in result:
             logger.error(f"Error from Sketchfab search: {result['error']}")
             return f"Error: {result['error']}"
-
+        
         # Safely get results with fallbacks for None
         if result is None:
             logger.error("Received None result from Sketchfab search")
             return "Error: Received no response from Sketchfab search"
-
+            
         # Format the results
         models = result.get("results", []) or []
         if not models:
             return f"No models found matching '{query}'"
-
+            
         formatted_output = f"Found {len(models)} models matching '{query}':\n\n"
         blocks = {}
         options = []
@@ -1296,43 +1298,43 @@ async def _download_sketchfab(
     try:
         blender = get_blender_connection()
         logger.info(f"Downloading Sketchfab model: {uid}, target_size={target_size}")
-
+        
         result = blender.send_command("download_sketchfab_model", {
             "uid": uid,
             "normalize_size": True,  # Always normalize
             "target_size": target_size
         })
-
+        
         if result is None:
             logger.error("Received None result from Sketchfab download")
             return "Error: Received no response from Sketchfab download request"
-
+            
         if "error" in result:
             logger.error(f"Error from Sketchfab download: {result['error']}")
             return f"Error: {result['error']}"
-
+        
         if result.get("success"):
             imported_objects = result.get("imported_objects", [])
             object_names = ", ".join(imported_objects) if imported_objects else "none"
-
+            
             output = f"Successfully imported model.\n"
             output += f"Created objects: {object_names}\n"
-
+            
             # Add dimension info if available
             if result.get("dimensions"):
                 dims = result["dimensions"]
                 output += f"Dimensions (X, Y, Z): {dims[0]:.3f} x {dims[1]:.3f} x {dims[2]:.3f} meters\n"
-
+            
             # Add bounding box info if available
             if result.get("world_bounding_box"):
                 bbox = result["world_bounding_box"]
                 output += f"Bounding box: min={bbox[0]}, max={bbox[1]}\n"
-
+            
             # Add normalization info if applied
             if result.get("normalized"):
                 scale = result.get("scale_applied", 1.0)
                 output += f"Size normalized: scale factor {scale:.6f} applied (target size: {target_size}m)\n"
-
+            
             return output
         else:
             return f"Failed to download model: {result.get('message', 'Unknown error')}"
@@ -2489,6 +2491,12 @@ async def generate_video(
     4. Ask which resolution: 480p, 768p or 1080p (there's no 720p), with the costs below.
     Then call it with the approved style image and key frames in references.
 
+    When get_addon_status shows video "on (Kling AI)", it works differently: Kling animates from a
+    start still to an end still, in a 5 s clip (10 s for ranges over 7.5 s), billed to the user's
+    Kling account. It doesn't follow the camera move or the layout, so tell the user that. Pass
+    references=[<approved start key frame>, <approved end key frame>], no style image: only the
+    first two are used. Without references it uses the camera's view at frame_start and frame_end.
+
     A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about
     $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium credits (480p 135,
     768p 180, 1080p 290). It takes several minutes: waits up to
@@ -2549,31 +2557,21 @@ async def generate_video(
             return "Error: " + " ".join(str(status.get("message") or "Video generation is off.").split())
         note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
         job_name = name or (generation.default_name(prompt) if prompt else "Video")
-        pending = _pending_generations()
-
         if status.get("provider") == "kling":
-            kling_images = list(references)
-            if not kling_images:
-                start_frame = _capture_camera_frame(frame_start)
-                captured_frames.append(start_frame)
-                kling_images.append(start_frame)
-                if frame_end is not None and frame_end != frame_start:
-                    end_frame = _capture_camera_frame(frame_end)
-                    captured_frames.append(end_frame)
-                    kling_images.append(end_frame)
-            key = generation.request_key("video", prompt, json.dumps(["kling", frame_start, frame_end, references]),
-                                         resolution, None)
-            started = pending.find(key)
-            if started:
-                note = (" This request was already generating from an earlier call, so it resumed that "
-                        "generation instead of starting a new one." + note)
-            else:
-                started = generation.submit_media(_generation_send, "video", job_name, {
-                    "prompt": prompt or None,
-                    "images": kling_images,
-                    "resolution": resolution,
-                })
-                pending.add(key, started)
+            # Kling animates from a start frame to an end frame, so it gets
+            # those two stills, not the layout render.
+            clip = _run_script(blender_scripts.KEYFRAME_RANGE, {"frame_start": frame_start, "frame_end": frame_end})
+            if clip.get("error"):
+                return f"Error: {clip['error']}"
+            frames = references[:2]
+            if not frames:
+                for frame in dict.fromkeys((clip["frame_start"], clip["frame_end"])):
+                    captured_frames.append(_capture_camera_frame(frame))
+                frames = list(captured_frames)
+            duration = "10" if clip["seconds"] > 7.5 else "5"
+            digests = [_file_digest(f) if os.path.isfile(f) else f for f in frames]
+            key = generation.request_key("video", prompt, json.dumps(["kling", digests, duration]), resolution, None)
+            params = {"prompt": prompt or None, "images": frames, "resolution": resolution, "duration": duration}
         else:
             render = _run_script(blender_scripts.CONTROL_VIDEO, {
                 "frame_start": frame_start, "frame_end": frame_end,
@@ -2584,24 +2582,26 @@ async def generate_video(
                 return f"Error: {render['error']}"
             key = generation.request_key("video", prompt, json.dumps([_file_digest(render["path"]), references]),
                                          resolution, None)
-            started = pending.find(key)
-            if started:
-                note = (" This request was already generating from an earlier call, so it resumed that "
-                        "generation instead of starting a new one." + note)
-            else:
-                started = generation.submit_media(_generation_send, "video", job_name, {
-                    "prompt": prompt or None,
-                    "video": render["path"],
-                    "images": references,
-                    "resolution": resolution,
-                })
-                pending.add(key, started)
+            params = {"prompt": prompt or None, "video": render["path"], "images": references,
+                      "resolution": resolution}
+        pending = _pending_generations()
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit_media(_generation_send, "video", job_name, params)
+            pending.add(key, started)
         job_name = started.name
         remaining = wait_seconds - (time.monotonic() - call_start)
         reply = await _media_reply(ctx, started, remaining, describe, note)
         if reply.startswith("Still generating") and render:
             reply = (f"Rendered frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) through "
                      f"'{render['camera']}' and sent them to the video generator. " + reply)
+        elif reply.startswith("Still generating") and captured_frames:
+            reply = (f"Sent the view through '{clip['camera']}' at frames "
+                     f"{' and '.join(str(f) for f in dict.fromkeys((clip['frame_start'], clip['frame_end'])))} "
+                     "to Kling AI. " + reply)
         return reply
     except generation.GenerationError as e:
         return f"Error: {e}"

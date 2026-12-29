@@ -733,7 +733,16 @@ permissions; an admin must set the account's region in the Atlas web app first. 
 Tick **World Labs Atlas** under **Gaussian Worlds** in the sidebar and paste the key.
 On your own key, a folder of up to 4 photos of the same place, taken from different spots, makes one world.
 
-#### Images and video (fal.ai)
+#### Images and video
+
+Under **3D Blockout to Video** in the sidebar, open **Image** or **Video** and enable generation.
+You can enable both and choose a different provider in each tab. Switching tabs keeps both settings.
+
+For **Kling AI**, choose your region and click **Sign in with Kling AI** once for both tabs.
+V models also accept an API key. Kling generates a 5 or 10 second video from the start and end
+images. It can use the camera views at the first and last frames, but the motion in between can differ.
+
+**fal.ai and Premium**
 
 `generate_image` makes images with Google's Nano Banana: concept art, references to model from (pass one to
 `generate_3d`), or the shot through the scene camera finished into a realistic still that keeps its layout.
@@ -750,8 +759,7 @@ Through Premium, an image is Nano Banana Pro and uses one standard generation (e
 high-quality generations by resolution: 480p 1, 768p 2, 1080p 3 (Pro and up).
 On your own key, images use the sidebar's model, Nano Banana Pro (default) or Nano Banana 2, and a video costs
 about $0.75-$1.25 at 480p (fal's H3 price: $0.50 a request plus $0.05 a second, 5 seconds minimum).
-Tick **Images (Nano Banana)** and **Video (H3)** under **3D Blockout to Video** in the sidebar, pick a **Resolution**,
-and paste the key.
+Enter your fal.ai key in either tab using fal.ai. Choose **Resolution** in the **Video** tab.
 
 #### RenderBoy
 

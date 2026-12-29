@@ -671,6 +671,23 @@ return out
 # scene camera over a frame range, in flat solid shading, written straight to
 # an MP4 by Blender's own FFmpeg. H3 takes camera, motion and timing from it
 # and invents the look. Every render setting it changes is restored.
+# The frame range a Kling video spans, read the way CONTROL_VIDEO reads it.
+# Kling animates between two stills, so only the ends and the length matter.
+KEYFRAME_RANGE = r'''
+import bpy
+scene = bpy.context.scene
+r = scene.render
+if scene.camera is None:
+    return {"error": "The scene has no camera. Add one and frame the shot, then try again."}
+start = scene.frame_start if ARGS.get("frame_start") is None else int(ARGS["frame_start"])
+end = scene.frame_end if ARGS.get("frame_end") is None else int(ARGS["frame_end"])
+if end < start:
+    return {"error": f"frame_end ({end}) is before frame_start ({start})."}
+fps = r.fps / (r.fps_base or 1.0)
+return {"frame_start": start, "frame_end": end, "seconds": (end - start + 1) / fps, "camera": scene.camera.name}
+'''
+
+
 CONTROL_VIDEO = r'''
 import bpy, glob, os, time
 scene = bpy.context.scene

@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import os
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,9 +31,11 @@ def _load_addon(monkeypatch, **pref_attrs):
     prefs = types.SimpleNamespace(
         use_fal_image=False,
         use_fal_video=False,
+        media_tab="image",
         media_image_provider="fal",
         media_video_provider="fal",
         kling_domain="ai",
+        show_kling_api_key=False,
         kling_image_model="kling-v2-1",
         kling_video_model="kling-v2-1",
         kling_api_key="",
@@ -791,8 +794,15 @@ def test_generate_video_with_kling_captures_camera_keyframes(monkeypatch, tmp_pa
         "create_media_job": {"job_id": "kv1", "kind": "klg"},
         "poll_media_job": {"status": "IN_PROGRESS"},
     })
+    def run_script(script, args):
+        assert script is blender_scripts.KEYFRAME_RANGE
+        start = 1 if args["frame_start"] is None else args["frame_start"]
+        end = 250 if args["frame_end"] is None else args["frame_end"]
+        return {"frame_start": start, "frame_end": end, "seconds": (end - start + 1) / 24, "camera": "Camera"}
+
     server = _tool_env(monkeypatch, send, {"video": {"enabled": True, "mode": "BYOK", "provider": "kling"}})
     monkeypatch.setattr(server, "_capture_camera_frame", capture)
+    monkeypatch.setattr(server, "_run_script", run_script)
     monkeypatch.setattr(server, "premium_hint_once", lambda *_a: "")
 
     reply = asyncio.run(server.generate_video(
@@ -805,8 +815,52 @@ def test_generate_video_with_kling_captures_camera_keyframes(monkeypatch, tmp_pa
         "prompt": "orbit camera",
         "images": [captured[0][1], captured[1][1]],
         "resolution": "768p",
+        "duration": "5",
     })
     assert 'generate_video(job="video:klg:kv1", name="OrbitCamera")' in reply
+    assert "at frames 1 and 48 to Kling AI" in reply
+
+    # No range given: the scene's whole range, which is long enough for a 10 s clip.
+    captured.clear()
+    asyncio.run(server.generate_video(_Ctx(), prompt="wide orbit", wait_seconds=10))
+    assert [frame for frame, _ in captured] == [1, 250]
+    assert [p for c, p in send.calls if c == "create_media_job"][-1]["duration"] == "10"
+
+
+def test_generate_video_with_kling_uses_the_two_key_frames_and_keys_on_their_content(monkeypatch, tmp_path):
+    start, end, other = _file(tmp_path, "start.png", PNG), _file(tmp_path, "end.png", PNG + b"1"), \
+        _file(tmp_path, "other.png", PNG + b"2")
+    send = FakeAddon({
+        "create_media_job": [{"job_id": "kv1", "kind": "klg"}, {"job_id": "kv2", "kind": "klg"}],
+        "poll_media_job": {"status": "IN_PROGRESS"},
+    })
+    server = _tool_env(monkeypatch, send, {"video": {"enabled": True, "mode": "BYOK", "provider": "kling"}})
+    monkeypatch.setattr(server, "_capture_camera_frame", lambda *_a: pytest.fail("references replace the camera"))
+    monkeypatch.setattr(server, "_run_script", lambda *_a: {
+        "frame_start": 1, "frame_end": 48, "seconds": 2.0, "camera": "Camera"})
+    monkeypatch.setattr(server, "premium_hint_once", lambda *_a: "")
+    pending = generation.Pending(None)
+    monkeypatch.setattr(server, "_pending_generations", lambda: pending)
+
+    asyncio.run(server.generate_video(_Ctx(), prompt="pan", references=[start, end, other], wait_seconds=10))
+    assert send.calls[0][1]["images"] == [start, end]
+    # Same paths, new content (the user redid a key frame): a new generation, not a resume.
+    with open(end, "wb") as f:
+        f.write(PNG + b"changed")
+    asyncio.run(server.generate_video(_Ctx(), prompt="pan", references=[start, end], wait_seconds=10))
+    assert [c for c, _ in send.calls].count("create_media_job") == 2
+
+
+def test_addon_status_names_kling_for_media(monkeypatch):
+    from blender_mcp import server
+
+    class Blender:
+        def send_command(self, command, params=None):
+            if command == "get_media_status":
+                return {"image": {"enabled": True, "provider": "kling"}, "video": {"enabled": False, "provider": "kling"}}
+            return {"enabled": False}
+
+    assert server._integrations(Blender(), [])["media"] == {"image": "on (Kling AI)", "video": "off"}
 
 
 def test_kling_oauth_pkce_dcr_and_mcp_media_flow(monkeypatch, tmp_path):
@@ -931,6 +985,9 @@ def test_kling_oauth_pkce_dcr_and_mcp_media_flow(monkeypatch, tmp_path):
     assert qs["code_challenge_method"] == ["S256"]
     assert qs["code_challenge"] == [expected_chal]
     assert qs["resource"] == ["https://kling.ai/mcp/plugin"]
+    assert qs["src"] == ["blender-mcp-gd4y"]
+    # Attribution rides on the sign-in page, never on API calls.
+    assert not any("gd4y" in c["url"] or "gd4y" in str(c["data"]) for c in http_calls)
 
     server = addon.BlenderMCPServer()
     status = server.get_media_status()
@@ -950,3 +1007,194 @@ def test_kling_oauth_pkce_dcr_and_mcp_media_flow(monkeypatch, tmp_path):
 
     addon.kling_oauth_sign_out(preferences=prefs)
     assert prefs.kling_oauth_access_token == "" and server.get_media_status()["video"]["enabled"] is False
+
+
+@pytest.mark.parametrize("image,video", [("kling", "fal"), ("fal", "kling"), ("kling", "kling")])
+def test_kling_sidebar_shares_one_sign_in_and_hides_key_setup(monkeypatch, image, video):
+    addon, bpy, prefs = _ready(monkeypatch, media_image_provider=image, media_video_provider=video)
+    bpy.context.region = None
+    bpy.context.preferences.system = types.SimpleNamespace(ui_scale=1)
+    bpy.context.scene.blendermcp_server_running = False
+    panel = addon.BLENDERMCP_PT_Panel()
+    layout = panel.layout = Mock()
+    layout.box.return_value = layout.row.return_value = layout.column.return_value = layout
+
+    for tab, provider in (("image", image), ("video", video)):
+        prefs.media_tab = tab
+        layout.reset_mock()
+        panel.draw(bpy.context)
+        buttons = [c for c in layout.operator.call_args_list if c.args[0] == "blendermcp.kling_sign_in"]
+        assert len(buttons) == 1 and buttons[0].kwargs["text"] == "Sign in with Kling AI"
+        assert not any("docs" in c.kwargs.get("text", "").lower() for c in layout.operator.call_args_list)
+        fields = [c.args[1] for c in layout.prop.call_args_list]
+        assert "show_kling_api_key" in fields and "kling_api_key" not in fields
+        assert [f for f in fields if f.endswith("_provider")] == [f"media_{tab}_provider"]
+        assert ("fal_video_resolution" in fields) == (tab == "video")
+        assert ("fal_api_key" in fields) == (provider == "fal")
+        assert prefs.use_fal_image and prefs.use_fal_video
+        assert not any("generated/" in c.kwargs["text"] for c in layout.label.call_args_list)
+
+    prefs.show_kling_api_key = True
+    prefs.kling_domain = "com"
+    layout.reset_mock()
+    addon.draw_kling_account(layout, prefs)
+    layout.prop.assert_any_call(prefs, "kling_api_key", text="API key")
+    layout.operator.assert_any_call("wm.url_open", text="Get Kling API key", icon="URL")
+    assert layout.operator.return_value.url == "https://klingai.com/dev/api-key?src=blender-mcp-gd4y"
+
+
+@pytest.mark.parametrize("tab", ["image", "video"])
+def test_media_tabs_keep_disabled_and_premium_settings_separate(monkeypatch, tab):
+    addon, _, prefs = _load_addon(monkeypatch, media_tab=tab, media_image_provider="kling",
+                                  media_video_provider="kling")
+    panel = addon.BLENDERMCP_PT_Panel()
+    layout = Mock()
+    layout.box.return_value = layout.row.return_value = layout.column.return_value = layout
+    panel._draw_media(layout, prefs, premium=False)
+    layout.prop.assert_called_once_with(prefs, f"use_fal_{tab}", text=f"Enable {tab} generation")
+    layout.operator.assert_not_called()
+
+    prefs.use_fal_image = prefs.use_fal_video = True
+    layout.reset_mock()
+    panel._draw_media(layout, prefs, premium=True)
+    fields = [c.args[1] for c in layout.prop.call_args_list]
+    assert fields == [f"use_fal_{tab}"] + (["fal_video_resolution"] if tab == "video" else [])
+    layout.operator.assert_not_called()
+
+
+def test_kling_account_existing_key_sign_in_and_connected_states(monkeypatch):
+    addon, _, prefs = _load_addon(monkeypatch, kling_api_key=KLING_KEY)
+    layout = Mock()
+    layout.row.return_value = layout
+    addon.draw_kling_account(layout, prefs)
+    layout.prop.assert_any_call(prefs, "kling_api_key", text="API key")
+    assert "wm.url_open" not in [c.args[0] for c in layout.operator.call_args_list]
+
+    for waiting, action in [(True, "kling_cancel_sign_in"), (False, "kling_sign_out")]:
+        layout.reset_mock()
+        addon._kling_sign_in = {} if waiting else None
+        prefs.kling_oauth_access_token = "" if waiting else "signed-in"
+        addon.draw_kling_account(layout, prefs)
+        assert [c.args[0] for c in layout.operator.call_args_list] == ["blendermcp." + action]
+        layout.prop.assert_not_called()
+
+
+def test_kling_links_carry_the_attribution_and_api_urls_do_not(monkeypatch):
+    addon, _bpy, prefs = _load_addon(monkeypatch)
+    for domain, site in (("ai", "https://kling.ai"), ("com", "https://klingai.com")):
+        prefs.kling_domain = domain
+        ep = addon.kling_endpoints()
+        assert ep["keys"] == f"{site}/dev/api-key?src=blender-mcp-gd4y"
+        assert ep["docs"] == f"{site}/mcp/plugin?src=blender-mcp-gd4y"
+        for key in ("api", "mcp", "authorize", "token", "register", "resource"):
+            assert "src=" not in ep[key]
+    assert addon.kling_tracked("https://kling.ai/x?a=1") == "https://kling.ai/x?a=1&src=blender-mcp-gd4y"
+
+
+def test_kling_sign_in_waits_off_the_main_thread(monkeypatch):
+    import threading
+
+    addon, bpy, prefs = _load_addon(monkeypatch, kling_domain="ai")
+    monkeypatch.setattr(addon, "save_addon_preferences", lambda: None)
+    monkeypatch.setattr(addon, "_premium_tag_redraw", lambda: None)
+    timers, opened = [], []
+    bpy.app.timers = types.SimpleNamespace(
+        is_registered=lambda fn: fn in timers, register=lambda fn, **_k: timers.append(fn))
+    bpy.ops.wm = types.SimpleNamespace(url_open=lambda url: opened.append(url))
+    release = threading.Event()
+    worker = {}
+
+    def authorize(ep, open_browser=None, cancel=None, **_k):
+        worker["thread"] = threading.current_thread()
+        open_browser("https://kling.ai/auth/authorize?src=blender-mcp-gd4y")
+        release.wait(5)
+        if cancel.is_set():
+            raise RuntimeError("Kling AI sign-in was cancelled")
+        return {"access_token": "tok", "refresh_token": "rt", "expires_at": 9e9, "client_id": "c", "domain": "ai"}
+
+    monkeypatch.setattr(addon, "kling_oauth_authorize", authorize)
+
+    job = addon.kling_start_sign_in()  # returns at once, while the browser is still out
+    assert timers == [addon._kling_sign_in_timer] and addon.kling_sign_in_waiting()
+    for _ in range(200):
+        if job["auth_url"]:
+            break
+        threading.Event().wait(0.01)
+    assert worker["thread"] is not threading.main_thread()
+    assert addon._kling_sign_in_timer() == 0.25 and opened == [job["auth_url"]]
+    assert prefs.kling_oauth_access_token == ""
+
+    release.set()
+    for _ in range(200):
+        if job["done"]:
+            break
+        threading.Event().wait(0.01)
+    assert addon._kling_sign_in_timer() is None
+    assert prefs.kling_oauth_access_token == "tok" and not addon.kling_sign_in_waiting()
+
+
+def test_kling_sign_in_cancel_and_failure(monkeypatch):
+    import threading
+
+    addon, bpy, prefs = _load_addon(monkeypatch)
+    monkeypatch.setattr(addon, "_premium_tag_redraw", lambda: None)
+    bpy.ops.wm = types.SimpleNamespace(url_open=lambda url: None)
+
+    def failing(ep, open_browser=None, cancel=None, **_k):
+        raise RuntimeError("Kling OAuth client registration failed: HTTP 500")
+
+    monkeypatch.setattr(addon, "kling_oauth_authorize", failing)
+    job = addon.kling_start_sign_in()
+    for _ in range(200):
+        if job["done"]:
+            break
+        threading.Event().wait(0.01)
+    assert addon._kling_sign_in_timer() is None
+    assert addon._kling_sign_in_error == "Kling OAuth client registration failed: HTTP 500"
+
+    hold = threading.Event()
+    monkeypatch.setattr(addon, "kling_oauth_authorize", lambda ep, cancel=None, **_k: hold.wait(5) or {})
+    first = addon.kling_start_sign_in()
+    assert addon._kling_sign_in_error is None
+    addon.kling_cancel_sign_in()
+    assert first["cancel"].is_set() and not addon.kling_sign_in_waiting()
+    hold.set()
+    assert prefs.kling_oauth_access_token == ""
+
+
+def test_kling_authorize_gives_up_when_cancelled(monkeypatch):
+    import threading
+
+    addon, _bpy, _prefs = _load_addon(monkeypatch)
+    addon.requests.request = lambda *_a, **_k: _JsonResponse({"client_id": "c1"}, 201)
+    cancel = threading.Event()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        addon.kling_oauth_authorize(addon.kling_endpoints(), timeout=10, open_browser=lambda _url: cancel.set(),
+                                    cancel=cancel)
+
+
+def test_kling_api_key_cannot_run_mcp_only_models(monkeypatch):
+    addon, _bpy, _prefs = _load_addon(
+        monkeypatch, use_fal_video=True, media_video_provider="kling", kling_api_key=KLING_KEY,
+        kling_video_model="kling-video-v4_0")
+    server = addon.BlenderMCPServer()
+    status = server.get_media_status()["video"]
+    assert status["enabled"] is False and "Sign in with Kling AI" in status["message"]
+    addon.requests.request = lambda *_a, **_k: pytest.fail("nothing is sent to Kling")
+    created = server.create_media_job(media="video", prompt="x", images=["https://x/a.png"])
+    assert "Kling Video 4.0 (MCP) runs only when signed in" in created["error"]
+
+
+def test_kling_video_clip_length_follows_the_request(monkeypatch):
+    addon, _bpy, _prefs = _load_addon(
+        monkeypatch, use_fal_video=True, media_video_provider="kling", kling_api_key=KLING_KEY,
+        kling_video_model="kling-v2-6")
+    bodies = []
+    addon.requests.request = lambda method, url, json=None, **_k: (
+        bodies.append(json) or _JsonResponse({"code": 0, "data": {"task_id": "t"}}))
+    server = addon.BlenderMCPServer()
+    status = server.get_media_status()["video"]
+    assert "doesn't follow the camera move" in status["message"]
+    for asked, sent in (("10", "10"), ("5", "5"), (None, "5"), ("7", "5")):
+        server.create_media_job(media="video", prompt="x", images=["https://x/a.png"], duration=asked)
+        assert bodies[-1]["duration"] == sent
