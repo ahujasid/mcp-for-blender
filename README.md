@@ -65,7 +65,7 @@ uvx mcp-for-blender setup
 
 Already have uv? Run `uvx mcp-for-blender setup` instead.
 
-It installs [uv](https://docs.astral.sh/uv/) if needed, finds the MCP clients on your machine (Claude Desktop, Claude Code, Codex, Cursor, VS Code, Devin Desktop/Windsurf, OpenCode, Antigravity), and lets you pick which to set up. Then it installs the Blender addon and enables it. Your existing config is kept: it only adds a `blender` entry and saves a `.bak` of each file it changes.
+It installs [uv](https://docs.astral.sh/uv/) if needed, finds the MCP clients on your machine (Claude Desktop, Claude Code, Codex, Cursor, VS Code, Devin Desktop/Windsurf, OpenCode, Antigravity, AtomCode), and lets you pick which to set up. Then it installs the Blender addon and enables it. Your existing config is kept: it only adds a `blender` entry and saves a `.bak` of each file it changes.
 
 Then **fully quit and reopen your AI app** (on Windows, quit it from the system tray), open Blender, and ask it to build something. The addon starts its server when Blender opens.
 
@@ -126,7 +126,7 @@ codex mcp add blender -- uvx mcp-for-blender
 </details>
 
 <details>
-<summary><b>Cursor / VS Code / OpenCode / Antigravity</b></summary>
+<summary><b>Cursor / VS Code / OpenCode / Antigravity / AtomCode</b></summary>
 
 See [MCP Client Setup](#mcp-client-setup) below for per-client instructions and one-click install buttons.
 </details>
@@ -170,6 +170,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
   - [Visual Studio Code](#visual-studio-code)
   - [OpenCode](#opencode)
   - [Antigravity](#antigravity)
+  - [AtomCode](#atomcode)
 - [Installing the Blender Addon](#installing-the-blender-addon)
 - [Upgrading (existing users)](#upgrading-existing-users)
 - [Usage](#usage)
@@ -586,6 +587,27 @@ env = { BLENDER_HOST = "localhost", BLENDER_PORT = "9876" }
   }
 }
 ```
+
+### AtomCode
+
+Add this to `~/.atomcode/mcp.json` (or `$ATOMCODE_HOME/mcp.json`), or to `.mcp.json` in the root of a project:
+
+```json
+{
+  "mcpServers": {
+    "blender-mcp": {
+      "command": "uvx",
+      "args": ["mcp-for-blender"],
+      "env": {
+        "BLENDER_HOST": "localhost",
+        "BLENDER_PORT": "9876"
+      }
+    }
+  }
+}
+```
+
+Restart AtomCode or run `/mcp reload`. A server from a project's `.mcp.json` only starts after `/mcp trust`.
 
 ---
 

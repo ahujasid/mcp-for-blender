@@ -322,6 +322,20 @@ def test_opencode_keeps_existing_jsonc(home):
     assert oc.config_path.name == "opencode.jsonc"
 
 
+def test_atomcode_uses_its_home_folder(home):
+    def atomcode(env):
+        return [c for c in detect_clients("linux", env, lambda _: None) if c.key == "atomcode"]
+
+    assert atomcode({}) == []
+    (home / ".atomcode").mkdir()
+    assert atomcode({})[0].config_path == home / ".atomcode" / "mcp.json"
+
+    env = {"ATOMCODE_HOME": str(home / "elsewhere")}
+    assert atomcode(env) == []
+    (home / "elsewhere").mkdir()
+    assert atomcode(env)[0].config_path == home / "elsewhere" / "mcp.json"
+
+
 # --- Blender -----------------------------------------------------------------
 
 def test_addon_module_name():
