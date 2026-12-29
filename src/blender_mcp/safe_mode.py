@@ -40,6 +40,10 @@ STILL BLOCKED (security properties, not app-architecture decisions):
   * code-execution operators: `bpy.ops.script.*`, `bpy.ops.text.*`,
     `bpy.ops.preferences.*` (addon install), `bpy.ops.extensions.*`
     (extension install, the 4.2+ successor), `bpy.ops.console.*`
+  * operators that start an external program (`image.external_edit`,
+    `image.project_edit`, `render.play_rendered_anim`) and the preferences
+    that choose the program (`filepaths.image_editor`, `animation_player`,
+    `text_editor`, `text_editor_args`)
   * script search paths: `preferences.filepaths.script_directories` (3.6+)
     and the pre-3.6 `script_directory`, plus `use_scripts_auto_execute`
   * external .blend datablock loading (`wm.append`/`wm.link`/`lib_relocate`/
@@ -294,6 +298,8 @@ _FORBIDDEN_BPY_PATHS: Final[tuple[tuple[str, str], ...]] = (
     ("bpy.ops.wm.console_toggle", "exposes an interactive Python console"),
     ("bpy.ops.wm.quit_blender", "terminates the host process"),
     ("bpy.ops.render.play_rendered_anim", "launches an external player process"),
+    ("bpy.ops.image.external_edit", "launches an external image editor process"),
+    ("bpy.ops.image.project_edit", "launches an external image editor process"),
     # A new entry in the script search path is a persistent code-loading
     # location: Blender imports startup/, addons/ and modules/ from it on
     # the next launch. This is the live 3.6+ collection; the pre-3.6 string
@@ -342,6 +348,12 @@ _FORBIDDEN_BARE_ATTRS: Final[dict[str, str]] = {
     "quit_blender": "terminates the host process",
     "url_open": "opens a URL in the user's browser",
     "path_open": "opens a path with the OS handler",
+    # `bpy.ops.render` and `bpy.ops.image` can be held in a variable (`render`
+    # and `image` are ordinary data attributes, so they are not navigation
+    # names), which the dotted-path entries above cannot see.
+    "play_rendered_anim": "launches an external player process",
+    "external_edit": "launches an external image editor process",
+    "project_edit": "launches an external image editor process",
     "console_toggle": "exposes an interactive Python console",
     "as_pointer": "leaks a raw memory address usable with ctypes",
     "driver_add": "drivers evaluate python expressions on every frame",
@@ -377,6 +389,14 @@ _FORBIDDEN_ASSIGN_ATTRS: Final[dict[str, str]] = {
     # on access above; keeping this entry costs nothing on older builds.
     "script_directory": "redirects Blender's script search path",
     "use_scripts_auto_execute": "enables automatic execution of embedded scripts",
+    # The programs Blender starts for `image.external_edit`,
+    # `render.play_rendered_anim` and `text.jump_to_file_at_point`. The
+    # settings outlive the script, so the user's next click on one of those
+    # would run whatever a script left there.
+    "image_editor": "chooses the program Blender runs to edit images",
+    "animation_player": "chooses the program Blender runs to play animations",
+    "text_editor": "chooses the program Blender runs to edit text files",
+    "text_editor_args": "sets the arguments of the external text editor",
 }
 
 
