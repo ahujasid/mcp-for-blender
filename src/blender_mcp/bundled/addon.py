@@ -3031,14 +3031,6 @@ class BlenderMCPServer:
             missing = [n for n in names if bpy.data.objects.get(n) is None]
             if missing:
                 return {"error": "Objects not found in Blender: " + ", ".join(missing)}
-            bpy.ops.object.select_all(action='DESELECT')
-            for n in names:
-                obj = bpy.data.objects[n]
-                for o in [obj, *obj.children_recursive]:
-                    o.select_set(True)
-                    if o.name not in exported:
-                        exported.append(o.name)
-            bpy.context.view_layer.objects.active = bpy.data.objects[names[0]]
             use_selection = True
         elif selection_only:
             if not bpy.context.selected_objects:
@@ -3053,6 +3045,17 @@ class BlenderMCPServer:
                 bpy.ops.object.mode_set(mode='OBJECT')
         except Exception:
             pass
+
+        # Object selection operators require Object Mode.
+        if names:
+            bpy.ops.object.select_all(action='DESELECT')
+            for n in names:
+                obj = bpy.data.objects[n]
+                for o in [obj, *obj.children_recursive]:
+                    o.select_set(True)
+                    if o.name not in exported:
+                        exported.append(o.name)
+            bpy.context.view_layer.objects.active = bpy.data.objects[names[0]]
 
         directory = os.path.dirname(filepath)
         if directory:

@@ -122,6 +122,23 @@ def test_named_objects_export_with_their_children_as_glb(monkeypatch, tmp_path):
     assert exports[0]["export_format"] == "GLB"
 
 
+def test_named_export_leaves_edit_mode_before_selecting(monkeypatch, tmp_path):
+    addon = _load_addon(monkeypatch, _Objects(_Object("Chair")), [], [])
+    addon.bpy.context.object = types.SimpleNamespace(mode="EDIT")
+    ops = addon.bpy.ops.object
+    ops.mode_set = lambda mode: setattr(addon.bpy.context.object, "mode", mode)
+
+    def select_all(action):
+        assert addon.bpy.context.object.mode == "OBJECT"
+
+    ops.select_all = select_all
+    server = addon.BlenderMCPServer()
+    out = str(tmp_path / "chair.glb")
+    assert "error" in server.export_scene(out, object_names=["Missing"])
+    assert addon.bpy.context.object.mode == "EDIT"
+    assert server.export_scene(out, object_names=["Chair"])["exported"] == ["Chair"]
+
+
 def test_selection_only_exports_the_current_selection_as_fbx(monkeypatch, tmp_path):
     cube = _Object("Cube")
     exports = []
