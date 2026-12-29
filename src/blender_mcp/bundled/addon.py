@@ -4205,6 +4205,9 @@ class BlenderMCPServer:
             }
         except Exception as e:
             return {"succeed": False, "error": str(e)}
+        finally:
+            with suppress(OSError):
+                os.unlink(temp_file.name)
 
     def import_generated_asset_fal_ai(self, request_id: str, name: str):
         """Fetch the generated asset, import into blender"""
@@ -4267,6 +4270,9 @@ class BlenderMCPServer:
             }
         except Exception as e:
             return {"succeed": False, "error": str(e)}
+        finally:
+            with suppress(OSError):
+                os.unlink(temp_file.name)
     #endregion
  
     #region Sketchfab API
