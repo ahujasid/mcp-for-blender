@@ -2345,11 +2345,7 @@ class BlenderMCPServer:
                         round(float(obj.location.y), 3),
                         round(float(obj.location.z), 3),
                     ],
-                    "rotation": [
-                        round(float(obj.rotation_euler.x), 3),
-                        round(float(obj.rotation_euler.y), 3),
-                        round(float(obj.rotation_euler.z), 3),
-                    ],
+                    "rotation": [round(angle, 3) for angle in self._own_euler(obj)],
                     "scale": [
                         round(float(obj.scale.x), 3),
                         round(float(obj.scale.y), 3),
@@ -2381,11 +2377,7 @@ class BlenderMCPServer:
                         round(float(camera.location.y), 3),
                         round(float(camera.location.z), 3),
                     ],
-                    "rotation": [
-                        round(float(camera.rotation_euler.x), 3),
-                        round(float(camera.rotation_euler.y), 3),
-                        round(float(camera.rotation_euler.z), 3),
-                    ],
+                    "rotation": [round(angle, 3) for angle in self._own_euler(camera)],
                 }
                 if camera.type == "CAMERA" and camera.data:
                     camera_info["lens"] = round(float(camera.data.lens), 3)
@@ -2444,6 +2436,17 @@ class BlenderMCPServer:
             return {"error": str(e)}
 
     @staticmethod
+    def _own_euler(obj):
+        """The object's own rotation as Euler angles. rotation_euler holds it only
+        in the Euler modes; glTF imports use quaternions and leave it at 0."""
+        if obj.rotation_mode == "QUATERNION":
+            return obj.rotation_quaternion.to_euler()
+        if obj.rotation_mode == "AXIS_ANGLE":
+            angle, *axis = obj.rotation_axis_angle
+            return mathutils.Quaternion(axis, angle).to_euler()
+        return obj.rotation_euler
+
+    @staticmethod
     def _get_aabb(obj):
         """ Returns the world-space axis-aligned bounding box (AABB) of an object. """
         if obj.type != 'MESH':
@@ -2474,7 +2477,7 @@ class BlenderMCPServer:
             "name": obj.name,
             "type": obj.type,
             "location": [obj.location.x, obj.location.y, obj.location.z],
-            "rotation": [obj.rotation_euler.x, obj.rotation_euler.y, obj.rotation_euler.z],
+            "rotation": list(self._own_euler(obj)),
             "scale": [obj.scale.x, obj.scale.y, obj.scale.z],
             "visible": obj.visible_get(),
             "materials": [],
