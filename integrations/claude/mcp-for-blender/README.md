@@ -23,7 +23,7 @@ The server talks to Blender on your machine, so it doesn't run in Claude chat on
    ```
 
    Or download [`addon.py`](https://github.com/ahujasid/mcp-for-blender/blob/main/addon.py) and install it in Blender under **Edit → Preferences → Add-ons → Install…**.
-3. In Blender, enable **Interface: MCP for Blender**, open the **MCP for Blender** tab in the 3D viewport's sidebar (press <kbd>N</kbd>) and click **Connect to Claude**.
+3. In Blender, enable **Interface: MCP for Blender**, open the **MCP for Blender** tab in the 3D viewport's sidebar (press <kbd>N</kbd>) and click **Connect to MCP server**.
 4. Install the plugin. In Claude Code:
 
    ```
