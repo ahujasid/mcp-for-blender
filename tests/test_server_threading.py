@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import types
+from collections import namedtuple
 from contextlib import contextmanager
 
 from conftest import ROOT_ADDON
@@ -343,6 +344,24 @@ def test_script_output_and_ordinary_errors_still_come_back():
     assert detail["exception_type"] == "ValueError"
     assert detail["message"] == "nope"
     assert "line 2" in detail["traceback"]
+
+
+def test_object_info_reads_the_rotation_the_object_uses(monkeypatch):
+    """A glTF import leaves rotation_euler at 0 and turns the object by quaternion."""
+    zero = namedtuple("Vector", "x y z")(0.0, 0.0, 0.0)
+    euler = types.SimpleNamespace(to_euler=lambda: (0.5, 0.0, 0.0))
+    obj = types.SimpleNamespace(
+        name="Model", type="EMPTY", location=zero, scale=zero, rotation_euler=zero,
+        rotation_mode="QUATERNION", rotation_quaternion=euler,
+        rotation_axis_angle=(0.5, 1.0, 0.0, 0.0), material_slots=[], visible_get=lambda: True)
+    names = BlenderMCPServer.get_object_info.__globals__
+    monkeypatch.setitem(names, "bpy", types.SimpleNamespace(data=types.SimpleNamespace(objects={"Model": obj})))
+    monkeypatch.setitem(names, "mathutils", types.SimpleNamespace(Quaternion=lambda axis, angle: euler))
+    server = BlenderMCPServer(port=_free_port())
+
+    for mode, expected in (("QUATERNION", 0.5), ("AXIS_ANGLE", 0.5), ("XYZ", 0.0)):
+        obj.rotation_mode = mode
+        assert server.get_object_info("Model")["rotation"] == [expected, 0.0, 0.0]
 
 
 def test_factory_reset_is_refused_before_running():
