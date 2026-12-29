@@ -108,7 +108,7 @@ def line(obj, depth=0):
         parts.append("mods " + ", ".join(m.type.lower() for m in obj.modifiers))
     if "animation" in F and obj.animation_data and obj.animation_data.action:
         parts.append(f"anim {obj.animation_data.action.name}")
-    if "hidden" in F and (obj.hide_get() or obj.hide_render):
+    if "hidden" in F and (not obj.visible_get() or obj.hide_render):
         parts.append("hidden")
     if "children" in F and obj.children:
         parts.append(f"{len(obj.children)} children")
