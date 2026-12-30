@@ -289,6 +289,37 @@ def bpy_timer_registered(server):
     )
 
 
+def test_stop_wakes_an_idle_listener_before_returning(monkeypatch):
+    """Closing a listener in another thread need not wake a pending accept."""
+    accepting = threading.Event()
+    wake = threading.Event()
+
+    class IdleListener(socket.socket):
+        def accept(self):
+            accepting.set()
+            wake.wait(timeout=5)
+            raise OSError("listener stopped")
+
+        def shutdown(self, how):
+            wake.set()
+            super().shutdown(how)
+
+    server = _make_server()
+    monkeypatch.setattr(socket, "socket", IdleListener)
+    server.start()
+    worker = server.server_thread
+    assert worker is not None
+    try:
+        assert accepting.wait(timeout=5)
+        server.stop()
+        assert not worker.is_alive()
+    finally:
+        wake.set()
+        if server.running:
+            server.stop()
+        worker.join(timeout=5)
+
+
 def test_restart_rebinds_port_cleanly():
     """A stopped server must fully release the port for the next start()."""
     port = _free_port()

@@ -1633,8 +1633,14 @@ class BlenderMCPServer:
         except Exception:
             pass
 
-        # Close socket
+        # Closing from this thread alone can leave accept() waiting until
+        # its timeout, which is as long as the join below.
         if self.socket:
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # Some platforms cannot shut down a listening socket.
+                pass
             try:
                 self.socket.close()
             except:
@@ -1704,6 +1710,8 @@ class BlenderMCPServer:
                     # Just check running condition
                     continue
                 except Exception as e:
+                    if not self.running or self.socket is not listener:
+                        break
                     print(f"Error accepting connection: {str(e)}")
                     time.sleep(0.5)
             except Exception as e:
