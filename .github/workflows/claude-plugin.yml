@@ -1,0 +1,39 @@
+name: Claude plugin
+
+on:
+  pull_request:
+    paths:
+      - "integrations/claude/mcp-for-blender/**"
+      - ".github/workflows/claude-plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Check the bundled server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
+      # This also checks that .mcp.json points to the only wheel in vendor/.
+      - run: uv run --python 3.12 --frozen --with pytest pytest -q tests/test_claude_plugin.py
+      - name: Compare the Claude plugin wheel with a fresh build
+        env:
+          BLENDER_MCP_DISABLE_TELEMETRY: "1"
+        run: |
+          uv sync --frozen --no-editable
+          wheel=$(realpath integrations/claude/mcp-for-blender/vendor/*.whl)
+          cd "$RUNNER_TEMP"
+          uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 30 --output source.json \
+            --stdio -- "$GITHUB_WORKSPACE/.venv/bin/mcp-for-blender"
+          uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 60 --output plugin.json \
+            --stdio -- uvx --from "$wheel" mcp-for-blender
+          jq -e '[.normalized_events[].payload.tools[]?.name] | index("get_scene_info") != null' plugin.json
+          uvx --python 3.12 mcp-statecheck@0.2.0 compare source.json plugin.json
