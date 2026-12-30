@@ -491,7 +491,8 @@ def update_installed_addons(
             continue
         if not dry_run:
             try:
-                _backup_addon_file(path, source)
+                if _backup_addon_file(path, source) is None:
+                    raise OSError("Could not back up the existing addon")
                 shutil.copy2(source, path)
             except OSError as e:
                 results.append(AddonUpdate(path, "failed", installed, str(e)))
