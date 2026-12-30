@@ -627,7 +627,12 @@ and 3. Set `BLENDERMCP_NO_UPDATE_CHECK=1` to switch the check off.
 uvx mcp-for-blender@latest update
 ```
 
-This updates the MCP server (refreshing uv's cached copy, or upgrading a `uv tool install`) and every installed copy of the Blender addon, keeping a `.bak` of each file it replaces. It never downgrades an addon that's newer than the release, and leaves alone a copy you've edited locally. Add `--dry-run` to see what it would change first.
+This updates the MCP server (refreshing uv's cached copy, or upgrading a `uv tool install`)
+and checks each installed copy of the Blender addon. Add `--dry-run` to preview the changes.
+
+- Copies at the bundled release or newer keep their local edits.
+- Older copies are replaced even if you edited them. The updater saves the previous file
+  beside the addon as `.bak` first. If the backup fails, it leaves that copy untouched.
 
 > Use `@latest` the first time: releases older than 2.1.7 don't have the `update` command, and uvx may still have one of those cached.
 

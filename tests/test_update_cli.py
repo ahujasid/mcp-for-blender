@@ -41,7 +41,7 @@ def test_release_key_reads_bundled_addon():
 
 
 def test_updates_older_addon_in_place_with_backup(tmp_path):
-    old = _with_version((1, 0), 1)
+    old = _with_version((1, 0), 1) + "\n# my tweak\n"
     path = _install(tmp_path, "addon.py", old)
     [result] = update_installed_addons([tmp_path])
     assert result.action == "updated" and result.installed == (1, 0, 0, 1)
@@ -49,6 +49,19 @@ def test_updates_older_addon_in_place_with_backup(tmp_path):
     assert path.with_suffix(".py.bak").read_text(encoding="utf-8") == old
     # Writes over the existing file only; no second copy under another name.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["addon.py", "addon.py.bak"]
+
+
+def test_update_keeps_local_edits_when_backup_fails(tmp_path):
+    edited = _with_version((1, 0), 1) + "\n# my tweak\n"
+    path = _install(tmp_path, "blender_mcp.py", edited)
+    # copy2 treats a directory destination as a container, so occupy its
+    # would-be file too.
+    (path.with_suffix(".py.bak") / path.name).mkdir(parents=True)
+
+    [result] = update_installed_addons([tmp_path])
+
+    assert result.action == "failed"
+    assert path.read_text(encoding="utf-8") == edited
 
 
 def test_updates_addon_from_before_the_rename(tmp_path):
