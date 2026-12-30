@@ -425,6 +425,19 @@ QUICK_SAMPLES = 16 if mode in {"viewport", "camera"} else 8
 QUICK_SECONDS = 8 if mode in {"viewport", "camera"} else 3
 temp = {}  # the camera a render looks through, removed at the end
 
+def file_outputs(tree, seen):
+    """The File Output nodes in a compositor tree, those inside its groups included."""
+    if tree is None or tree in seen:
+        return []
+    seen.add(tree)
+    found = []
+    for n in tree.nodes:
+        if n.type == "OUTPUT_FILE":
+            found.append(n)
+        elif n.type == "GROUP":
+            found += file_outputs(n.node_tree, seen)
+    return found
+
 def setup_render():
     r = scene.render
     set_attr(r, "resolution_percentage", 100)
@@ -434,6 +447,12 @@ def setup_render():
     set_attr(r, "use_sequencer", False)
     for attr, value in (("file_format", "PNG"), ("color_mode", "RGBA"), ("color_depth", "8")):
         set_attr(r.image_settings, attr, value)
+    # File Output nodes write on every render, write_still or not: left on, a look
+    # would replace the user's finished files with its preview. Muting them keeps
+    # the rest of the compositor in the picture. Blender 5.0 moved the tree.
+    compositor = getattr(scene, "compositing_node_group", None) or getattr(scene, "node_tree", None)
+    for node in file_outputs(compositor, set()):
+        set_attr(node, "mute", True)
     samples = None
     if r.engine == "CYCLES":
         c = scene.cycles
