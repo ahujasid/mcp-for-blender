@@ -144,6 +144,79 @@ def smoke(root):
             pass
         else:
             raise AssertionError(invalid)
+
+    # Visual operations: compare (2-point alignment + crop + grid) and expose (poke-through).
+    v_run = runpy.run_path(str(source.with_name("plus_visual.py")))["run"]
+    img_l = bpy.data.images.new("left_cmp", width=64, height=48, alpha=True)
+    arr_l = np.zeros((48, 64, 4), dtype=np.float32)
+    arr_l[:, :, 3] = 1.0
+    arr_l[20:28, 16:48, 1] = 0.9
+    img_l.pixels.foreach_set(arr_l.ravel())
+    img_l.file_format = "PNG"
+    img_l.filepath_raw = str(root / "left_cmp.png")
+    img_l.save()
+    bpy.data.images.remove(img_l)
+
+    img_r = bpy.data.images.new("right_cmp", width=128, height=96, alpha=True)
+    arr_r = np.zeros((96, 128, 4), dtype=np.float32)
+    arr_r[:, :, 3] = 1.0
+    arr_r[40:56, 32:96, 2] = 0.9
+    img_r.pixels.foreach_set(arr_r.ravel())
+    img_r.file_format = "PNG"
+    img_r.filepath_raw = str(root / "right_cmp.png")
+    img_r.save()
+    bpy.data.images.remove(img_r)
+
+    cmp_out = v_run(root, {
+        "op": "compare",
+        "left": "left_cmp.png",
+        "right": "right_cmp.png",
+        "output": "compared.png",
+        "align": {"left": [[16, 24], [48, 24]], "right": [[32, 48], [96, 48]]},
+        "crop": [0.1, 0.1, 0.9, 0.9],
+        "grid": 4,
+    })
+    assert cmp_out["cropped"] is True and abs(cmp_out["aligned"]["scale"] - 0.5) < 1e-4, cmp_out
+    assert cmp_out["grid"]["lines_x"] >= 3 and (root / "compared.png").stat().st_size > 64
+
+    # Expose: hidden inner mesh stays silent, protruding inner corner is detected & highlighted red.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0, 0, 0))
+    shell = bpy.context.object
+    shell.name = "外殼_body"
+    bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0, 0, 0))
+    hidden = bpy.context.object
+    hidden.name = "內件_hidden"
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0.95, 0.95, -0.85))
+    poke = bpy.context.object
+    poke.name = "內件_poke"
+    bpy.context.view_layer.update()
+
+    exp = v_run(root, {
+        "op": "expose",
+        "outer": ["外殼_*"],
+        "inner": ["內件_*"],
+        "output_dir": "expose_smoke",
+        "size": [256, 192],
+    })
+    assert exp["clean"] is False, exp
+    assert [e["object"] for e in exp["exposed"]] == ["內件_poke"], exp
+    assert exp["exposed"][0]["max_area_mm2"] > 0 and exp["views"]
+    red_img = bpy.data.images.load(str(root / exp["views"][0]["image"]), check_existing=False)
+    px = np.array(red_img.pixels[:], dtype=np.float32).reshape(-1, 4)
+    bpy.data.images.remove(red_img)
+    assert ((px[:, 0] > 0.85) & (px[:, 1] < 0.2) & (px[:, 2] < 0.2)).sum() >= 2
+
+    poke.location = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    clean_exp = v_run(root, {
+        "op": "expose",
+        "outer": ["外殼_*"],
+        "inner": ["內件_*"],
+        "output_dir": "expose_clean",
+        "size": [160, 120],
+    })
+    assert clean_exp["clean"] is True and clean_exp["exposed"] == []
     print("PLUS_SCENE_SMOKE", json.dumps([change, result, updated, restore]))
 
 

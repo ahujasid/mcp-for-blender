@@ -65,6 +65,49 @@ def main():
     second.location.x = 1
     pair = inspect({"objects": [sphere.name, second.name], "checks": ["collision"]})
     assert pair["pairs"][0]["collision"]
+
+    # Wildcard and collection: selectors with two-group cross-only comparison.
+    col = bpy.data.collections.new("輪子")
+    scene.collection.children.link(col)
+    dark0 = a.copy()
+    dark0.data = a.data.copy()
+    dark0.modifiers.clear()
+    dark0.name = "車身_dark_0"
+    dark0.location = (10, 0, 0)
+    scene.collection.objects.link(dark0)
+    dark1 = dark0.copy()
+    dark1.name = "車身_dark_1"
+    dark1.location = (20, 0, 0)
+    scene.collection.objects.link(dark1)
+
+    wheels = []
+    for idx, x_pos in enumerate((10.5, 30.0, 40.0)):
+        w = dark0.copy()
+        w.name = f"輪_{idx}"
+        w.location = (x_pos, 0, 0)
+        col.objects.link(w)
+        wheels.append(w)
+    bpy.context.view_layer.update()
+
+    cross = inspect({
+        "objects": ["車身_dark*"],
+        "against": ["collection:輪子"],
+        "checks": ["collision", "clearance"],
+        "clearance_mm": 0.5,
+    })
+    assert cross["groups"] == {
+        "objects": ["車身_dark_0", "車身_dark_1"],
+        "against": ["輪_0", "輪_1", "輪_2"],
+    }, cross["groups"]
+    assert cross["total_pairs"] == 6, cross
+    assert len(cross["pairs"]) == 6
+    # Closest pair (overlapping at x=10 vs 10.5 on size-2 cube) is ranked first.
+    assert cross["pairs"][0]["objects"] == ["車身_dark_0", "輪_0"]
+    assert cross["pairs"][0]["collision"] is True
+    # No intra-group pairs like (車身_dark_0, 車身_dark_1) or (輪_1, 輪_2).
+    for row_pair in cross["pairs"]:
+        left_n, right_n = row_pair["objects"]
+        assert left_n.startswith("車身_dark_") and right_n.startswith("輪_"), row_pair
     print("plus_inspect_smoke passed")
 
 

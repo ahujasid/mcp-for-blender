@@ -245,13 +245,11 @@ def _replace(root, state, name, script, dependencies, owner, old, cache, key):
                 raise ValueError(f"{name} references objects outside its own part")
             _write(_state_path(state, key + ".json"),
                    dict(file=cache.name, sha256=_hash_file(cache)))
-    except BaseException as exc:
+    except BaseException:
         for obj in set(bpy.data.objects) - before:
             bpy.data.objects.remove(obj, do_unlink=True)
         for obj, original in originals:
             obj.name = original
-        if isinstance(exc, SystemExit):
-            raise RuntimeError(f"Builder for {name} exited early") from exc
         raise
     for obj in old:
         bpy.data.objects.remove(obj, do_unlink=True)

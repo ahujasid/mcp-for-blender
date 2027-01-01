@@ -1,8 +1,9 @@
 """Read-only, current-frame mesh diagnostics. Loaded inside Blender."""
 
+from fnmatch import fnmatchcase
+from itertools import combinations
 import math
 import os
-from itertools import combinations, islice
 
 import bpy
 from mathutils import Vector
@@ -11,6 +12,68 @@ from mathutils.geometry import intersect_line_line
 from mathutils.kdtree import KDTree
 
 _CHECKS = ("measure", "collision", "geometry", "clearance", "materials")
+
+
+def resolve_mesh_objects(scene, selectors, *, allow_all: bool = False) -> tuple[list[str], list[str]]:
+    """Expand exact names, wildcards (*, ?, [) and collection:<name> selectors to scene mesh names."""
+    if selectors is None or selectors == []:
+        if allow_all:
+            return [o.name for o in scene.objects if o.type == "MESH"], []
+        raise ValueError("objects must be a non-empty list of selectors")
+    if not isinstance(selectors, list) or not all(isinstance(n, str) and n.strip() for n in selectors):
+        raise ValueError("objects must be a list of non-empty selector strings")
+
+    matched: list[str] = []
+    unmatched: list[str] = []
+    mesh_objects = sorted((o for o in scene.objects if o.type == "MESH"), key=lambda o: o.name)
+
+    for sel in selectors:
+        if sel in scene.objects:
+            obj = scene.objects[sel]
+            if obj.type == "MESH":
+                matched.append(obj.name)
+            else:
+                unmatched.append(sel)
+            continue
+
+        if sel.startswith("collection:"):
+            cname = sel[len("collection:"):]
+            if not cname:
+                raise ValueError("collection: selector requires a collection name")
+            cols = []
+            collections = scene.collection.children_recursive
+            exact_col = next((c for c in collections if c.name == cname), None)
+            if exact_col is not None:
+                cols = [exact_col]
+            elif any(ch in cname for ch in "*?["):
+                cols = [
+                    c for c in sorted(collections, key=lambda c: c.name)
+                    if fnmatchcase(c.name, cname)
+                ]
+            found = sorted({
+                o.name for col in cols for o in col.all_objects
+                if o.name in scene.objects and o.type == "MESH"
+            })
+            if found:
+                matched.extend(found)
+            else:
+                unmatched.append(sel)
+            continue
+
+        if any(ch in sel for ch in "*?["):
+            found = [o.name for o in mesh_objects if fnmatchcase(o.name, sel)]
+            if found:
+                matched.extend(found)
+            else:
+                unmatched.append(sel)
+            continue
+
+        unmatched.append(sel)
+
+    dedup_matched = list(dict.fromkeys(matched))
+    matched_set = set(dedup_matched)
+    dedup_unmatched = [u for u in dict.fromkeys(unmatched) if u not in matched_set]
+    return dedup_matched, dedup_unmatched
 
 
 def _materials(obj, mesh):
@@ -92,6 +155,16 @@ class _Surface:
         self.points = points
         self.triangles = triangles
         self.closed = closed
+        self.aabb_min = (
+            min(p.x for p in points),
+            min(p.y for p in points),
+            min(p.z for p in points),
+        )
+        self.aabb_max = (
+            max(p.x for p in points),
+            max(p.y for p in points),
+            max(p.z for p in points),
+        )
         self.tree = BVHTree.FromPolygons(points, triangles, all_triangles=True)
         edges = set()
         parent = {}
@@ -143,6 +216,20 @@ class _Surface:
         return False
 
 
+def _aabb_gap(a: _Surface | None, b: _Surface | None) -> float:
+    if a is None or b is None:
+        return float("inf")
+    sq = 0.0
+    for i in range(3):
+        if a.aabb_max[i] < b.aabb_min[i]:
+            d = b.aabb_min[i] - a.aabb_max[i]
+            sq += d * d
+        elif b.aabb_max[i] < a.aabb_min[i]:
+            d = a.aabb_min[i] - b.aabb_max[i]
+            sq += d * d
+    return math.sqrt(sq)
+
+
 def _gap(a, b):
     """Vertex/face minima plus interior edge/edge minima on triangulated surfaces."""
     best = min(y.tree.find_nearest(p)[3] for x, y in ((a, b), (b, a)) for p in x.vertices)
@@ -177,6 +264,8 @@ def _pair(a, b, scale, threshold, distance):
     if not a or not b:
         return {"collision": None, "surface_gap_mm": None, "clearance_ok": None,
                 "reason": "surface_unavailable"}
+    if not distance and _aabb_gap(a, b) > 0.0:
+        return {"collision": False, "containment": False, "surface_gap_mm": None, "clearance_ok": None}
     overlap = a.overlaps(b)
     gap = 0. if overlap else _gap(a, b) if distance else None
     contained = False
@@ -203,13 +292,13 @@ def _pair(a, b, scale, threshold, distance):
 
 
 def inspect_scene(request: dict) -> dict:
-    """Measure evaluated world meshes; motion offsets translate the first mesh only."""
+    """Measure evaluated world meshes; supports wildcards, collection: and two-group against comparisons."""
     checks = request.get("checks", list(_CHECKS))
     if not isinstance(checks, list) or not checks or any(c not in _CHECKS for c in checks):
         raise ValueError(f"checks must be a nonempty subset of {_CHECKS}")
     limit = request.get("limit", 20)
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be 1..100")
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("limit must be 1..500")
     threshold = request.get("clearance_mm", 10)
     if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0:
         raise ValueError("clearance_mm must be finite and nonnegative")
@@ -221,67 +310,158 @@ def inspect_scene(request: dict) -> dict:
         any(type(n) not in (int, float) or not math.isfinite(n) for n in v) for v in offsets
     ):
         raise ValueError("motion_offsets_mm accepts up to 32 XYZ triples")
-    names = request.get("objects")
-    if names is None or names == []:
-        names = [o.name for o in scene.objects if o.type == "MESH"]
-    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
-        raise ValueError("objects must be a list of names")
-    names = list(dict.fromkeys(names))
+
+    objects_sel = request.get("objects")
+    against_sel = request.get("against") if "against" in request else request.get("other_objects")
+    if "groups" in request and request["groups"] is not None:
+        if objects_sel is not None or against_sel is not None:
+            raise ValueError("Specify either objects (+ optional against) or groups, not both")
+        groups = request["groups"]
+        if not isinstance(groups, list) or len(groups) != 2:
+            raise ValueError("groups must be a 2-element list [group_a, group_b]")
+        objects_sel, against_sel = groups[0], groups[1]
+
+    two_group = against_sel is not None
+    if two_group:
+        group_a, un_a = resolve_mesh_objects(scene, objects_sel, allow_all=False)
+        group_b, un_b = resolve_mesh_objects(scene, against_sel, allow_all=False)
+        unmatched = list(dict.fromkeys(un_a + un_b))
+        matched_names = list(dict.fromkeys(group_a + group_b))
+        eval_limit = max(limit, 250)
+    else:
+        group_a, unmatched = resolve_mesh_objects(scene, objects_sel, allow_all=True)
+        group_b = []
+        matched_names = group_a
+        eval_limit = limit
+
+    all_display = matched_names + [u for u in unmatched if u not in set(matched_names)]
     pair_checks = bool(set(checks) & {"collision", "measure", "clearance"} or offsets)
-    result = {"mm_per_unit": scale, "objects": [], "pairs": [], "clearance_mm": threshold,
-              "truncated": len(names) > limit}
+    result: dict = {
+        "mm_per_unit": scale,
+        "objects": [],
+        "pairs": [],
+        "clearance_mm": threshold,
+        "truncated": len(all_display) > limit,
+    }
+    if two_group:
+        result["groups"] = {"objects": group_a, "against": group_b}
+    if unmatched:
+        result["unmatched"] = unmatched
+
     graph = bpy.context.evaluated_depsgraph_get()
-    surfaces = {}
-    for name in names[:limit]:
+    surfaces: dict[str, _Surface | None] = {}
+    need_multi = len(matched_names) > 1
+
+    to_process = list(dict.fromkeys(all_display[:limit] + (matched_names[:eval_limit] if two_group else [])))
+    if two_group and len(matched_names) > eval_limit:
+        result["truncated"] = True
+
+    for idx, name in enumerate(to_process):
+        include_row = idx < limit
         row = {"name": name[:256]}
-        result["objects"].append(row)
+        if include_row:
+            result["objects"].append(row)
         obj = scene.objects.get(name)
         if not obj or obj.type != "MESH":
             row["error"] = "missing_or_non_mesh"
             continue
         evaluated = obj.evaluated_get(graph)
         mesh = evaluated.data
-        if "materials" in checks:
+        if include_row and "materials" in checks:
             row["materials"] = _materials(evaluated, mesh)
         if not mesh.vertices:
             row["error"] = "empty_mesh"
             continue
-        if not (pair_checks or "geometry" in checks):
+        if not (pair_checks or (include_row and "geometry" in checks)):
             continue
         world = evaluated.matrix_world
         points = [world @ v.co for v in mesh.vertices]
         if not all(math.isfinite(n) for p in points for n in p):
             row["error"] = "nonfinite_coordinates"
             continue
-        if "measure" in checks:
+        if include_row and "measure" in checks:
             row["dimensions_mm"] = [
                 round((max(p[i] for p in points) - min(p[i] for p in points)) * scale, 6)
                 for i in range(3)
             ]
-        if not ("geometry" in checks or pair_checks and len(names) > 1):
+        if not ((include_row and "geometry" in checks) or (pair_checks and need_multi)):
             continue
         triangles = [tuple(t.vertices) for t in mesh.loop_triangles]
         stats = _topology(mesh, points, triangles)
-        if "geometry" in checks:
+        if include_row and "geometry" in checks:
             row["geometry"] = stats
-        if pair_checks:
+        if pair_checks and need_multi:
             surfaces[name] = None
             if not triangles or stats["degenerate_triangles"] or len(triangles) > 50000:
                 row["surface_error"] = "empty_degenerate_or_over_50000_triangles"
             else:
                 surfaces[name] = _Surface(points, triangles, stats["closed"])
 
+    if not pair_checks or not need_multi:
+        return result
+
     distance = "measure" in checks or "clearance" in checks or bool(offsets)
-    pairs = list(islice(combinations(surfaces, 2), limit + 1))
-    result["truncated"] |= len(pairs) > limit
-    for left, right in pairs[:limit]:
+    if two_group:
+        seen_keys: set[frozenset[str]] = set()
+        candidates: list[tuple[str, str]] = []
+        for left in group_a:
+            if left not in surfaces:
+                continue
+            for right in group_b:
+                if right not in surfaces or left == right:
+                    continue
+                pair_key = frozenset((left, right))
+                if pair_key in seen_keys:
+                    continue
+                seen_keys.add(pair_key)
+                candidates.append((left, right))
+        result["total_pairs"] = len(candidates)
+    else:
+        candidates = list(combinations(surfaces, 2))
+
+    result["truncated"] |= len(candidates) > limit
+
+    if len(candidates) <= limit and not two_group:
+        ordered_candidates = candidates
+    else:
+        ordered_candidates = sorted(
+            candidates,
+            key=lambda pair: _aabb_gap(surfaces.get(pair[0]), surfaces.get(pair[1])),
+        )
+
+    evaluated_rows: list[dict] = []
+    gap_cutoff = float("inf")
+    group_a_set = set(group_a)
+
+    for left, right in ordered_candidates:
         a, b = surfaces[left], surfaces[right]
+        lower_bound = _aabb_gap(a, b)
+        if (len(evaluated_rows) >= limit and not offsets
+                and lower_bound > 0.0 and lower_bound > gap_cutoff):
+            break
         row = {"objects": [left, right], **_pair(a, b, scale, threshold, distance)}
-        if offsets and left == names[0] and a and b:
+        if offsets and a and b and (left in group_a_set if two_group else left == group_a[0]):
             row["motion"] = []
             for offset in offsets:
                 shift = Vector(offset) / scale
                 moved = _Surface([p + shift for p in a.points], a.triangles, a.closed)
                 row["motion"].append({"offset_mm": offset, **_pair(moved, b, scale, threshold, True)})
-        result["pairs"].append(row)
+        evaluated_rows.append(row)
+        if len(evaluated_rows) >= limit and distance and not offsets:
+            finite_gaps = sorted(
+                (0.0 if r.get("collision") else (r["surface_gap_mm"] / scale))
+                for r in evaluated_rows
+                if r.get("collision") or r.get("surface_gap_mm") is not None
+            )
+            if len(finite_gaps) >= limit:
+                gap_cutoff = finite_gaps[limit - 1]
+
+    if two_group or len(candidates) > limit:
+        evaluated_rows.sort(
+            key=lambda r: (
+                0 if r.get("collision") is True else (1 if r.get("clearance_ok") is False else 2),
+                r["surface_gap_mm"] if r.get("surface_gap_mm") is not None else float("inf"),
+            )
+        )
+    result["pairs"] = evaluated_rows[:limit]
     return result
