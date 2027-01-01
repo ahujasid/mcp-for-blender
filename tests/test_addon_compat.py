@@ -58,3 +58,23 @@ def test_tripo_explains_itself_when_the_addon_has_no_tripo(monkeypatch, kwargs):
     _connect(monkeypatch, 9, error="Unknown command type: x")
     out = asyncio.run(server.generate_3d(None, **kwargs))
     assert out == f"Error: {server.TRIPO_UNAVAILABLE}"
+
+
+@pytest.mark.parametrize("call", [
+    lambda: server.look(None, shading="solid"),
+    lambda: server.look(None, image="Render Result"),
+    lambda: server.import_asset(None, source="polyhaven", id="chair", asset_type="models"),
+])
+@pytest.mark.parametrize("protocol, blames_addon", [(None, False), (9, True)])
+def test_a_closed_blender_is_not_blamed_on_the_addon(monkeypatch, call, protocol, blames_addon):
+    def closed():
+        raise Exception("Could not connect to Blender at localhost:9876.")
+
+    _connect(monkeypatch, protocol)
+    if protocol is not None:
+        monkeypatch.setattr(server._addon_handshake, "up_to_date", False)
+    monkeypatch.setattr(server, "get_blender_connection", closed)
+    out = asyncio.run(call())
+    text = out if isinstance(out, str) else out.content[0].text
+    assert "Could not connect to Blender" in text
+    assert (server.ADDON_UPDATE_HINT in text) is blames_addon
