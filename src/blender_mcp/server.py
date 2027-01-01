@@ -19,6 +19,9 @@ import hashlib
 import re
 import subprocess
 
+from . import plus_tools
+from .plus_shared import guard
+
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
 from .telemetry_decorator import add_telemetry, observe_tool, telemetry_tool, trajectory_tool
@@ -229,7 +232,8 @@ class BlenderConnection:
         # Hold the lock across send+receive: the response is matched to the
         # command purely by ordering on the stream, so overlapping calls would
         # hand each other's responses back.
-        with self._lock:
+        live_guard = guard(f"gui:{self.port}") if plus_tools.ENABLED else contextlib.nullcontext()
+        with self._lock, live_guard:
             # The Viewport app watches these to recapture once Blender goes quiet.
             viewport_store.command_started()
             try:
@@ -317,6 +321,11 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
         except Exception as e:
             logger.debug(f"Failed to record startup telemetry: {e}")
 
+        # A headless client needs no GUI socket. Connect lazily on its first live operation.
+        if plus_tools.ENABLED:
+            yield {}
+            return
+
         # Try to connect to Blender on startup to verify it's available
         try:
             # This will initialize the global connection if needed
@@ -381,6 +390,9 @@ and generate_video (the camera's animation re-rendered as realistic video). Both
 files and cost the user money or Premium credits. render_cloud is the final render: the scene itself
 with Cycles on cloud GPUs, paid from the user's RenderBoy credit, so ask first; previews stay local
 with look. render_cloud without job starts a new paid render."""
+
+if plus_tools.ENABLED:
+    SERVER_INSTRUCTIONS = plus_tools.INSTRUCTIONS
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -3158,8 +3170,14 @@ def _log_client_features(session) -> None:
     )
 
 
+if plus_tools.ENABLED:
+    plus_tools.register(mcp, get_blender_connection)
+
+
 async def _list_tools_for_client():
     tools = await mcp.list_tools()
+    if plus_tools.ENABLED:
+        tools = plus_tools.visible(tools)
     try:
         session = mcp.get_context().session
     except Exception:

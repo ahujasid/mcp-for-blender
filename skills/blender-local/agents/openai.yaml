@@ -1,0 +1,3 @@
+interface:
+  display_name: "Blender Local"
+  short_description: "Queue local Blender jobs and inspect geometry"
