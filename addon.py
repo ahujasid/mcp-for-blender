@@ -1994,7 +1994,11 @@ class BlenderMCPServer:
             except Exception as e:
                 print(f"Error in handler: {str(e)}")
                 traceback.print_exc()
-                return {"status": "error", "message": str(e)}
+                response = {"status": "error", "message": str(e)}
+                if cmd_type == "execute_code" and getattr(e, "script_stdout", ""):
+                    response["stdout"] = e.script_stdout[-2048:]
+                    response["stdout_truncated"] = len(e.script_stdout) > 2048
+                return response
         else:
             return {"status": "error", "message": f"Unknown command type: {cmd_type}"}
 
@@ -2676,12 +2680,11 @@ class BlenderMCPServer:
         # This is powerful but potentially dangerous - use with caution
         if _FACTORY_RESET_RE.search(code):
             raise Exception(FACTORY_RESET_MESSAGE)
+        capture_buffer = io.StringIO()
         try:
             # Create a local namespace for execution
             namespace = {"bpy": bpy}
 
-            # Capture stdout during execution, and return it as result
-            capture_buffer = io.StringIO()
             with redirect_stdout(capture_buffer), _script_context():
                 exec(code, namespace)
 
@@ -2699,13 +2702,17 @@ class BlenderMCPServer:
             # instead of collapsing everything into one string. Callers that ran
             # a multi-line script otherwise cannot tell which line failed.
             tb = traceback.format_exc()
-            raise Exception(
+            error = Exception(
                 json.dumps({
                     "exception_type": type(e).__name__,
                     "message": message,
                     "traceback": tb,
                 })
             )
+            # Keep printed data out of the exception text logged by both ends.
+            if not capture_buffer.closed:
+                error.script_stdout = capture_buffer.getvalue()
+            raise error
 
     # ------------------------------------------------------------------
     # Documentation / introspection helpers.
