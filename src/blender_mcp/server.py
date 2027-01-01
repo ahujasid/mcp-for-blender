@@ -125,6 +125,15 @@ TIMEOUT_MESSAGE = (
 )
 
 
+class _ScriptError(Exception):
+    """An add-on script failure, distinct from a transport error."""
+
+    def __init__(self, response):
+        super().__init__(response.get("message", "Unknown error from Blender"))
+        self.stdout = response.get("stdout", "")
+        self.truncated = response.get("stdout_truncated", False)
+
+
 @dataclass
 class BlenderConnection:
     host: str
@@ -266,6 +275,8 @@ class BlenderConnection:
             
             if response.get("status") == "error":
                 logger.error(f"Blender error: {response.get('message')}")
+                if command_type == "execute_code":
+                    raise _ScriptError(response)
                 raise Exception(response.get("message", "Unknown error from Blender"))
             
             return response.get("result", {})
@@ -290,6 +301,8 @@ class BlenderConnection:
             logger.error(f"Error communicating with Blender: {str(e)}")
             # Don't try to reconnect here - let the get_blender_connection handle reconnection
             self.disconnect()
+            if isinstance(e, _ScriptError):
+                raise
             raise Exception(f"Communication error with Blender: {str(e)}")
 
 @asynccontextmanager
@@ -948,7 +961,11 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
             traceback_text = detail["traceback"]
         except (ValueError, KeyError, TypeError):
             return f"Error executing code: {str(e)}"
-        return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
+        result = f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
+        if isinstance(e, _ScriptError) and e.stdout:
+            suffix = " (truncated)" if e.truncated else ""
+            result += f"\n\nOutput before failure{suffix}:\n{e.stdout}"
+        return result
 
 
 def _polyhaven_credit(result):

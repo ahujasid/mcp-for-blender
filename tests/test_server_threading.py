@@ -345,6 +345,22 @@ def test_script_output_and_ordinary_errors_still_come_back():
     assert "line 2" in detail["traceback"]
 
 
+def test_script_error_returns_only_the_tail_of_stdout(monkeypatch):
+    server = BlenderMCPServer(port=_free_port())
+    namespace = server._execute_command_internal.__globals__
+    monkeypatch.setitem(namespace, "addon_setting", lambda *args: False)
+    monkeypatch.setitem(namespace, "renderboy_enabled", lambda: False)
+    monkeypatch.setitem(namespace, "get_renderboy_status", lambda: {})
+    code = "print('x' * 5000)\nprint('最後一步')\nraise ValueError('nope')"
+    reply = server._execute_command_internal({"type": "execute_code", "params": {"code": code}})
+    assert reply["status"] == "error"
+    assert "line 3" in json.loads(reply["message"])["traceback"]
+    assert "最後一步" not in reply["message"]
+    assert reply["stdout"].endswith("最後一步\n")
+    assert len(reply["stdout"]) <= 2048
+    assert reply["stdout_truncated"] is True
+
+
 def test_factory_reset_is_refused_before_running():
     """#437: read_factory_settings disables the add-on and closes the socket for good."""
     server = BlenderMCPServer(port=_free_port())

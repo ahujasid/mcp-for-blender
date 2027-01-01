@@ -8,6 +8,8 @@ the socket must be closed so the addon skips the command if it hasn't run yet.
 connection was the only symptom. The error must say what's on disk.
 """
 
+import asyncio
+import json
 import socket
 
 import pytest
@@ -21,6 +23,22 @@ def _listener():
     sock.bind(("localhost", 0))
     sock.listen(1)
     return sock
+
+
+@pytest.mark.parametrize("output", [{}, {"stdout": "step two\n", "stdout_truncated": True}])
+def test_script_error_survives_socket_error_handling(monkeypatch, output):
+    detail = {"exception_type": "ValueError", "message": "nope", "traceback": "line 3\nValueError: nope"}
+    reply = {"status": "error", "message": json.dumps(detail), **output}
+    client, peer = socket.socketpair()
+    with client, peer:
+        peer.sendall(json.dumps(reply).encode())
+        conn = server.BlenderConnection(host="localhost", port=0, sock=client)
+        monkeypatch.setattr(server, "get_blender_connection", lambda: conn)
+        result = asyncio.run(server.execute_blender_code(ctx=None, code="pass"))
+    assert "ValueError: nope" in result
+    assert detail["traceback"] in result
+    assert ("step two" in result) == bool(output)
+    assert ("truncated" in result) == bool(output)
 
 
 def test_timeout_reports_busy_blender_and_closes_socket(monkeypatch):
