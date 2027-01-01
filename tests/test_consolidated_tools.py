@@ -4,6 +4,8 @@ through execute_code."""
 import ast
 import asyncio
 
+import pytest
+
 from blender_mcp import blender_scripts, guides, server
 from blender_mcp.openai_apps import is_app_only
 
@@ -189,3 +191,14 @@ def test_look_caption_for_images():
     assert server._look_caption({"mode": "image", "image": "Render Result", "original_size": [1920, 1080],
                                  "width": 768, "height": 432}) == \
         "Image 'Render Result', 1920x1080, shown at 768x432."
+
+
+@pytest.mark.parametrize("info, texts", [
+    ({"mode": "viewport"}, []),
+    ({"mode": "viewport", "render": {"engine": "CYCLES", "samples": 16, "seconds": 2.0}}, ["Quick render"]),
+])
+def test_look_sends_no_empty_text_block(monkeypatch, info, texts):
+    monkeypatch.setattr(server, "_look_png", lambda args: (b"png", info))
+    result = server._look_via_script({})
+    assert result.content[0].type == "image"
+    assert [c.text[:12] for c in result.content[1:]] == texts

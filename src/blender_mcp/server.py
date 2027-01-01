@@ -1792,7 +1792,11 @@ class _LookRefused(Exception):
 
 def _look_via_script(args: dict) -> CallToolResult:
     png, info = _look_png(args)
-    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+    content = [_png_content(png)]
+    # A plain viewport has no caption: leave the block out rather than send it empty.
+    if caption := _look_caption(info):
+        content.append(TextContent(type="text", text=caption))
+    return CallToolResult(content=content)
 
 
 def _look_png(args: dict) -> tuple[bytes, dict]:
