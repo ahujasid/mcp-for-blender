@@ -21,7 +21,7 @@ CORE = {"get_scene_info", "get_addon_status", "execute_blender_code", "look",
 PROFILES = {"local": CORE, "assets": CORE | {"search_assets", "import_asset"}, "all": None}
 PROFILE = os.environ.get("BLENDER_MCP_PROFILE", "local")
 _JOB_OPS = {
-    "inspect", "summary", "diff", "rebuild", "crop", "batch",
+    "quality", "image_diff", "inspect", "summary", "diff", "rebuild", "crop", "batch",
     "render", "snapshot", "script", "expose", "protrude", "compare",
 }
 INSTRUCTIONS = """Local Blender. Use local_project(action='help') for schemas and version checks.
@@ -47,7 +47,7 @@ GUIDE = {
         "save_as='fresh.blend', after=['prev_job_id'], client='claude'|'codex', timeout_seconds=600, "
         "gpu=false, threads, memory_mb, vram_mb (also accepted in resources), fold_deprecations=true. "
         "Create-only by default. Set overwrite=true for named PNG/JPEG/WebP image outputs on "
-        "script/render/compare/expose or batch. Never replaces .blend."
+        "script/render/compare/image_diff/expose or batch. Never replaces .blend."
     ),
     "batch": (
         "steps=[{op:...},...] up to 64 ordered operations in a single scene. Set blend, save_as and "
@@ -73,6 +73,17 @@ GUIDE = {
     ),
     "import_scene": "GUI only. Appends a trusted source='result.blend' as a separate scene, switches to it and preserves the previous scene. Set scene if ambiguous.",
     "summary": "limit=8. snapshot: output='fresh.blend'. Live mode accepts expected_file for checking.",
+    "image_diff": (
+        "Same-size before/after images, output='heat.png', optional crop_output='detail.png', "
+        "threshold=0.03 (0..1). Returns changed_pixels, changed_percent, bbox_xyxy (top-left, "
+        "exclusive end), ssim. No changes: null box and full after crop. Pass dependencies as "
+        "local_job(after=[job_id]) outside request."
+    ),
+    "quality": (
+        "Check scene meshes for geometry, surface intersections, UV and material/texture problems. "
+        "Optional objects=['Door*','collection:Walls'], limit=50 issue rows. Check clean and complete. Optional symmetry_axis (X/Y/Z, world origin), symmetry_tolerance_mm=0.1. "
+        "Put before render in batch with fail_on_issues=true to stop on findings or incomplete checks."
+    ),
     "inspect": (
         "objects=[names, '車身_dark*' wildcards, or 'collection:輪子'], optional against=[second group] "
         "for cross-group checks without intra-group all-pairs. checks=['measure','geometry','collision',"

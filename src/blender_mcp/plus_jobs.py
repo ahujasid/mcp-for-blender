@@ -487,7 +487,7 @@ def submit(root: Path, request: dict, *, client: str | None = None,
     if not isinstance(raw, dict):
         raise ValueError("request must be an object")
     req_client = raw.pop("client", None)
-    if (raw.get("op") in ("crop", "compare")
+    if (raw.get("op") in ("crop", "compare", "image_diff")
             and "before" in raw and isinstance(raw.get("after"), str)):
         req_after = raw.pop("after_jobs", None)
     else:

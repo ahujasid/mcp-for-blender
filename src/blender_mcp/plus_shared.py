@@ -148,6 +148,10 @@ def image_targets(root, step, default=False):
         if op == "render" and (paths := render_paths(root, step)):
             return set(paths)
         names = [step["output"]]
+    elif op == "image_diff":
+        names = [step.get("output")]
+        if "crop_output" in step:
+            names.append(step["crop_output"])
     elif op == "script":
         names = step.get("outputs")
         if not isinstance(names, list) or not names:
@@ -170,7 +174,7 @@ def image_targets(root, step, default=False):
         return {p for p in allowed if p.is_file() and not p.is_symlink()}
     else:
         if step.get("overwrite"):
-            raise ValueError("overwrite only applies to script, render, compare or expose")
+            raise ValueError("overwrite only applies to script, render, compare, image_diff or expose")
         return set()
     targets = set()
     for name in names:
@@ -276,6 +280,15 @@ def job_paths(root, request):
             if not isinstance(key, str):
                 raise ValueError("snapshot must be a name")
             writes.add(root / ".blender-mcp" / "scene" / hashlib.sha256(key.encode()).hexdigest())
+        elif op == "image_diff":
+            sources = {inside(root, step.get(k)) for k in ("before", "after")}
+            outputs = [inside(root, step.get("output"), ".png")]
+            if "crop_output" in step:
+                outputs.append(inside(root, step["crop_output"], ".png"))
+            if len(set(outputs)) != len(outputs) or sources.intersection(outputs):
+                raise ValueError("Use distinct image_diff outputs separate from the inputs")
+            reads.update(sources)
+            writes.update(outputs)
         elif op == "crop":
             reads.update(inside(root, step[k]) for k in ("before", "after"))
         elif op == "compare":

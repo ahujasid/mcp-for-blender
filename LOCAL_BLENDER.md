@@ -138,9 +138,33 @@ Use `local_project(action="help", value="expose")` for a short reference. This e
 - `inner` takes precedence over `outer`. Optional `exclude` removes meshes from both groups. Check `unmatched` and `baseline_unmatched` for failed selectors, `skipped` for missing geometry and `empty_views` for cameras missing the model. Incomplete checks always set `incomplete=true` and `clean=false`. Selected meshes render in isolated scenes even when their collections are excluded. The diagnostic uses render modifiers and ignores the original materials, borders, compositor and film settings.
 - Reuse an output directory with `overwrite=true` to replace the checked views. For a complete check, `removed_images` lists stale images deleted for views with no reported spots. Only `{prefix}{view}.png` paths for this run qualify (default prefix `expose_`). Deletion requires an export tag or matching older queue history and file timestamp. Unknown images are kept with a warning. Without overwrite, use a fresh directory.
 
+### Quality checks and render differences
+
+Run these as local_job requests. Both use Blender's own Python and NumPy. They require no AI service.
+For a report only, submit `{"op":"quality","blend":"room.blend","objects":["Door*","collection:Walls"]}`.
+To check before spending time rendering, run the following batch with your scene camera.
+
+```json
+{
+  "op": "batch",
+  "blend": "room.blend",
+  "steps": [
+    {"op":"quality","fail_on_issues":true},
+    {"op":"render","output":"new.png","size":[960,540],"engine":"CYCLES","samples":16},
+    {"op":"image_diff","before":"old.png","after":"new.png","output":"heat.png","crop_output":"detail.png"}
+  ]
+}
+```
+
+- `quality` evaluates the current frame, including modifiers. Omit objects to check all scene meshes. Inspect `clean`, `complete`, `counts` and `issues`. A report can succeed with findings. With `fail_on_issues=true` findings or incomplete coverage stop the batch before the next step. Run report-only first to see details. Open surfaces, intentional intersections, nested parts and untextured meshes can be legitimate.
+- Checks cover topology, coincident vertices, winding, material slots, external FILE/MOVIE textures, UV problems and inter-object surface contact or containment. For hidden parts use `expose` with explicit outer and inner selectors. To test mirror symmetry across the world X=0 plane, add `"symmetry_axis":"X","symmetry_tolerance_mm":0.1`. This checks reflected vertex positions across the selection, including separate left and right objects. Y and Z are supported. It does not compare materials or connectivity.
+- Coverage caps are 250 meshes, 500,000 combined vertices, edges and loops, 50,000 triangles per collision surface and 25 million potential triangle pairs for overlapping bounds. Split large selections and check `complete`. The issue list defaults to 50 rows (`limit` 1–500). `truncated` flags omitted data.
+- `image_diff` needs aligned images with equal pixel dimensions. Lock the camera, sampling seed and lighting when comparing geometry. The maximum absolute decoded RGBA channel difference must exceed `threshold` (default 0.03, range 0–1). Values are clipped to this range. `changed_percent` is 0–100. `bbox_xyxy` uses a top-left origin and exclusive end coordinates. The optional crop contains the changed region of the after image. No detected changes returns a null box and a full-size crop. The independent SSIM score averages local luminance similarity in windows up to 7×7 on a mid-gray background.
+- Heatmap and crop must be distinct PNG paths separate from the inputs. For separate jobs, keep the after image in `request.after` and pass the producer job ID in `local_job(after=[...])`. Existing `diff` compares scene state, `compare` makes a side-by-side panel, and `crop` provides a lightweight crop.
+
 ### Re-rendering existing images
 
-To update existing images, keep the output manifest and add `"overwrite": true` next to `"op": "script"`, `"op": "render"`, `"op": "compare"` or `"op": "expose"`. For a batch set it on the relevant step, or on the whole batch with per-step overrides. The flag must be a JSON boolean. Only declared PNG, JPEG and WebP outputs and built-in PNG renders can be replaced. Blend files, snapshots and other files remain create-only.
+To update existing images, keep the output manifest and add `"overwrite": true` next to `"op": "script"`, `"op": "render"`, `"op": "compare"`, `"op": "image_diff"` or `"op": "expose"`. For a batch set it on the relevant step, or on the whole batch with per-step overrides. The flag must be a JSON boolean. Only declared PNG, JPEG and WebP outputs and built-in PNG renders can be replaced. Blend files, snapshots and other files remain create-only.
 
 Existing images are backed up beside the target and checked with SHA-256 before the writer runs. The worker checks for a changed file and decodes the image. The response lists updated paths in `replaced`. The manager restores original images when a step fails, the worker exits unexpectedly, or the job is cancelled or times out. New files and arbitrary undeclared script writes are outside that rollback. Avoid external edits during the job. If the manager or computer itself stops abruptly, inspect the hidden `.filename.job_id.bak` before resubmitting.
 
@@ -159,6 +183,8 @@ Set identical environment values for both clients. `BLENDER_MCP_MAX_WORKERS` (de
 With BLENDER_EXECUTABLE set, use the installed environment to run `python tests/test_plus_jobs.py`, `python tests/test_plus_compact.py` and `python tests/plus_mcp_smoke.py`. Run the following scripts using Blender.
 
 ```text
+blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/plus_quality_smoke.py
+blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/plus_image_diff_smoke.py
 blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/plus_render_views_smoke.py
 blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/plus_scene_smoke.py
 blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/plus_inspect_smoke.py

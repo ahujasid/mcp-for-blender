@@ -349,6 +349,18 @@ def _one(root, req, live):
         return _script(root, req)
     if op == "render":
         return _render(root, req)
+    if op == "image_diff":
+        import plus_image_diff
+        return plus_image_diff.run(root, req)
+    if op == "quality":
+        import plus_quality
+        if type(req.get("fail_on_issues", False)) is not bool:
+            raise ValueError("fail_on_issues must be a boolean")
+        report = plus_quality.run(root, req)
+        if req.get("fail_on_issues") and not report["clean"]:
+            raise ValueError(f"Quality check failed: {report['counts']}, "
+                             f"complete={report['complete']}, first issues={report['issues'][:3]}")
+        return report
     if op == "inspect":
         from plus_inspect import inspect_scene
         return inspect_scene(req)

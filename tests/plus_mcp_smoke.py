@@ -68,6 +68,35 @@ async def check(folder):
             loaded = await wait(s, await submit(s, {"op": "summary", "blend": "scene.blend"}))
             assert loaded["result"]["objects"] == 3
             assert loaded["worker_pid"] == result["worker_pid"]
+            for topic in ("quality", "image_diff"):
+                assert topic in await call(s, "local_project", action="help")
+            # Preserve after as an image path even with a job dependency.
+            delta = dict(op="image_diff", before="before.png", after="after.png",
+                         output="heat.png", crop_output="detail.png")
+            diff = await call(s, "local_job", action="submit_and_wait", request=delta, after=[key])
+            assert diff["status"] == "succeeded", diff
+            stats = diff["result"]
+            assert 0 < stats["changed_percent"] <= 100 and stats["ssim"] < 1, stats
+            assert stats["bbox_xyxy"] and (folder / stats["crop_path"]).is_file()
+            print("Render change", stats)
+            repeated = await wait(s, await submit(s, dict(delta, overwrite=True)))
+            assert repeated["result"]["replaced"] == ["detail.png", "heat.png"]
+            # If the next step fails, both previous PNGs must be restored.
+            outputs = [folder / name for name in ("detail.png", "heat.png")]
+            saved = [p.read_bytes() for p in outputs]
+            rollback = dict(op="batch", steps=[
+                dict(delta, overwrite=True, threshold=1),
+                dict(op="quality", objects=["MissingMesh"], fail_on_issues=True)])
+            aborted = await wait(s, await submit(s, rollback), "failed")
+            assert "Quality check failed" in aborted["error"], aborted
+            assert [p.read_bytes() for p in outputs] == saved
+            qa = dict(op="quality", objects=["Cu*"])
+            checked = await wait(s, await submit(s, dict(qa, blend="scene.blend")))
+            assert checked["result"]["counts"]["checked_objects"] == 1, checked
+            gate = dict(op="quality", objects=["MissingMesh"], fail_on_issues=True)
+            failed = await wait(s, await submit(s, dict(op="batch", blend="scene.blend",
+                                steps=[gate, dict(render, output="blocked.png")])), "failed")
+            assert "Quality check failed" in failed["error"] and not (folder / "blocked.png").exists()
             # Existing declared outputs remain locked and verified during a re-render.
             previous = (folder / "after.png").read_bytes()
             (folder / "redraw.py").write_text(
