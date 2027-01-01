@@ -721,6 +721,12 @@ def _addon_outdated() -> bool:
     return _addon_handshake is None or not _addon_handshake.up_to_date
 
 
+def _addon_known_outdated() -> bool:
+    """Outdated by its own handshake. Without one Blender may just be closed, and
+    an addon update wouldn't help."""
+    return _addon_handshake is not None and not _addon_handshake.up_to_date
+
+
 _ADDON_LACKS = ("Unknown command type", "unexpected keyword argument")
 
 
@@ -1774,12 +1780,12 @@ async def look(
         reason = str(e)
     if mode == "image":
         # The viewport is no stand-in for the image that was asked for.
-        hint = f" {ADDON_UPDATE_HINT}" if _addon_outdated() and ADDON_UPDATE_HINT not in reason else ""
+        hint = f" {ADDON_UPDATE_HINT}" if _addon_known_outdated() and ADDON_UPDATE_HINT not in reason else ""
         return _app_error(f"Couldn't show the image: {reason}{hint}")
     try:
         result = native()
     except Exception as e:
-        hint = f" {ADDON_UPDATE_HINT}" if _addon_outdated() and ADDON_UPDATE_HINT not in reason else ""
+        hint = f" {ADDON_UPDATE_HINT}" if _addon_known_outdated() and ADDON_UPDATE_HINT not in reason else ""
         return _app_error(f"Couldn't capture the view: {reason}{hint}")
     note = f"look(mode=\"{mode}\", shading=\"{shading}\") isn't available here ({reason}), so this is the plain viewport."
     result.content.append(TextContent(type="text", text=note))
@@ -2908,7 +2914,7 @@ async def import_asset(
     if reply.lower().startswith("error") and _addon_lacks(reply):
         return _unavailable(source, Exception(reply), "import")
     # Old addons can fail on a newer Blender (removed node types and the like).
-    if "error" in reply.lower() and _addon_outdated() and ADDON_UPDATE_HINT not in reply:
+    if "error" in reply.lower() and _addon_known_outdated() and ADDON_UPDATE_HINT not in reply:
         reply += f"\n\nThe Blender addon is out of date, which may be the cause. {ADDON_UPDATE_HINT}"
     return reply
 
@@ -3051,7 +3057,7 @@ def _viewport_snapshot() -> tuple[dict, bytes | None]:
     state, png = viewport_store.snapshot()
     # An addon older than this server can't pick objects, so the app says to
     # update it instead of quietly attaching only the image.
-    state["addon_outdated"] = _addon_handshake is not None and not _addon_handshake.up_to_date
+    state["addon_outdated"] = _addon_known_outdated()
     return state, png
 
 
