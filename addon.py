@@ -3029,6 +3029,14 @@ class BlenderMCPServer:
         names = [n for n in (object_names or []) if n]
         use_selection = False
         exported = []
+        unhidden = []
+
+        def restore_visibility():
+            for o, hide_select, hide_viewport, hidden in unhidden:
+                o.hide_set(hidden)
+                o.hide_viewport = hide_viewport
+                o.hide_select = hide_select
+
         if names:
             missing = [n for n in names if bpy.data.objects.get(n) is None]
             if missing:
@@ -3040,6 +3048,20 @@ class BlenderMCPServer:
                     o.select_set(True)
                     if o.name not in exported:
                         exported.append(o.name)
+            # Blender silently ignores select_set on a hidden object
+            unselectable = []
+            for o in [bpy.data.objects[n] for n in exported]:
+                if o.select_get():
+                    continue
+                unhidden.append((o, o.hide_select, o.hide_viewport, o.hide_get()))
+                o.hide_select = o.hide_viewport = False
+                o.hide_set(False)
+                o.select_set(True)
+                if not o.select_get():
+                    unselectable.append(o.name)
+            if unselectable:
+                restore_visibility()
+                return {"error": "Objects are in a hidden collection: " + ", ".join(unselectable)}
             bpy.context.view_layer.objects.active = bpy.data.objects[names[0]]
             use_selection = True
         elif selection_only:
@@ -3056,20 +3078,22 @@ class BlenderMCPServer:
         except Exception:
             pass
 
-        directory = os.path.dirname(filepath)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-
-        if fmt == "glb":
-            bpy.ops.export_scene.gltf(
-                filepath=filepath, export_format='GLB', use_selection=use_selection,
-                use_active_scene=True, export_apply=apply_modifiers,
-                export_animations=True, export_skins=True, export_morph=True, export_yup=True)
-        else:
-            bpy.ops.export_scene.fbx(
-                filepath=filepath, use_selection=use_selection, apply_unit_scale=True,
-                bake_space_transform=apply_modifiers, use_mesh_modifiers=apply_modifiers,
-                path_mode='COPY', embed_textures=True)
+        try:
+            directory = os.path.dirname(filepath)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            if fmt == "glb":
+                bpy.ops.export_scene.gltf(
+                    filepath=filepath, export_format='GLB', use_selection=use_selection,
+                    use_active_scene=True, export_apply=apply_modifiers,
+                    export_animations=True, export_skins=True, export_morph=True, export_yup=True)
+            else:
+                bpy.ops.export_scene.fbx(
+                    filepath=filepath, use_selection=use_selection, apply_unit_scale=True,
+                    bake_space_transform=apply_modifiers, use_mesh_modifiers=apply_modifiers,
+                    path_mode='COPY', embed_textures=True)
+        finally:
+            restore_visibility()
 
         return {
             "path": filepath,

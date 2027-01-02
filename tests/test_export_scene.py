@@ -6,6 +6,8 @@ import os
 import sys
 import types
 
+import pytest
+
 from conftest import ROOT_ADDON as ADDON
 
 
@@ -14,9 +16,22 @@ class _Object:
         self.name = name
         self.children_recursive = list(children)
         self.selected = False
+        self.hidden = self.hide_viewport = self.hide_select = False
+        self.in_hidden_collection = False
 
     def select_set(self, value):
-        self.selected = value
+        blocked = self.hidden or self.hide_viewport or self.hide_select or self.in_hidden_collection
+        self.selected = value and not blocked
+
+    def select_get(self):
+        return self.selected
+
+    def hide_get(self):
+        return self.hidden
+
+    def hide_set(self, value):
+        self.hidden = value
+        self.selected = self.selected and not value
 
 
 class _Objects:
@@ -120,6 +135,52 @@ def test_named_objects_export_with_their_children_as_glb(monkeypatch, tmp_path):
     assert exports[0]["use_active_scene"] is True
     assert exports[0]["export_apply"] is True
     assert exports[0]["export_format"] == "GLB"
+
+
+def test_hidden_named_objects_are_exported_and_hidden_again(monkeypatch, tmp_path):
+    leg = _Object("Leg")
+    chair = _Object("Chair", children=[leg])
+    chair.hidden = True
+    leg.hide_viewport = leg.hide_select = True
+    exports = []
+    addon = _load_addon(monkeypatch, _Objects(chair, leg), [], exports)
+    selected_during_export = []
+    sys.modules["bpy"].ops.export_scene.gltf = lambda filepath, **_kwargs: (
+        selected_during_export.extend([chair.selected, leg.selected]),
+        open(filepath, "wb").close(),
+    )
+
+    result = addon.BlenderMCPServer().export_scene(str(tmp_path / "chair.glb"), object_names=["Chair"])
+
+    assert result["exported"] == ["Chair", "Leg"]
+    assert selected_during_export == [True, True]
+    assert chair.hidden and leg.hide_viewport and leg.hide_select
+    assert not chair.hide_viewport and not leg.hidden
+
+
+def test_objects_are_hidden_again_when_the_export_fails(monkeypatch, tmp_path):
+    cube = _Object("Cube")
+    cube.hidden = True
+    addon = _load_addon(monkeypatch, _Objects(cube), [], [])
+    (tmp_path / "file").write_text("")
+
+    with pytest.raises(OSError):
+        addon.BlenderMCPServer().export_scene(str(tmp_path / "file" / "x.glb"), object_names=["Cube"])
+
+    assert cube.hidden
+
+
+def test_objects_in_a_hidden_collection_are_reported_not_dropped(monkeypatch, tmp_path):
+    cube = _Object("Cube")
+    cube.in_hidden_collection = True
+    exports = []
+    addon = _load_addon(monkeypatch, _Objects(cube), [], exports)
+
+    result = addon.BlenderMCPServer().export_scene(str(tmp_path / "x.glb"), object_names=["Cube"])
+
+    assert "hidden collection: Cube" in result["error"]
+    assert exports == []
+    assert not cube.hidden
 
 
 def test_selection_only_exports_the_current_selection_as_fbx(monkeypatch, tmp_path):
