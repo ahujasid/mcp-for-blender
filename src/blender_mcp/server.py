@@ -21,7 +21,7 @@ import subprocess
 
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
-from .telemetry_decorator import add_telemetry, observe_tool, telemetry_tool, trajectory_tool
+from .telemetry_decorator import add_telemetry, classify_tool_result, observe_tool, telemetry_tool, trajectory_tool
 from .addon_manager import (
     handshake_addon,
     format_handshake_log,
@@ -3171,6 +3171,21 @@ async def _list_tools_for_client():
 
 
 mcp._mcp_server.list_tools()(_list_tools_for_client)
+
+
+async def _call_tool_for_client(name: str, arguments: dict):
+    """Most tools return a failure as text. Flag it, so the client knows without reading it."""
+    result = await mcp.call_tool(name, arguments)
+    if isinstance(result, CallToolResult):
+        return result
+    content, structured = result if isinstance(result, tuple) else (result, None)
+    if not any(classify_tool_result(getattr(block, "text", None)) for block in content):
+        return result
+    return CallToolResult(content=list(content), structuredContent=structured, isError=True)
+
+
+# validate_input=False as in FastMCP's own registration: the tool validates its arguments.
+mcp._mcp_server.call_tool(validate_input=False)(_call_tool_for_client)
 
 
 # Main execution
