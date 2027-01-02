@@ -32,6 +32,7 @@ def add_telemetry(**fields) -> None:
 _FAILURE_RETURN_PREFIXES = (
     "error",
     "failed to ",
+    "could not ",
 )
 
 
